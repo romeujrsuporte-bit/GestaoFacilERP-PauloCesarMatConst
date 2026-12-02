@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Printer,
   Share2,
@@ -69,8 +70,75 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     () => printerConfig.orderColorMode || 'colorido'
   );
   const isBw = colorMode === 'preto_branco';
+  const isBonus = order ? isBonusOrder(order) : false;
 
-  if (!isOpen) return null;
+  // Calcula preços unitários e subtotais para impressão (sempre antes de qualquer return condicional para respeitar as regras de Hooks do React):
+  // - Acréscimo (por item ou geral) é incorporado silenciosamente ao preço unitário/subtotal (nunca exibido ao cliente).
+  // - Alteração direta de preço unitário mostra apenas o preço unitário praticado e seu subtotal.
+  // - Desconto continua sendo exibido normalmente quando aplicado.
+  const { printableItems, printableSubtotal } = React.useMemo(() => {
+    if (!order) {
+      return { printableItems: [], printableSubtotal: 0 };
+    }
+    const rawItems = order.items || [];
+    const baseEntries = rawItems.map((item) => {
+      const qty = item.quantity > 0 ? item.quantity : 1;
+      const discVal = isBonus ? 0 : Math.max(0, item.discountValue || 0);
+      const baseNet = Math.max(0, item.totalPrice ?? qty * item.unitPrice - discVal);
+      const baseGross =
+        item.additionValue && item.additionValue > 0
+          ? baseNet + discVal
+          : Math.round(qty * item.unitPrice * 100) / 100;
+      return {
+        item,
+        qty,
+        discVal,
+        baseGross,
+        baseNet,
+      };
+    });
+
+    const sumBaseNet = baseEntries.reduce((s, e) => s + e.baseNet, 0);
+    const sumBaseGross = baseEntries.reduce((s, e) => s + e.baseGross, 0);
+    const itemDiscountsSum = baseEntries.reduce((s, e) => s + e.discVal, 0);
+    const globalDiscount = isBonus ? 0 : Math.max(0, (order.discountTotal || 0) - itemDiscountsSum);
+    const freightVal = isBonus ? 0 : Math.max(0, Number((order as any).freightTotal || 0));
+    const extraGlobalAddition = isBonus
+      ? 0
+      : Math.max(0, Math.round((order.total - (sumBaseNet - globalDiscount + freightVal)) * 100) / 100);
+
+    let distributedExtra = 0;
+    const computed = baseEntries.map((entry, idx) => {
+      let itemExtraAdd = 0;
+      if (extraGlobalAddition > 0.005 && sumBaseGross > 0) {
+        if (idx === baseEntries.length - 1) {
+          itemExtraAdd = Math.max(0, Math.round((extraGlobalAddition - distributedExtra) * 100) / 100);
+        } else {
+          itemExtraAdd = Math.round((extraGlobalAddition * (entry.baseGross / sumBaseGross)) * 100) / 100;
+          distributedExtra = Math.round((distributedExtra + itemExtraAdd) * 100) / 100;
+        }
+      }
+      const printedGross = Math.round((entry.baseGross + itemExtraAdd) * 100) / 100;
+      const printedTotal = Math.round((entry.baseNet + itemExtraAdd) * 100) / 100;
+      const printedUnitPrice = entry.qty > 0 ? printedGross / entry.qty : entry.item.unitPrice;
+
+      return {
+        ...entry.item,
+        printedUnitPrice,
+        printedTotal,
+        printedGross,
+        printedDiscountValue: entry.discVal,
+      };
+    });
+
+    const computedSubtotal = Math.round(computed.reduce((s, it) => s + it.printedGross, 0) * 100) / 100;
+    return {
+      printableItems: computed,
+      printableSubtotal: computedSubtotal > 0 ? computedSubtotal : order.subtotal,
+    };
+  }, [order, isBonus]);
+
+  if (!isOpen || !order) return null;
 
   // Obtém o registro atualizado da empresa emitente (com logoUrl atualizada e fallback da Matriz)
   const allCompanies = Database.getState().companies;
@@ -113,7 +181,6 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     window.print();
   };
 
-  const isBonus = isBonusOrder(order);
   const referenceSubtotal = getOrderReferenceSubtotal(order);
   const referenceTotal = getOrderReferenceTotal(order);
 
@@ -173,69 +240,6 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
 
   const paymentMethodLabel = formatPaymentMethodLabel(order.paymentMethod);
   const paymentTermLabel = formatPaymentTermLabel(order);
-
-  // Calcula preços unitários e subtotais para impressão:
-  // - Acréscimo (por item ou geral) é incorporado silenciosamente ao preço unitário/subtotal (nunca exibido ao cliente).
-  // - Alteração direta de preço unitário mostra apenas o preço unitário praticado e seu subtotal.
-  // - Desconto continua sendo exibido normalmente quando aplicado.
-  const { printableItems, printableSubtotal } = React.useMemo(() => {
-    const rawItems = order.items || [];
-    const baseEntries = rawItems.map((item) => {
-      const qty = item.quantity > 0 ? item.quantity : 1;
-      const discVal = isBonus ? 0 : Math.max(0, item.discountValue || 0);
-      const baseNet = Math.max(0, item.totalPrice ?? qty * item.unitPrice - discVal);
-      const baseGross =
-        item.additionValue && item.additionValue > 0
-          ? baseNet + discVal
-          : Math.round(qty * item.unitPrice * 100) / 100;
-      return {
-        item,
-        qty,
-        discVal,
-        baseGross,
-        baseNet,
-      };
-    });
-
-    const sumBaseNet = baseEntries.reduce((s, e) => s + e.baseNet, 0);
-    const sumBaseGross = baseEntries.reduce((s, e) => s + e.baseGross, 0);
-    const itemDiscountsSum = baseEntries.reduce((s, e) => s + e.discVal, 0);
-    const globalDiscount = isBonus ? 0 : Math.max(0, (order.discountTotal || 0) - itemDiscountsSum);
-    const freightVal = isBonus ? 0 : Math.max(0, Number((order as any).freightTotal || 0));
-    const extraGlobalAddition = isBonus
-      ? 0
-      : Math.max(0, Math.round((order.total - (sumBaseNet - globalDiscount + freightVal)) * 100) / 100);
-
-    let distributedExtra = 0;
-    const computed = baseEntries.map((entry, idx) => {
-      let itemExtraAdd = 0;
-      if (extraGlobalAddition > 0.005 && sumBaseGross > 0) {
-        if (idx === baseEntries.length - 1) {
-          itemExtraAdd = Math.max(0, Math.round((extraGlobalAddition - distributedExtra) * 100) / 100);
-        } else {
-          itemExtraAdd = Math.round((extraGlobalAddition * (entry.baseGross / sumBaseGross)) * 100) / 100;
-          distributedExtra = Math.round((distributedExtra + itemExtraAdd) * 100) / 100;
-        }
-      }
-      const printedGross = Math.round((entry.baseGross + itemExtraAdd) * 100) / 100;
-      const printedTotal = Math.round((entry.baseNet + itemExtraAdd) * 100) / 100;
-      const printedUnitPrice = entry.qty > 0 ? printedGross / entry.qty : entry.item.unitPrice;
-
-      return {
-        ...entry.item,
-        printedUnitPrice,
-        printedTotal,
-        printedGross,
-        printedDiscountValue: entry.discVal,
-      };
-    });
-
-    const computedSubtotal = Math.round(computed.reduce((s, it) => s + it.printedGross, 0) * 100) / 100;
-    return {
-      printableItems: computed,
-      printableSubtotal: computedSubtotal > 0 ? computedSubtotal : order.subtotal,
-    };
-  }, [order, isBonus]);
 
   const getWhatsAppText = () => {
     const isQuote = order.type === 'orcamento';
@@ -297,49 +301,108 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
 
   const isQuote = order.type === 'orcamento';
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto">
-      {/* CSS para Impressão Perfeita em Folha A4 ou Cupom Térmico */}
+  const modalContent = (
+    <div className="receipt-modal-portal fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto">
+      {/* CSS para Impressão Perfeita em Folha A4 ou Cupom Térmico (isolado via Portal para evitar repetição de position:fixed) */}
       <style>{`
         @media print {
           @page {
             size: ${printFormat === 'a4' ? 'A4 portrait' : 'auto'};
             margin: ${printFormat === 'a4' ? '10mm 12mm 12mm 12mm' : '0mm'};
           }
-          body * {
-            visibility: hidden !important;
-          }
-          .printable-document-container, .printable-document-container * {
-            visibility: visible !important;
-          }
-          .printable-document-container {
-            position: absolute !important;
-            left: 0 !important;
-            top: 0 !important;
-            width: 100% !important;
+          html, body {
             margin: 0 !important;
             padding: 0 !important;
+            height: auto !important;
+            min-height: 0 !important;
+            overflow: visible !important;
+            background: white !important;
+          }
+          body > *:not(.receipt-modal-portal) {
+            display: none !important;
+          }
+          .receipt-modal-portal {
+            position: static !important;
+            inset: auto !important;
+            display: block !important;
+            width: 100% !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            overflow: visible !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            background: white !important;
+            backdrop-filter: none !important;
+            visibility: visible !important;
+          }
+          .receipt-modal-portal * {
+            visibility: visible !important;
+          }
+          .receipt-modal-card,
+          .receipt-modal-scroll {
+            position: static !important;
+            display: block !important;
+            width: 100% !important;
+            max-width: none !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            overflow: visible !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            border: none !important;
+            border-radius: 0 !important;
+            box-shadow: none !important;
+            background: white !important;
+            animation: none !important;
+            transform: none !important;
+          }
+          .receipt-modal-portal .printable-document-container {
+            position: static !important;
+            left: auto !important;
+            top: auto !important;
+            width: ${printFormat === 'a4' ? '100%' : 'var(--receipt-width, 80mm)'} !important;
+            max-width: ${printFormat === 'a4' ? '100%' : 'var(--receipt-width, 80mm)'} !important;
+            margin: 0 !important;
+            ${printFormat === 'a4'
+              ? 'padding: 0 !important;'
+              : `padding-left: var(--receipt-margin-left, 2mm) !important;
+                 padding-right: var(--receipt-margin-right, 2mm) !important;
+                 padding-top: 4mm !important;
+                 padding-bottom: 8mm !important;
+                 box-sizing: border-box !important;`
+            }
             background: white !important;
             box-shadow: none !important;
             border: none !important;
+            border-radius: 0 !important;
           }
-          .printable-document-container.bw-print-mode {
+          .receipt-modal-portal .printable-document-container.bw-print-mode {
             filter: grayscale(100%) contrast(1.06) !important;
             -webkit-print-color-adjust: exact !important;
             print-color-adjust: exact !important;
           }
-          .a4-page-break {
+          .receipt-modal-portal .a4-via-sheet {
+            max-width: 100% !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            box-shadow: none !important;
+            border: none !important;
+            border-radius: 0 !important;
+          }
+          .receipt-modal-portal .a4-page-break {
             page-break-after: always !important;
             break-after: page !important;
           }
-          .no-print {
+          .receipt-modal-portal .no-print {
             display: none !important;
           }
         }
       `}</style>
 
       <div
-        className={`bg-white rounded-2xl shadow-2xl w-full overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150 flex flex-col max-h-[92vh] ${
+        className={`receipt-modal-card bg-white rounded-2xl shadow-2xl w-full overflow-hidden border border-slate-200 animate-in fade-in zoom-in-95 duration-150 flex flex-col max-h-[92vh] ${
           printFormat === 'a4' ? 'max-w-4xl' : 'max-w-md'
         }`}
       >
@@ -459,14 +522,14 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
         </div>
 
         {/* ÁREA DE VISUALIZAÇÃO E IMPRESSÃO (SUPORTE A MÚLTIPLAS VIAS) */}
-        <div className="flex-1 p-3 sm:p-6 bg-slate-100/80 overflow-y-auto flex justify-center">
+        <div className="receipt-modal-scroll flex-1 p-3 sm:p-6 bg-slate-100/80 overflow-y-auto flex justify-center">
           {printFormat === 'a4' ? (
             /* ========================================================= */
             /* LAYOUT EXECUTIVO EM FOLHA A4 (MÚLTIPLAS VIAS)             */
             /* ========================================================= */
             <div
               id="printable-a4-order"
-              className={`printable-document-container w-full max-w-[794px] space-y-6 ${
+              className={`printable-document-container w-full max-w-[794px] space-y-6 print:space-y-0 ${
                 isBw ? 'bw-print-mode grayscale contrast-105' : ''
               }`}
             >
@@ -475,7 +538,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                 return (
                   <div
                     key={viaIdx}
-                    className={`w-full max-w-[794px] bg-white p-6 sm:p-8 rounded-xl shadow-md border border-slate-200 text-slate-800 text-xs leading-normal select-text space-y-4 print:shadow-none print:border-none print:p-0 ${
+                    className={`a4-via-sheet w-full max-w-[794px] bg-white p-6 sm:p-8 rounded-xl shadow-md border border-slate-200 text-slate-800 text-xs leading-normal select-text space-y-4 print:shadow-none print:border-none print:p-0 ${
                       viaIdx < copies - 1 ? 'a4-page-break mb-8 print:mb-0' : ''
                     }`}
                   >
@@ -1104,4 +1167,6 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 };
