@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   LayoutDashboard,
   ShoppingCart,
@@ -33,6 +33,8 @@ import {
   Calendar,
   Layers,
   ChevronRight,
+  ChevronDown,
+  Check,
   Lock,
   Camera,
   Upload,
@@ -61,7 +63,56 @@ interface DashboardViewProps {
   onToggleHideKpis?: () => void;
 }
 
-type PeriodFilter = 'mes_atual' | 'hoje' | 'ultimos_30_dias' | 'todos';
+type PeriodFilter = 'mes' | 'hoje';
+
+const DASHBOARD_MONTH_NAMES_PT = [
+  'Janeiro',
+  'Fevereiro',
+  'Março',
+  'Abril',
+  'Maio',
+  'Junho',
+  'Julho',
+  'Agosto',
+  'Setembro',
+  'Outubro',
+  'Novembro',
+  'Dezembro',
+];
+
+const DASHBOARD_MONTH_SHORT_PT = [
+  'Jan',
+  'Fev',
+  'Mar',
+  'Abr',
+  'Mai',
+  'Jun',
+  'Jul',
+  'Ago',
+  'Set',
+  'Out',
+  'Nov',
+  'Dez',
+];
+
+export function buildLast12MonthsOptions(referenceDate: Date = new Date()) {
+  const baseYear = referenceDate.getFullYear();
+  const baseMonth = referenceDate.getMonth();
+  return Array.from({ length: 12 }, (_, idx) => {
+    const d = new Date(baseYear, baseMonth - idx, 1);
+    const year = d.getFullYear();
+    const month = d.getMonth();
+    const key = `${year}-${String(month + 1).padStart(2, '0')}`;
+    return {
+      key,
+      year,
+      month,
+      label: `${DASHBOARD_MONTH_NAMES_PT[month]}/${year}`,
+      shortLabel: `${DASHBOARD_MONTH_SHORT_PT[month]}/${year}`,
+      isCurrent: idx === 0,
+    };
+  });
+}
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   onNavigate,
@@ -99,7 +150,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const canViewProfitMargin = Database.canCurrentUserView('profitMargin');
   const canViewProductCosts = Database.canCurrentUserView('productCosts');
   const canViewCashBalances = Database.canCurrentUserView('cashBalances');
-  const [periodFilter, setPeriodFilter] = useState<PeriodFilter>('mes_atual');
+  const [periodFilter, setPeriodFilter] = useState<PeriodFilter>('mes');
+  const last12Months = useMemo(() => buildLast12MonthsOptions(), []);
+  const currentMonthStr = last12Months[0].key;
+  const [selectedMonthKey, setSelectedMonthKey] = useState<string>(currentMonthStr);
+  const [isMonthMenuOpen, setIsMonthMenuOpen] = useState(false);
+  const monthMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isMonthMenuOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (monthMenuRef.current && !monthMenuRef.current.contains(event.target as Node)) {
+        setIsMonthMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsMonthMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isMonthMenuOpen]);
 
   // Modal Rápido de Logomarca da Empresa na Tela Inicial
   const [showQuickLogoModal, setShowQuickLogoModal] = useState(false);
@@ -194,11 +268,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
   }, [dbState.orders, currentCompany.id]);
 
-  // Filtragem dinâmica de pedidos por período selecionado
-  const now = new Date();
-  const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const thirtyDaysAgoIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-
+  // Filtragem dinâmica de pedidos por período selecionado (Hoje ou mês entre os últimos 12 meses)
   const periodOrders = useMemo(() => {
     return companyOrdersAll.filter((o) => {
       const rawDate = o.createdAt || (o as any).orderDate || (o as any).date || '';
@@ -206,15 +276,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       if (periodFilter === 'hoje') {
         return orderDate === todayIso;
       }
-      if (periodFilter === 'mes_atual') {
-        return orderDate.startsWith(currentMonthStr);
-      }
-      if (periodFilter === 'ultimos_30_dias') {
-        return orderDate >= thirtyDaysAgoIso;
-      }
-      return true; // 'todos'
+      return orderDate.startsWith(selectedMonthKey);
     });
-  }, [companyOrdersAll, periodFilter, todayIso, currentMonthStr, thirtyDaysAgoIso]);
+  }, [companyOrdersAll, periodFilter, todayIso, selectedMonthKey]);
 
   const periodQuotes = useMemo(() => {
     return companyQuotesAll.filter((o) => {
@@ -223,15 +287,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       if (periodFilter === 'hoje') {
         return orderDate === todayIso;
       }
-      if (periodFilter === 'mes_atual') {
-        return orderDate.startsWith(currentMonthStr);
-      }
-      if (periodFilter === 'ultimos_30_dias') {
-        return orderDate >= thirtyDaysAgoIso;
-      }
-      return true;
+      return orderDate.startsWith(selectedMonthKey);
     });
-  }, [companyQuotesAll, periodFilter, todayIso, currentMonthStr, thirtyDaysAgoIso]);
+  }, [companyQuotesAll, periodFilter, todayIso, selectedMonthKey]);
 
   // ==========================================
   // CÁLCULOS DE KPIS DE VENDAS (SALES KPIS)
@@ -504,17 +562,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     (c) => c.companyId === currentCompany.id && c.status === 'aberto'
   );
 
+  const selectedMonthOption =
+    last12Months.find((m) => m.key === selectedMonthKey) || last12Months[0];
+
   const getPeriodLabel = () => {
-    switch (periodFilter) {
-      case 'hoje':
-        return 'Hoje';
-      case 'mes_atual':
-        return 'Mês Atual';
-      case 'ultimos_30_dias':
-        return 'Últimos 30 Dias';
-      case 'todos':
-        return 'Todo o Histórico';
+    if (periodFilter === 'hoje') {
+      return 'Hoje';
     }
+    return selectedMonthOption.isCurrent ? 'Mês Atual' : selectedMonthOption.label;
   };
 
   return (
@@ -779,7 +834,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           {/* Seletor de Período dos Dashboards */}
           <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs">
             <button
-              onClick={() => setPeriodFilter('hoje')}
+              type="button"
+              onClick={() => {
+                setPeriodFilter('hoje');
+                setIsMonthMenuOpen(false);
+              }}
               className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                 periodFilter === 'hoje'
                   ? 'bg-blue-600 text-white shadow-2xs'
@@ -788,36 +847,82 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             >
               Hoje
             </button>
-            <button
-              onClick={() => setPeriodFilter('mes_atual')}
-              className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
-                periodFilter === 'mes_atual'
-                  ? 'bg-blue-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Mês Atual
-            </button>
-            <button
-              onClick={() => setPeriodFilter('ultimos_30_dias')}
-              className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
-                periodFilter === 'ultimos_30_dias'
-                  ? 'bg-blue-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              30 Dias
-            </button>
-            <button
-              onClick={() => setPeriodFilter('todos')}
-              className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
-                periodFilter === 'todos'
-                  ? 'bg-blue-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Histórico Geral
-            </button>
+
+            <div ref={monthMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  if (periodFilter !== 'mes') {
+                    setPeriodFilter('mes');
+                    setIsMonthMenuOpen(true);
+                  } else {
+                    setIsMonthMenuOpen((prev) => !prev);
+                  }
+                }}
+                aria-haspopup="listbox"
+                aria-expanded={isMonthMenuOpen}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+                  periodFilter === 'mes'
+                    ? 'bg-blue-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+                title="Selecionar o mês atual ou um dos últimos 12 meses"
+              >
+                <Calendar size={12} className="opacity-90" />
+                <span>
+                  {selectedMonthOption.isCurrent ? 'Mês Atual' : selectedMonthOption.shortLabel}
+                </span>
+                <ChevronDown
+                  size={13}
+                  className={`transition-transform duration-150 ${isMonthMenuOpen ? 'rotate-180' : ''}`}
+                />
+              </button>
+
+              {isMonthMenuOpen && (
+                <div
+                  role="listbox"
+                  aria-label="Selecionar mês (últimos 12 meses)"
+                  className="absolute right-0 mt-2 w-56 bg-white rounded-xl border border-slate-200 shadow-xl py-1.5 z-40"
+                >
+                  <div className="px-3 py-1.5 border-b border-slate-100 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                    Últimos 12 Meses
+                  </div>
+                  <div className="max-h-72 overflow-y-auto py-1">
+                    {last12Months.map((opt) => {
+                      const isActive = periodFilter === 'mes' && selectedMonthKey === opt.key;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          onClick={() => {
+                            setSelectedMonthKey(opt.key);
+                            setPeriodFilter('mes');
+                            setIsMonthMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-blue-50 text-blue-700 font-bold'
+                              : 'text-slate-700 hover:bg-slate-50 font-medium'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="truncate">{opt.label}</span>
+                            {opt.isCurrent && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-blue-100 text-blue-700 shrink-0">
+                                Atual
+                              </span>
+                            )}
+                          </div>
+                          {isActive && <Check size={14} className="text-blue-600 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           {overdueReceivables.length > 0 && (

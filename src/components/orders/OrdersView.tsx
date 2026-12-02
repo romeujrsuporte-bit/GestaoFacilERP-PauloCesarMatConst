@@ -59,6 +59,7 @@ import { ReceiptModal } from '../common/ReceiptModal';
 import { SaleConfirmationModal } from '../common/SaleConfirmationModal';
 import { FullCustomerModal } from '../common/FullCustomerModal';
 import { PriceLookupModal } from '../common/PriceLookupModal';
+import { DateInputBR } from '../common/DateInputBR';
 import { EditOrderModal } from './EditOrderModal';
 import { CustomerSearchCombobox } from './CustomerSearchCombobox';
 import { toast } from '../../services/toast';
@@ -4196,22 +4197,22 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               {/* Data Início */}
               <div>
                 <label className="block text-slate-500 font-medium mb-1">De (Início):</label>
-                <input
-                  type="date"
+                <DateInputBR
                   value={startDate}
-                  onChange={(e) => setStartDate(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 font-medium"
+                  onChange={setStartDate}
+                  ariaLabel="Data de início (dd/mm/aaaa)"
+                  align="right"
                 />
               </div>
 
               {/* Data Fim */}
               <div>
                 <label className="block text-slate-500 font-medium mb-1">Até (Fim):</label>
-                <input
-                  type="date"
+                <DateInputBR
                   value={endDate}
-                  onChange={(e) => setEndDate(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 font-medium"
+                  onChange={setEndDate}
+                  ariaLabel="Data de fim (dd/mm/aaaa)"
+                  align="right"
                 />
               </div>
             </div>
