@@ -1436,16 +1436,468 @@ export class Database {
     } catch {}
   }
 
+  private static readonly REMOTE_KNOWN_IDS_KEY = DB_KEY_PREFIX + 'remote_known_ids_v1';
+  private static readonly PENDING_DELETIONS_KEY = DB_KEY_PREFIX + 'pending_deletions_v1';
+  private static readonly LOCAL_DIRTY_IDS_KEY = DB_KEY_PREFIX + 'local_dirty_ids_v1';
+
+  private static readonly TRACKED_ARRAY_COLLECTIONS: ReadonlyArray<keyof DatabaseState> = [
+    'companies',
+    'users',
+    'stockLocations',
+    'products',
+    'components',
+    'customers',
+    'suppliers',
+    'orders',
+    'cashRegisters',
+    'accountsReceivable',
+    'accountsPayable',
+    'purchaseOrders',
+    'purchaseReceipts',
+    'productionOrders',
+    'transferOrders',
+    'inventoryCounts',
+    'paymentMethods',
+    'financialAccounts',
+    'paymentTermsList',
+    'deliveryRoutes',
+    'deliveryDrivers',
+    'deliveryVehicles',
+    'deliveryManifests',
+    'marketAreas',
+    'cities',
+    'neighborhoods',
+    'companyStockTransfers',
+    'chartOfAccounts',
+    'nfeImportHistory',
+    'supplierProductMappings',
+    'salesReturns',
+    'customerVouchers',
+  ];
+
+  // Coleções cujos itens devem receber carimbo automático de updatedAt quando alterados localmente
+  private static readonly AUTO_TIMESTAMP_COLLECTIONS = new Set<keyof DatabaseState>([
+    'products',
+    'customers',
+    'suppliers',
+    'orders',
+    'components',
+    'stockLocations',
+    'cashRegisters',
+    'accountsReceivable',
+    'accountsPayable',
+    'purchaseOrders',
+    'purchaseReceipts',
+    'productionOrders',
+    'transferOrders',
+    'inventoryCounts',
+    'deliveryRoutes',
+    'deliveryDrivers',
+    'deliveryVehicles',
+    'deliveryManifests',
+    'marketAreas',
+    'cities',
+    'neighborhoods',
+    'companyStockTransfers',
+    'chartOfAccounts',
+    'salesReturns',
+    'customerVouchers',
+    'users',
+    'companies',
+  ]);
+
+  private static lastPersistedFingerprints: Map<string, Map<string, string>> = new Map();
+  private static remoteKnownIdsCache: Record<string, string[]> | null = null;
+  private static pendingDeletionsCache: Record<string, Record<string, string>> | null = null;
+  private static localDirtyIdsCache: Record<string, Record<string, string>> | null = null;
+
+  private static isStorageAvailable(): boolean {
+    return typeof window !== 'undefined' && typeof localStorage !== 'undefined';
+  }
+
+  private static readJsonLedger<T>(key: string, fallback: T): T {
+    if (!this.isStorageAvailable()) return fallback;
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as T) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  private static writeJsonLedger(key: string, value: unknown): void {
+    if (!this.isStorageAvailable()) return;
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // ignore localStorage quota errors in auxiliary metadata
+    }
+  }
+
+  public static getRemoteKnownIds(): Record<string, string[]> {
+    if (!this.remoteKnownIdsCache) {
+      this.remoteKnownIdsCache = this.readJsonLedger<Record<string, string[]>>(this.REMOTE_KNOWN_IDS_KEY, {});
+    }
+    return this.remoteKnownIdsCache;
+  }
+
+  public static getPendingDeletions(): Record<string, Record<string, string>> {
+    if (!this.pendingDeletionsCache) {
+      this.pendingDeletionsCache = this.readJsonLedger<Record<string, Record<string, string>>>(
+        this.PENDING_DELETIONS_KEY,
+        {}
+      );
+    }
+    return this.pendingDeletionsCache;
+  }
+
+  public static getLocalDirtyIds(): Record<string, Record<string, string>> {
+    if (!this.localDirtyIdsCache) {
+      this.localDirtyIdsCache = this.readJsonLedger<Record<string, Record<string, string>>>(
+        this.LOCAL_DIRTY_IDS_KEY,
+        {}
+      );
+    }
+    return this.localDirtyIdsCache;
+  }
+
+  public static hasUnsyncedLocalMutations(): boolean {
+    const dirty = this.getLocalDirtyIds();
+    const dels = this.getPendingDeletions();
+    for (const col of Object.keys(dirty)) {
+      if (Object.keys(dirty[col] || {}).length > 0) return true;
+    }
+    for (const col of Object.keys(dels)) {
+      if (Object.keys(dels[col] || {}).length > 0) return true;
+    }
+    return false;
+  }
+
+  public static recordLocalDeletion(collectionKey: string, recordId: string, deletedAtIso?: string): void {
+    if (!collectionKey || !recordId) return;
+    const nowIso = deletedAtIso || new Date().toISOString();
+    const dels = this.getPendingDeletions();
+    if (!dels[collectionKey]) dels[collectionKey] = {};
+    dels[collectionKey][recordId] = nowIso;
+    const dirty = this.getLocalDirtyIds();
+    if (dirty[collectionKey] && recordId in dirty[collectionKey]) {
+      delete dirty[collectionKey][recordId];
+      this.writeJsonLedger(this.LOCAL_DIRTY_IDS_KEY, dirty);
+    }
+    this.writeJsonLedger(this.PENDING_DELETIONS_KEY, dels);
+  }
+
+  private static extractIdsMapFromState(state: DatabaseState): Record<string, string[]> {
+    const map: Record<string, string[]> = {};
+    for (const col of this.TRACKED_ARRAY_COLLECTIONS) {
+      const list = (state as Record<string, any>)[col];
+      if (Array.isArray(list)) {
+        map[col] = list
+          .filter((item) => item && typeof item.id === 'string' && item.id.length > 0)
+          .map((item) => item.id as string);
+      }
+    }
+    if (Array.isArray(state.stockBalances)) {
+      map['stockBalances'] = state.stockBalances
+        .filter((b) => b && b.productId && b.locationId)
+        .map((b) => `${b.productId}::${b.locationId}`);
+    }
+    return map;
+  }
+
+  private static computeMonotonicTimestamp(prevTimestamp: string | undefined, nowIso: string): string {
+    if (!prevTimestamp) return nowIso;
+    const prevMs = Date.parse(prevTimestamp);
+    const nowMs = Date.parse(nowIso);
+    if (Number.isFinite(prevMs) && (!Number.isFinite(nowMs) || prevMs >= nowMs)) {
+      return new Date(prevMs + 1).toISOString();
+    }
+    return nowIso;
+  }
+
+  private static captureLocalFingerprints(state: DatabaseState): void {
+    const nextMap = new Map<string, Map<string, string>>();
+    for (const col of this.TRACKED_ARRAY_COLLECTIONS) {
+      const list = (state as Record<string, any>)[col];
+      const colMap = new Map<string, string>();
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (item && typeof item.id === 'string' && item.id.length > 0) {
+            try {
+              colMap.set(item.id, JSON.stringify(item));
+            } catch {
+              colMap.set(item.id, String(item.updatedAt || ''));
+            }
+          }
+        }
+      }
+      nextMap.set(col, colMap);
+    }
+    const balMap = new Map<string, string>();
+    if (Array.isArray(state.stockBalances)) {
+      for (const bal of state.stockBalances) {
+        if (bal && bal.productId && bal.locationId) {
+          const k = `${bal.productId}::${bal.locationId}`;
+          try {
+            balMap.set(k, JSON.stringify(bal));
+          } catch {
+            balMap.set(k, String(bal.updatedAt || bal.quantity));
+          }
+        }
+      }
+    }
+    nextMap.set('stockBalances', balMap);
+    this.lastPersistedFingerprints = nextMap;
+  }
+
+  private static initializeSyncTrackingBaseline(state: DatabaseState): void {
+    this.captureLocalFingerprints(state);
+    // Se já houve sincronização anterior neste navegador mas ainda não existia o manifesto
+    // omni_erp_remote_known_ids_v1 (migração suave de clientes existentes), inicializa o manifesto
+    // preservando integridade e impedindo ressurreição de excluídos já no primeiro boot.
+    if (this.hasRemoteSyncCache() && this.isStorageAvailable()) {
+      const existingRaw = localStorage.getItem(this.REMOTE_KNOWN_IDS_KEY);
+      if (!existingRaw) {
+        this.remoteKnownIdsCache = this.extractIdsMapFromState(state);
+        this.writeJsonLedger(this.REMOTE_KNOWN_IDS_KEY, this.remoteKnownIdsCache);
+      }
+    }
+  }
+
+  /**
+   * Detecta automaticamente criações, alterações e exclusões locais no momento de Database.persist(),
+   * carimbando updatedAt monotônico nos registros modificados e registrando exclusões/dirty IDs
+   * para impedir perda de dados em edições concorrentes e ressurreição de excluídos.
+   */
+  private static trackLocalChangesOnPersist(state: DatabaseState): void {
+    if (this.lastPersistedFingerprints.size === 0) {
+      this.captureLocalFingerprints(state);
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const dels = this.getPendingDeletions();
+    const dirty = this.getLocalDirtyIds();
+    let delsChanged = false;
+    let dirtyChanged = false;
+
+    for (const col of this.TRACKED_ARRAY_COLLECTIONS) {
+      const prevColMap = this.lastPersistedFingerprints.get(col);
+      if (!prevColMap) continue;
+      const list = (state as Record<string, any>)[col];
+      if (!Array.isArray(list)) continue;
+
+      const currentIds = new Set<string>();
+      const shouldAutoStamp = this.AUTO_TIMESTAMP_COLLECTIONS.has(col);
+
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item || typeof item.id !== 'string' || item.id.length === 0) continue;
+        currentIds.add(item.id);
+
+        let currentFp: string;
+        try {
+          currentFp = JSON.stringify(item);
+        } catch {
+          currentFp = String(item.updatedAt || '');
+        }
+        const prevFp = prevColMap.get(item.id);
+
+        if (prevFp === undefined) {
+          // Novo registro criado localmente
+          if (shouldAutoStamp) {
+            if (!item.createdAt) item.createdAt = nowIso;
+            if (!item.updatedAt) item.updatedAt = nowIso;
+          }
+          if (!dirty[col]) dirty[col] = {};
+          dirty[col][item.id] = item.updatedAt || nowIso;
+          dirtyChanged = true;
+          if (dels[col] && item.id in dels[col]) {
+            delete dels[col][item.id];
+            delsChanged = true;
+          }
+        } else if (prevFp !== currentFp) {
+          // Registro existente modificado localmente
+          let prevUpdatedAt: string | undefined;
+          try {
+            const parsedPrev = JSON.parse(prevFp);
+            prevUpdatedAt = parsedPrev?.updatedAt || parsedPrev?.createdAt;
+          } catch {
+            prevUpdatedAt = undefined;
+          }
+          if (shouldAutoStamp) {
+            const existingCurrentUpdated = item.updatedAt;
+            if (!existingCurrentUpdated || (prevUpdatedAt && existingCurrentUpdated <= prevUpdatedAt)) {
+              item.updatedAt = this.computeMonotonicTimestamp(prevUpdatedAt, nowIso);
+            }
+          }
+          if (!dirty[col]) dirty[col] = {};
+          dirty[col][item.id] = item.updatedAt || nowIso;
+          dirtyChanged = true;
+          if (dels[col] && item.id in dels[col]) {
+            delete dels[col][item.id];
+            delsChanged = true;
+          }
+        }
+      }
+
+      // Detecta registros que existiam anteriormente e foram removidos localmente
+      for (const prevId of prevColMap.keys()) {
+        if (!currentIds.has(prevId)) {
+          if (!dels[col]) dels[col] = {};
+          dels[col][prevId] = nowIso;
+          delsChanged = true;
+          if (dirty[col] && prevId in dirty[col]) {
+            delete dirty[col][prevId];
+            dirtyChanged = true;
+          }
+        }
+      }
+    }
+
+    // Rastreamento de stockBalances por chave composta productId::locationId
+    const prevBalMap = this.lastPersistedFingerprints.get('stockBalances');
+    if (prevBalMap && Array.isArray(state.stockBalances)) {
+      const currentBalKeys = new Set<string>();
+      for (const bal of state.stockBalances) {
+        if (!bal || !bal.productId || !bal.locationId) continue;
+        const k = `${bal.productId}::${bal.locationId}`;
+        currentBalKeys.add(k);
+        let currentFp: string;
+        try {
+          currentFp = JSON.stringify(bal);
+        } catch {
+          currentFp = String(bal.updatedAt || bal.quantity);
+        }
+        const prevFp = prevBalMap.get(k);
+        if (prevFp === undefined) {
+          if (!bal.updatedAt) bal.updatedAt = nowIso;
+          if (!dirty['stockBalances']) dirty['stockBalances'] = {};
+          dirty['stockBalances'][k] = bal.updatedAt;
+          dirtyChanged = true;
+          if (dels['stockBalances'] && k in dels['stockBalances']) {
+            delete dels['stockBalances'][k];
+            delsChanged = true;
+          }
+        } else if (prevFp !== currentFp) {
+          let prevUpdatedAt: string | undefined;
+          try {
+            prevUpdatedAt = JSON.parse(prevFp)?.updatedAt;
+          } catch {
+            prevUpdatedAt = undefined;
+          }
+          if (!bal.updatedAt || (prevUpdatedAt && bal.updatedAt <= prevUpdatedAt)) {
+            bal.updatedAt = this.computeMonotonicTimestamp(prevUpdatedAt, nowIso);
+          }
+          if (!dirty['stockBalances']) dirty['stockBalances'] = {};
+          dirty['stockBalances'][k] = bal.updatedAt;
+          dirtyChanged = true;
+        }
+      }
+      for (const prevKey of prevBalMap.keys()) {
+        if (!currentBalKeys.has(prevKey)) {
+          if (!dels['stockBalances']) dels['stockBalances'] = {};
+          dels['stockBalances'][prevKey] = nowIso;
+          delsChanged = true;
+          if (dirty['stockBalances'] && prevKey in dirty['stockBalances']) {
+            delete dirty['stockBalances'][prevKey];
+            dirtyChanged = true;
+          }
+        }
+      }
+    }
+
+    if (delsChanged) {
+      this.writeJsonLedger(this.PENDING_DELETIONS_KEY, dels);
+    }
+    if (dirtyChanged) {
+      this.writeJsonLedger(this.LOCAL_DIRTY_IDS_KEY, dirty);
+    }
+    this.captureLocalFingerprints(state);
+  }
+
+  private static clearSyncTrackingLedgers(): void {
+    this.remoteKnownIdsCache = {};
+    this.pendingDeletionsCache = {};
+    this.localDirtyIdsCache = {};
+    this.lastPersistedFingerprints = new Map();
+    if (this.isStorageAvailable()) {
+      try {
+        localStorage.removeItem(this.REMOTE_KNOWN_IDS_KEY);
+        localStorage.removeItem(this.PENDING_DELETIONS_KEY);
+        localStorage.removeItem(this.LOCAL_DIRTY_IDS_KEY);
+      } catch {}
+    }
+  }
+
   public static hasRemoteSyncCache(): boolean {
-    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
+    if (!this.isStorageAvailable()) return false;
     return Boolean(localStorage.getItem(DB_KEY_PREFIX + 'last_remote_sync'));
   }
 
-  public static markRemoteSynced(syncTime?: string): void {
-    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
-    try {
-      localStorage.setItem(DB_KEY_PREFIX + 'last_remote_sync', syncTime || new Date().toISOString());
-    } catch {}
+  public static markRemoteSynced(
+    syncTime?: string,
+    syncedState?: DatabaseState,
+    syncedCutoffIso?: string
+  ): void {
+    const effectiveSyncTime = syncTime || new Date().toISOString();
+    const cutoff = syncedCutoffIso || effectiveSyncTime;
+
+    if (this.isStorageAvailable()) {
+      try {
+        localStorage.setItem(DB_KEY_PREFIX + 'last_remote_sync', effectiveSyncTime);
+      } catch {}
+    }
+
+    const referenceState = syncedState || this.state;
+    if (referenceState) {
+      const nextKnownIds = this.extractIdsMapFromState(referenceState);
+      this.remoteKnownIdsCache = nextKnownIds;
+      this.writeJsonLedger(this.REMOTE_KNOWN_IDS_KEY, nextKnownIds);
+
+      // Limpa dirty IDs cujo timestamp já foi incluído na gravação confirmada (preservando edições feitas em voo)
+      const dirty = this.getLocalDirtyIds();
+      let dirtyChanged = false;
+      for (const col of Object.keys(dirty)) {
+        const colDirty = dirty[col];
+        if (!colDirty) continue;
+        for (const id of Object.keys(colDirty)) {
+          if (!colDirty[id] || colDirty[id] <= cutoff) {
+            delete colDirty[id];
+            dirtyChanged = true;
+          }
+        }
+        if (Object.keys(colDirty).length === 0) {
+          delete dirty[col];
+        }
+      }
+      if (dirtyChanged) {
+        this.writeJsonLedger(this.LOCAL_DIRTY_IDS_KEY, dirty);
+      }
+
+      // Limpa exclusões pendentes que já foram confirmadas ausentes no estado sincronizado
+      const dels = this.getPendingDeletions();
+      let delsChanged = false;
+      for (const col of Object.keys(dels)) {
+        const colDels = dels[col];
+        if (!colDels) continue;
+        const presentInSynced = new Set(nextKnownIds[col] || []);
+        for (const id of Object.keys(colDels)) {
+          if (!presentInSynced.has(id) && (!colDels[id] || colDels[id] <= cutoff)) {
+            delete colDels[id];
+            delsChanged = true;
+          }
+        }
+        if (Object.keys(colDels).length === 0) {
+          delete dels[col];
+        }
+      }
+      if (delsChanged) {
+        this.writeJsonLedger(this.PENDING_DELETIONS_KEY, dels);
+      }
+    }
   }
 
   public static load(): DatabaseState {
@@ -1457,6 +1909,9 @@ export class Database {
           const keysToReset = [
             DB_KEY_PREFIX + 'state',
             DB_KEY_PREFIX + 'last_remote_sync',
+            this.REMOTE_KNOWN_IDS_KEY,
+            this.PENDING_DELETIONS_KEY,
+            this.LOCAL_DIRTY_IDS_KEY,
             DB_KEY_PREFIX + 'bahia_demo_v2',
             DB_KEY_PREFIX + 'fleet_examples_v2',
             DB_KEY_PREFIX + 'pending_factory_reset',
@@ -1560,7 +2015,7 @@ export class Database {
             },
           ];
           this.state.accountsReceivable = [...(this.state.accountsReceivable || []), ...overdueSample];
-          this.persist();
+          this.writeStateToLocalStorage();
         }
 
         // Garante que existam pedidos de venda com origem 'externa_celular' para testes do módulo mobile (apenas modo demonstração)
@@ -1666,7 +2121,7 @@ export class Database {
           const uniqueExtToAdd = sampleExternalSales.filter((o) => !existingExtIds.has(o.id));
           if (uniqueExtToAdd.length > 0) {
             this.state.orders = [...uniqueExtToAdd, ...(this.state.orders || [])];
-            this.persist();
+            this.writeStateToLocalStorage();
           }
         }
 
@@ -1855,7 +2310,7 @@ export class Database {
           const uniqueBoToAdd = sampleBackofficeSales.filter((o) => !existingBoIds.has(o.id));
           if (uniqueBoToAdd.length > 0) {
             this.state.orders = [...uniqueBoToAdd, ...(this.state.orders || [])];
-            this.persist();
+            this.writeStateToLocalStorage();
           }
         }
 
@@ -2014,13 +2469,13 @@ export class Database {
               notes: 'Lote 03-C26 - Produção quinzenal',
             },
           ];
-          this.persist();
+          this.writeStateToLocalStorage();
         }
 
         // Garante que a lista de componentes com código próprio e matérias-primas associadas exista (apenas modo demonstração)
         if (!isCleanStart && this.state && (!this.state.components || this.state.components.length === 0)) {
           this.state.components = [...DEFAULT_COMPONENTS];
-          this.persist();
+          this.writeStateToLocalStorage();
         }
 
         // Harmoniza composições de produtos com os componentes cadastrados
@@ -2052,22 +2507,22 @@ export class Database {
             }
           });
           if (changed) {
-            this.persist();
+            this.writeStateToLocalStorage();
           }
         }
 
         // Garante que existam formas de pagamento, contas bancárias e prazos de pagamento
         if (this.state && (!this.state.paymentMethods || this.state.paymentMethods.length === 0)) {
           this.state.paymentMethods = [...DEFAULT_PAYMENT_METHODS];
-          this.persist();
+          this.writeStateToLocalStorage();
         }
         if (this.state && (!this.state.financialAccounts || this.state.financialAccounts.length === 0)) {
           this.state.financialAccounts = [...DEFAULT_FINANCIAL_ACCOUNTS];
-          this.persist();
+          this.writeStateToLocalStorage();
         }
         if (this.state && (!this.state.paymentTermsList || this.state.paymentTermsList.length === 0)) {
           this.state.paymentTermsList = [...DEFAULT_PAYMENT_TERMS];
-          this.persist();
+          this.writeStateToLocalStorage();
         } else if (this.state && this.state.paymentTermsList && this.state.paymentTermsList.length > 0) {
           const defaultTermIds = new Set(DEFAULT_PAYMENT_TERMS.map((d) => d.id));
           let termsUpdated = false;
@@ -2079,7 +2534,7 @@ export class Database {
             return t;
           });
           if (termsUpdated) {
-            this.persist();
+            this.writeStateToLocalStorage();
           }
         }
 
@@ -2181,15 +2636,20 @@ export class Database {
               });
             }
 
-            this.persist();
+            this.writeStateToLocalStorage();
           }
         }
 
         if (this.state) {
           let stateNeedsPersist = false;
+          const hasRemoteSynced = this.hasRemoteSyncCache();
 
-          // Garante a existência do depósito comercial para a matriz
-          if (this.state.stockLocations && !this.state.stockLocations.some((l) => l.id === 'loc-comercial' || l.name.toLowerCase() === 'comercial')) {
+          // Garante a existência do depósito comercial para a matriz (apenas se ainda não houver base remota sincronizada ou se estiver vazio)
+          if (
+            this.state.stockLocations &&
+            (!hasRemoteSynced || this.state.stockLocations.length === 0) &&
+            !this.state.stockLocations.some((l) => l.id === 'loc-comercial' || l.name.toLowerCase() === 'comercial')
+          ) {
             this.state.stockLocations.unshift({
               id: 'loc-comercial',
               code: 'COM-01',
@@ -2202,8 +2662,8 @@ export class Database {
             stateNeedsPersist = true;
           }
 
-          // Garante que cada empresa cadastrada (matriz ou filial) tenha ao menos um depósito comercial ativo
-          if (this.state.companies && this.state.stockLocations) {
+          // Garante que cada empresa cadastrada tenha depósito comercial apenas no setup inicial (não muta base sincronizada em F5)
+          if (!hasRemoteSynced && this.state.companies && this.state.stockLocations) {
             for (const comp of this.state.companies) {
               const hasCompLoc = this.state.stockLocations.some(
                 (l) => l.companyId === comp.id && l.status === 'ativo'
@@ -2223,7 +2683,7 @@ export class Database {
             }
           }
 
-          if (!this.state.companyStockTransfers) {
+          if (!this.state.companyStockTransfers && !hasRemoteSynced) {
             this.state.companyStockTransfers = [];
           }
 
@@ -2353,7 +2813,7 @@ export class Database {
             this.state.stockControlConfig = { ...DEFAULT_STOCK_CONTROL_CONFIG };
             stateNeedsPersist = true;
           }
-          if (this.state.customers && this.state.customers.length > 0) {
+          if (!isCleanStart && this.state.customers && this.state.customers.length > 0) {
             this.state.customers = this.state.customers.map((c) => {
               if (!c.deliveryRouteId || !c.marketArea || !c.sellerName) {
                 stateNeedsPersist = true;
@@ -2526,7 +2986,7 @@ export class Database {
           }
 
           if (stateNeedsPersist) {
-            this.persist();
+            this.writeStateToLocalStorage();
           }
         }
 
@@ -2534,6 +2994,9 @@ export class Database {
           this.state.salesReturns = [];
         }
 
+        if (this.state) {
+          this.initializeSyncTrackingBaseline(this.state);
+        }
         return this.state!;
       }
     } catch (e) {
@@ -2547,7 +3010,8 @@ export class Database {
       } catch {}
     }
     this.state = this.getCleanZeroState(false);
-    this.persist();
+    this.captureLocalFingerprints(this.state);
+    this.writeStateToLocalStorage();
     return this.state!;
   }
 
@@ -2641,7 +3105,13 @@ export class Database {
     }
   }
 
+  private static lastPersistTimestampMs = 0;
+
   public static persist() {
+    this.lastPersistTimestampMs = Date.now();
+    if (this.state) {
+      this.trackLocalChangesOnPersist(this.state);
+    }
     this.refreshStateReferences();
     this.writeStateToLocalStorage();
     this.notify();
@@ -2661,6 +3131,7 @@ export class Database {
     const preservedTerms = (this.state?.paymentTermsList || []).filter(
       (t) => t.isSystemDefault !== false
     );
+    this.clearSyncTrackingLedgers();
     if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       localStorage.setItem(DB_KEY_PREFIX + 'clean_start', 'true');
       localStorage.setItem(DB_KEY_PREFIX + 'pending_factory_reset', 'true');
@@ -4413,10 +4884,410 @@ export class Database {
   }
 
   /**
+   * Calcula a reconciliação entre o estado local e o estado remoto de forma pura (sem mutar this.state),
+   * permitindo seu uso seguro tanto em onSnapshot quanto dentro de runTransaction no Firestore.
+   *
+   * Regras de integridade garantidas:
+   * - Alterações concorrentes em registros diferentes (ex: PC A edita Produto 1, PC B edita Produto 2)
+   *   são preservadas integralmente sem sobrescrita mútua.
+   * - Exclusões remotas feitas enquanto um computador estava desligado/fechado são respeitadas via
+   *   manifesto persistido remoteKnownIds (sem ressurreição após F5).
+   * - Exclusões locais feitas offline são preservadas via pendingDeletions até confirmação no servidor.
+   * - Registros novos criados localmente offline (ausentes de remoteKnownIds) são sempre preservados.
+   */
+  public static computeReconciledState(
+    local: DatabaseState,
+    remoteState: DatabaseState,
+    remoteSyncTime?: string,
+    options?: {
+      baseRemoteState?: Record<string, any> | null;
+      hasPendingLocalChanges?: boolean;
+      remoteKnownIds?: Record<string, string[]>;
+      pendingDeletions?: Record<string, Record<string, string>>;
+      localDirtyIds?: Record<string, Record<string, string>>;
+      lastRemoteSyncTime?: string | null;
+      isCleanStart?: boolean;
+      hasPriorRemoteSync?: boolean;
+    }
+  ): {
+    merged: boolean;
+    mergedState: DatabaseState;
+    localUnsyncedChanges: boolean;
+    bahiaMigrated: boolean;
+    adoptedRemoteDirectly: boolean;
+  } {
+    if (!remoteState || !Array.isArray(remoteState.companies)) {
+      return {
+        merged: false,
+        mergedState: local,
+        localUnsyncedChanges: false,
+        bahiaMigrated: false,
+        adoptedRemoteDirectly: false,
+      };
+    }
+
+    let hasLocalUnsynced = false;
+    const baseRemote = options?.baseRemoteState || null;
+    const remoteKnownIds = options?.remoteKnownIds || this.getRemoteKnownIds();
+    const pendingDeletions = options?.pendingDeletions || this.getPendingDeletions();
+    const localDirtyIds = options?.localDirtyIds || this.getLocalDirtyIds();
+    const lastRemoteSyncTime =
+      options?.lastRemoteSyncTime !== undefined
+        ? options.lastRemoteSyncTime
+        : this.isStorageAvailable()
+        ? localStorage.getItem(DB_KEY_PREFIX + 'last_remote_sync')
+        : null;
+
+    const isClean =
+      options?.isCleanStart !== undefined
+        ? options.isCleanStart
+        : this.isStorageAvailable() && localStorage.getItem(DB_KEY_PREFIX + 'clean_start') === 'true';
+
+    const hasPriorRemoteSync =
+      options?.hasPriorRemoteSync !== undefined
+        ? options.hasPriorRemoteSync
+        : this.hasRemoteSyncCache();
+
+    const hasAnyLocalDirtyOrDels =
+      Object.values(localDirtyIds).some((m) => m && Object.keys(m).length > 0) ||
+      Object.values(pendingDeletions).some((m) => m && Object.keys(m).length > 0);
+
+    // Se o navegador ainda não sincronizou anteriormente (estado local é apenas semente de fábrica / sessão vazia)
+    // e não possui alterações locais pendentes, adota diretamente o estado oficial da nuvem.
+    if (!hasPriorRemoteSync && !options?.hasPendingLocalChanges && !hasAnyLocalDirtyOrDels) {
+      const cleanRemoteUsers = this.stripPasswordsFromUsers(remoteState.users);
+      const adoptedState: DatabaseState = {
+        ...remoteState,
+        users: cleanRemoteUsers,
+        currentCompanyId:
+          local.currentCompanyId || remoteState.currentCompanyId || remoteState.companies[0]?.id || 'comp-matriz',
+        currentUserId: local.currentUserId || remoteState.currentUserId,
+      };
+      return {
+        merged: true,
+        mergedState: adoptedState,
+        localUnsyncedChanges: false,
+        bahiaMigrated: false,
+        adoptedRemoteDirectly: true,
+      };
+    }
+
+    const mergeArrays = <T extends { id: string }>(
+      localArr: T[] | undefined,
+      remoteArr: T[] | undefined,
+      collectionKey?: keyof DatabaseState,
+      markUnsynced: boolean = true
+    ): T[] => {
+      const localList = localArr || [];
+      const remoteList = remoteArr || [];
+      const colName = collectionKey ? String(collectionKey) : '';
+
+      const baseList =
+        collectionKey && baseRemote && Array.isArray(baseRemote[collectionKey])
+          ? (baseRemote[collectionKey] as T[])
+          : null;
+      const baseMap = new Map<string, T>();
+      if (baseList) {
+        baseList.forEach((bItem) => {
+          if (bItem && bItem.id) baseMap.set(bItem.id, bItem);
+        });
+      }
+
+      const remoteKnownSet = new Set<string>(colName ? remoteKnownIds[colName] || [] : []);
+      const colPendingDels = colName ? pendingDeletions[colName] || {} : {};
+      const colLocalDirty = colName ? localDirtyIds[colName] || {} : {};
+
+      const localMap = new Map<string, T>();
+      localList.forEach((item) => {
+        if (item && item.id) localMap.set(item.id, item);
+      });
+
+      const merged: T[] = [];
+      const seenIds = new Set<string>();
+
+      remoteList.forEach((rItem) => {
+        if (!rItem || !rItem.id) return;
+        seenIds.add(rItem.id);
+
+        const rUpdated = (rItem as any).updatedAt || (rItem as any).createdAt || '';
+        const pendingDeletedAt = colPendingDels[rItem.id];
+
+        // Exclusão local pendente (ex: item excluído offline ou antes do snapshot cruzar)
+        if (pendingDeletedAt && (!rUpdated || pendingDeletedAt >= rUpdated)) {
+          if (markUnsynced) hasLocalUnsynced = true;
+          return;
+        }
+
+        const lItem = localMap.get(rItem.id);
+        if (!lItem) {
+          merged.push(rItem);
+          return;
+        }
+
+        const lUpdated = (lItem as any).updatedAt || (lItem as any).createdAt || '';
+        const isLocallyDirty = Boolean(colLocalDirty[rItem.id]);
+
+        if (isLocallyDirty) {
+          const baseItem = baseMap.get(rItem.id);
+          let remoteChangedSinceBase = false;
+          if (baseItem) {
+            try {
+              remoteChangedSinceBase = JSON.stringify(baseItem) !== JSON.stringify(rItem);
+            } catch {
+              remoteChangedSinceBase = true;
+            }
+          }
+          // Se o servidor não alterou este registro específico, ou se a alteração local é mais recente/igual,
+          // preserva integralmente a alteração local (protege inclusive contra pequena diferença de relógio).
+          if (!remoteChangedSinceBase || !rUpdated || (lUpdated && lUpdated >= rUpdated)) {
+            merged.push(lItem);
+            if (markUnsynced) hasLocalUnsynced = true;
+          } else {
+            merged.push(rItem);
+          }
+        } else if (lUpdated && (!rUpdated || lUpdated > rUpdated) && markUnsynced) {
+          // Compatibilidade com edições locais legadas ainda sem dirty ledger
+          const sameContent = (() => {
+            try {
+              return JSON.stringify(lItem) === JSON.stringify(rItem);
+            } catch {
+              return false;
+            }
+          })();
+          if (!sameContent) {
+            merged.push(lItem);
+            hasLocalUnsynced = true;
+          } else {
+            merged.push(rItem);
+          }
+        } else {
+          merged.push(rItem);
+        }
+      });
+
+      localList.forEach((lItem) => {
+        if (!lItem || !lItem.id) return;
+        if (!seenIds.has(lItem.id)) {
+          const baseItem = baseMap.get(lItem.id);
+          const wasKnownRemotely = Boolean(baseItem) || remoteKnownSet.has(lItem.id);
+          const lUpdated = (lItem as any).updatedAt || (lItem as any).createdAt || '';
+          const isLocallyDirty = Boolean(colLocalDirty[lItem.id]);
+
+          if (wasKnownRemotely) {
+            // O item já existia no servidor em sincronização anterior e foi excluído por outro computador.
+            // NÃO ressuscita após F5 ou reconexão — só preserva se houve edição local explícita
+            // estritamente posterior ao último snapshot remoto.
+            const bUpdated = baseItem
+              ? (baseItem as any).updatedAt || (baseItem as any).createdAt || ''
+              : lastRemoteSyncTime || '';
+            const editedAfterRemoteDelete =
+              isLocallyDirty &&
+              Boolean(lUpdated) &&
+              (!bUpdated || lUpdated > bUpdated) &&
+              (!remoteSyncTime || lUpdated > remoteSyncTime);
+            if (editedAfterRemoteDelete) {
+              merged.push(lItem);
+              if (markUnsynced) hasLocalUnsynced = true;
+            }
+          } else {
+            // Registro novo criado localmente neste dispositivo e ainda nunca enviado à nuvem -> preserva!
+            merged.push(lItem);
+            if (markUnsynced) hasLocalUnsynced = true;
+          }
+        }
+      });
+
+      return merged;
+    };
+
+    const mergedDeletedUserIds = Array.from(
+      new Set([...(local.deletedUserIds || []), ...(remoteState.deletedUserIds || [])])
+    );
+
+    const mergedUsersRaw = this.stripPasswordsFromUsers(
+      mergeArrays(local.users, remoteState.users, 'users').filter((u) => !mergedDeletedUserIds.includes(u.id))
+    );
+    const normalizedUsers = this.normalizeUsersList(mergedUsersRaw);
+
+    const effectiveAuditClearedAt = [local.auditLogsClearedAt, remoteState.auditLogsClearedAt]
+      .filter((v): v is string => Boolean(v))
+      .sort()
+      .pop();
+    const filterClearedLogs = (logs: AuditLog[] | undefined) => {
+      const list = logs || [];
+      if (!effectiveAuditClearedAt) return list;
+      return list.filter((log) => (log.timestamp || '') > effectiveAuditClearedAt);
+    };
+    if (
+      local.auditLogsClearedAt &&
+      (!remoteState.auditLogsClearedAt || local.auditLogsClearedAt > remoteState.auditLogsClearedAt)
+    ) {
+      hasLocalUnsynced = true;
+    }
+
+    const mergedProducts = mergeArrays(local.products, remoteState.products, 'products');
+    const mergedProductIds = new Set(mergedProducts.map((p) => p.id));
+
+    const mergeStockBalances = (): ProductStockBalance[] => {
+      const localBals = local.stockBalances || [];
+      const remoteBals = remoteState.stockBalances || [];
+      const keyOf = (b: ProductStockBalance) => `${b.productId}::${b.locationId}`;
+
+      const baseBalMap = new Map<string, ProductStockBalance>();
+      if (baseRemote && Array.isArray(baseRemote.stockBalances)) {
+        (baseRemote.stockBalances as ProductStockBalance[]).forEach((b) => {
+          if (b && b.productId && b.locationId) baseBalMap.set(keyOf(b), b);
+        });
+      }
+
+      const remoteKnownBalSet = new Set<string>(remoteKnownIds['stockBalances'] || []);
+      const pendingBalDels = pendingDeletions['stockBalances'] || {};
+      const localDirtyBals = localDirtyIds['stockBalances'] || {};
+
+      const localMap = new Map<string, ProductStockBalance>();
+      localBals.forEach((b) => localMap.set(keyOf(b), b));
+
+      const merged: ProductStockBalance[] = [];
+      const seen = new Set<string>();
+
+      remoteBals.forEach((rBal) => {
+        const k = keyOf(rBal);
+        seen.add(k);
+        const rUpdated = rBal.updatedAt || '';
+        const pendingDelAt = pendingBalDels[k];
+        if (pendingDelAt && (!rUpdated || pendingDelAt >= rUpdated)) {
+          hasLocalUnsynced = true;
+          return;
+        }
+        const lBal = localMap.get(k);
+        if (!lBal) {
+          merged.push(rBal);
+          return;
+        }
+        const lUpdated = lBal.updatedAt || '';
+        const isDirty = Boolean(localDirtyBals[k]);
+        if (isDirty) {
+          const baseBal = baseBalMap.get(k);
+          const remoteChanged = baseBal ? JSON.stringify(baseBal) !== JSON.stringify(rBal) : false;
+          if (!remoteChanged || !rUpdated || (lUpdated && lUpdated >= rUpdated)) {
+            merged.push(lBal);
+            hasLocalUnsynced = true;
+          } else {
+            merged.push(rBal);
+          }
+        } else if (lUpdated && (!rUpdated || lUpdated > rUpdated) && JSON.stringify(lBal) !== JSON.stringify(rBal)) {
+          merged.push(lBal);
+          hasLocalUnsynced = true;
+        } else {
+          merged.push(rBal);
+        }
+      });
+
+      localBals.forEach((lBal) => {
+        const k = keyOf(lBal);
+        if (!seen.has(k)) {
+          // Se o produto associado foi excluído remotamente, não ressuscita o saldo órfão
+          if (!mergedProductIds.has(lBal.productId)) {
+            return;
+          }
+          const wasKnownRemotely = baseBalMap.has(k) || remoteKnownBalSet.has(k);
+          const isDirty = Boolean(localDirtyBals[k]);
+          if (wasKnownRemotely) {
+            if (isDirty && lBal.updatedAt && (!remoteSyncTime || lBal.updatedAt > remoteSyncTime)) {
+              merged.push(lBal);
+              hasLocalUnsynced = true;
+            }
+          } else if (isDirty || lBal.updatedAt || lBal.quantity !== 0 || lBal.reserved !== 0) {
+            merged.push(lBal);
+            hasLocalUnsynced = true;
+          }
+        }
+      });
+
+      return merged;
+    };
+    const mergedStockBalances = mergeStockBalances();
+
+    const mergedState: DatabaseState = {
+      ...remoteState,
+      currentCompanyId: local.currentCompanyId || remoteState.currentCompanyId,
+      currentUserId: local.currentUserId || remoteState.currentUserId,
+      ...(remoteState.deletedUserIds !== undefined || mergedDeletedUserIds.length > 0
+        ? { deletedUserIds: mergedDeletedUserIds }
+        : {}),
+      companies: mergeArrays(local.companies, remoteState.companies, 'companies'),
+      users: normalizedUsers.users,
+      customers: mergeArrays(local.customers, remoteState.customers, 'customers'),
+      suppliers: mergeArrays(local.suppliers, remoteState.suppliers, 'suppliers'),
+      products: mergedProducts,
+      components: mergeArrays(local.components, remoteState.components, 'components'),
+      orders: mergeArrays(local.orders, remoteState.orders, 'orders'),
+      deliveryRoutes: mergeArrays(local.deliveryRoutes, remoteState.deliveryRoutes, 'deliveryRoutes'),
+      deliveryDrivers: mergeArrays(local.deliveryDrivers, remoteState.deliveryDrivers, 'deliveryDrivers'),
+      deliveryVehicles: mergeArrays(local.deliveryVehicles, remoteState.deliveryVehicles, 'deliveryVehicles'),
+      ...(remoteState.deliveryManifests !== undefined || (local.deliveryManifests?.length ?? 0) > 0
+        ? { deliveryManifests: mergeArrays(local.deliveryManifests, remoteState.deliveryManifests, 'deliveryManifests') }
+        : {}),
+      stockLocations: mergeArrays(local.stockLocations, remoteState.stockLocations, 'stockLocations'),
+      productionOrders: mergeArrays(local.productionOrders, remoteState.productionOrders, 'productionOrders'),
+      purchaseOrders: mergeArrays(local.purchaseOrders, remoteState.purchaseOrders, 'purchaseOrders'),
+      purchaseReceipts: mergeArrays(local.purchaseReceipts, remoteState.purchaseReceipts, 'purchaseReceipts'),
+      transferOrders: mergeArrays(local.transferOrders, remoteState.transferOrders, 'transferOrders'),
+      inventoryCounts: mergeArrays(local.inventoryCounts, remoteState.inventoryCounts, 'inventoryCounts'),
+      accountsReceivable: mergeArrays(local.accountsReceivable, remoteState.accountsReceivable, 'accountsReceivable'),
+      accountsPayable: mergeArrays(local.accountsPayable, remoteState.accountsPayable, 'accountsPayable'),
+      cashRegisters: mergeArrays(local.cashRegisters, remoteState.cashRegisters, 'cashRegisters'),
+      auditLogs: mergeArrays(
+        filterClearedLogs(local.auditLogs),
+        filterClearedLogs(remoteState.auditLogs),
+        'auditLogs',
+        false
+      ).slice(0, 60),
+      ...(effectiveAuditClearedAt ? { auditLogsClearedAt: effectiveAuditClearedAt } : {}),
+      stockBalances: mergedStockBalances,
+      stockMovements: mergeArrays(local.stockMovements, remoteState.stockMovements, 'stockMovements', false).slice(0, 150),
+      paymentMethods: remoteState.paymentMethods || local.paymentMethods,
+      financialAccounts: mergeArrays(local.financialAccounts, remoteState.financialAccounts, 'financialAccounts'),
+      paymentTermsList: mergeArrays(local.paymentTermsList, remoteState.paymentTermsList, 'paymentTermsList'),
+      marketAreas: mergeArrays(local.marketAreas, remoteState.marketAreas, 'marketAreas'),
+      states: mergeArrays(local.states, remoteState.states, 'states', false),
+      cities: mergeArrays(local.cities, remoteState.cities, 'cities', false),
+      neighborhoods: mergeArrays(local.neighborhoods, remoteState.neighborhoods, 'neighborhoods'),
+      ...(remoteState.printerConfig || local.printerConfig
+        ? { printerConfig: remoteState.printerConfig || local.printerConfig }
+        : {}),
+      ...(remoteState.sidebarMenuConfig || local.sidebarMenuConfig
+        ? { sidebarMenuConfig: remoteState.sidebarMenuConfig || local.sidebarMenuConfig }
+        : {}),
+      ...(remoteState.companyStockTransfers !== undefined || (local.companyStockTransfers?.length ?? 0) > 0
+        ? { companyStockTransfers: mergeArrays(local.companyStockTransfers, remoteState.companyStockTransfers, 'companyStockTransfers') }
+        : {}),
+      chartOfAccounts: mergeArrays(local.chartOfAccounts, remoteState.chartOfAccounts, 'chartOfAccounts'),
+      salesReturns: mergeArrays(local.salesReturns, remoteState.salesReturns, 'salesReturns'),
+      ...(remoteState.customerVouchers !== undefined || (local.customerVouchers?.length ?? 0) > 0
+        ? { customerVouchers: mergeArrays(local.customerVouchers, remoteState.customerVouchers, 'customerVouchers') }
+        : {}),
+    };
+
+    // Impede que dados legados de SP/Sudeste vindos do Firestore reapareçam após a migração para Bahia
+    const bahiaMigrated = this.applyBahiaRegionalMigration(mergedState, true, isClean);
+    if (bahiaMigrated) {
+      hasLocalUnsynced = true;
+    }
+
+    return {
+      merged: true,
+      mergedState,
+      localUnsyncedChanges: hasLocalUnsynced,
+      bahiaMigrated,
+      adoptedRemoteDirectly: false,
+    };
+  }
+
+  /**
    * Reconcilia com segurança os dados locais com os dados do Firebase Firestore.
-   * Preserva quaisquer registros criados localmente enquanto offline e
-   * atualiza os registros existentes com as alterações da nuvem sem sobrescrever
-   * operações simultâneas nem perder cadastros existentes.
+   * Preserva alterações locais ainda não sincronizadas, impede sobrescrita concorrente
+   * e respeita exclusões remotas sem ressuscitar itens antigos após recarregar a página.
    */
   public static reconcileWithRemote(
     remoteState: DatabaseState,
@@ -4432,8 +5303,6 @@ export class Database {
       }
 
       const local = this.getState();
-      let hasLocalUnsynced = false;
-      const baseRemote = options?.baseRemoteState || null;
 
       // Somente durante um reset de fábrica pendente de envio à nuvem evita-se restaurar registros remotos antes da substituição
       const isPendingReset = this.hasPendingFactoryReset();
@@ -4441,254 +5310,18 @@ export class Database {
         return { merged: false, localUnsyncedChanges: true, bahiaMigrated: false };
       }
 
-      const isClean = typeof window !== 'undefined' && localStorage.getItem(DB_KEY_PREFIX + 'clean_start') === 'true';
-      const hasPriorRemoteSync = this.hasRemoteSyncCache();
-
-      // Se o navegador ainda não sincronizou anteriormente (estado local é apenas semente de fábrica / sessão anterior)
-      // e não possui operações pendentes na fila local, adota diretamente o estado oficial da nuvem.
-      if (!hasPriorRemoteSync && !options?.hasPendingLocalChanges) {
-        const cleanRemoteUsers = this.stripPasswordsFromUsers(remoteState.users);
-        const adoptedState: DatabaseState = {
-          ...remoteState,
-          users: cleanRemoteUsers,
-          currentCompanyId:
-            local.currentCompanyId || remoteState.currentCompanyId || remoteState.companies[0]?.id || 'comp-matriz',
-          currentUserId: local.currentUserId || remoteState.currentUserId,
-        };
-        const remoteMatriz =
-          adoptedState.companies?.find((c) => c.type === 'matriz') || adoptedState.companies?.[0];
-        if (remoteMatriz && remoteMatriz.cnpjCpf && remoteMatriz.cnpjCpf.trim() !== '') {
-          try {
-            if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-              localStorage.removeItem('gestaofacil_needs_matriz_setup');
-            }
-          } catch {}
-        }
-        this.state = adoptedState;
-        this.ensureValidCurrentCompanyForUser(undefined, { skipPersist: true });
-        this.writeStateToLocalStorage();
-        if (typeof window !== 'undefined' && typeof localStorage !== 'undefined' && remoteSyncTime) {
-          try {
-            localStorage.setItem(DB_KEY_PREFIX + 'last_remote_sync', remoteSyncTime);
-          } catch {
-            // ignore
-          }
-        }
-        this.notify();
-        return { merged: true, localUnsyncedChanges: false, bahiaMigrated: false };
+      const computed = this.computeReconciledState(local, remoteState, remoteSyncTime, options);
+      if (!computed.merged) {
+        return { merged: false, localUnsyncedChanges: false, bahiaMigrated: false };
       }
 
-      // Mescla coleções preservando itens locais não sincronizados por ID e alterações mais recentes.
-      // Quando temos baseRemote (snapshot anterior conhecido do servidor), distingue exclusões remotas
-      // intencionais de novos registros criados localmente neste dispositivo.
-      const mergeArrays = <T extends { id: string }>(
-        localArr: T[] | undefined,
-        remoteArr: T[] | undefined,
-        collectionKey?: keyof DatabaseState,
-        markUnsynced: boolean = true
-      ): T[] => {
-        const localList = localArr || [];
-        const remoteList = remoteArr || [];
-        const baseList =
-          collectionKey && baseRemote && Array.isArray(baseRemote[collectionKey])
-            ? (baseRemote[collectionKey] as T[])
-            : null;
-        const baseMap = new Map<string, T>();
-        if (baseList) {
-          baseList.forEach((bItem) => {
-            if (bItem && bItem.id) baseMap.set(bItem.id, bItem);
-          });
-        }
-
-        const localMap = new Map<string, T>();
-        localList.forEach((item) => {
-          if (item && item.id) localMap.set(item.id, item);
-        });
-
-        const merged: T[] = [];
-        const seenIds = new Set<string>();
-
-        remoteList.forEach((rItem) => {
-          if (!rItem || !rItem.id) return;
-          seenIds.add(rItem.id);
-          const lItem = localMap.get(rItem.id);
-          if (!lItem) {
-            merged.push(rItem);
-          } else {
-            const rUpdated = (rItem as any).updatedAt || (rItem as any).createdAt || '';
-            const lUpdated = (lItem as any).updatedAt || (lItem as any).createdAt || '';
-            if (lUpdated && (!rUpdated || lUpdated > rUpdated)) {
-              merged.push(lItem);
-              if (markUnsynced) hasLocalUnsynced = true;
-            } else {
-              merged.push(rItem);
-            }
-          }
-        });
-
-        localList.forEach((lItem) => {
-          if (!lItem || !lItem.id) return;
-          if (!seenIds.has(lItem.id)) {
-            const baseItem = baseMap.get(lItem.id);
-            if (baseItem) {
-              // O item já existia no último snapshot remoto conhecido e foi removido remotamente por outro dispositivo.
-              // Só preserva se houve alteração local mais recente após o baseItem.
-              const bUpdated = (baseItem as any).updatedAt || (baseItem as any).createdAt || '';
-              const lUpdated = (lItem as any).updatedAt || (lItem as any).createdAt || '';
-              if (lUpdated && bUpdated && lUpdated > bUpdated) {
-                merged.push(lItem);
-                if (markUnsynced) hasLocalUnsynced = true;
-              }
-            } else {
-              // Item criado localmente neste dispositivo ainda não presente no servidor -> preserva integralmente!
-              merged.push(lItem);
-              if (markUnsynced) hasLocalUnsynced = true;
-            }
-          }
-        });
-
-        return merged;
-      };
-
-      const mergedDeletedUserIds = Array.from(
-        new Set([...(local.deletedUserIds || []), ...(remoteState.deletedUserIds || [])])
-      );
-
-      const mergedUsersRaw = this.stripPasswordsFromUsers(
-        mergeArrays(local.users, remoteState.users, 'users').filter((u) => !mergedDeletedUserIds.includes(u.id))
-      );
-      const normalizedUsers = this.normalizeUsersList(mergedUsersRaw);
-
-      const effectiveAuditClearedAt = [local.auditLogsClearedAt, remoteState.auditLogsClearedAt]
-        .filter((v): v is string => Boolean(v))
-        .sort()
-        .pop();
-      const filterClearedLogs = (logs: AuditLog[] | undefined) => {
-        const list = logs || [];
-        if (!effectiveAuditClearedAt) return list;
-        return list.filter((log) => (log.timestamp || '') > effectiveAuditClearedAt);
-      };
-      if (
-        local.auditLogsClearedAt &&
-        (!remoteState.auditLogsClearedAt || local.auditLogsClearedAt > remoteState.auditLogsClearedAt)
-      ) {
-        hasLocalUnsynced = true;
-      }
-
-      const mergeStockBalances = (): ProductStockBalance[] => {
-        const localBals = local.stockBalances || [];
-        const remoteBals = remoteState.stockBalances || [];
-        const keyOf = (b: ProductStockBalance) => `${b.productId}::${b.locationId}`;
-        const localMap = new Map<string, ProductStockBalance>();
-        localBals.forEach((b) => localMap.set(keyOf(b), b));
-
-        const merged: ProductStockBalance[] = [];
-        const seen = new Set<string>();
-
-        remoteBals.forEach((rBal) => {
-          const k = keyOf(rBal);
-          seen.add(k);
-          const lBal = localMap.get(k);
-          if (!lBal) {
-            merged.push(rBal);
-          } else {
-            const rUpdated = rBal.updatedAt || '';
-            const lUpdated = lBal.updatedAt || '';
-            if (lUpdated && (!rUpdated || lUpdated > rUpdated)) {
-              merged.push(lBal);
-              hasLocalUnsynced = true;
-            } else {
-              merged.push(rBal);
-            }
-          }
-        });
-
-        localBals.forEach((lBal) => {
-          const k = keyOf(lBal);
-          if (!seen.has(k)) {
-            if (lBal.updatedAt || lBal.quantity !== 0 || lBal.reserved !== 0) {
-              merged.push(lBal);
-              hasLocalUnsynced = true;
-            }
-          }
-        });
-
-        return merged;
-      };
-      const mergedStockBalances = mergeStockBalances();
-
-      const mergedState: DatabaseState = {
-        ...remoteState,
-        currentCompanyId: local.currentCompanyId || remoteState.currentCompanyId,
-        currentUserId: local.currentUserId || remoteState.currentUserId,
-        ...(remoteState.deletedUserIds !== undefined || mergedDeletedUserIds.length > 0
-          ? { deletedUserIds: mergedDeletedUserIds }
-          : {}),
-        companies: mergeArrays(local.companies, remoteState.companies, 'companies'),
-        users: normalizedUsers.users,
-        customers: mergeArrays(local.customers, remoteState.customers, 'customers'),
-        suppliers: mergeArrays(local.suppliers, remoteState.suppliers, 'suppliers'),
-        products: mergeArrays(local.products, remoteState.products, 'products'),
-        components: mergeArrays(local.components, remoteState.components, 'components'),
-        orders: mergeArrays(local.orders, remoteState.orders, 'orders'),
-        deliveryRoutes: mergeArrays(local.deliveryRoutes, remoteState.deliveryRoutes, 'deliveryRoutes'),
-        deliveryDrivers: mergeArrays(local.deliveryDrivers, remoteState.deliveryDrivers, 'deliveryDrivers'),
-        deliveryVehicles: mergeArrays(local.deliveryVehicles, remoteState.deliveryVehicles, 'deliveryVehicles'),
-        ...(remoteState.deliveryManifests !== undefined || (local.deliveryManifests?.length ?? 0) > 0
-          ? { deliveryManifests: mergeArrays(local.deliveryManifests, remoteState.deliveryManifests, 'deliveryManifests') }
-          : {}),
-        stockLocations: mergeArrays(local.stockLocations, remoteState.stockLocations, 'stockLocations'),
-        productionOrders: mergeArrays(local.productionOrders, remoteState.productionOrders, 'productionOrders'),
-        purchaseOrders: mergeArrays(local.purchaseOrders, remoteState.purchaseOrders, 'purchaseOrders'),
-        purchaseReceipts: mergeArrays(local.purchaseReceipts, remoteState.purchaseReceipts, 'purchaseReceipts'),
-        transferOrders: mergeArrays(local.transferOrders, remoteState.transferOrders, 'transferOrders'),
-        inventoryCounts: mergeArrays(local.inventoryCounts, remoteState.inventoryCounts, 'inventoryCounts'),
-        accountsReceivable: mergeArrays(local.accountsReceivable, remoteState.accountsReceivable, 'accountsReceivable'),
-        accountsPayable: mergeArrays(local.accountsPayable, remoteState.accountsPayable, 'accountsPayable'),
-        cashRegisters: mergeArrays(local.cashRegisters, remoteState.cashRegisters, 'cashRegisters'),
-        auditLogs: mergeArrays(
-          filterClearedLogs(local.auditLogs),
-          filterClearedLogs(remoteState.auditLogs),
-          'auditLogs',
-          false
-        ).slice(0, 60),
-        ...(effectiveAuditClearedAt ? { auditLogsClearedAt: effectiveAuditClearedAt } : {}),
-        stockBalances: mergedStockBalances,
-        stockMovements: mergeArrays(local.stockMovements, remoteState.stockMovements, 'stockMovements'),
-        paymentMethods: remoteState.paymentMethods || local.paymentMethods,
-        financialAccounts: mergeArrays(local.financialAccounts, remoteState.financialAccounts, 'financialAccounts'),
-        paymentTermsList: mergeArrays(local.paymentTermsList, remoteState.paymentTermsList, 'paymentTermsList'),
-        marketAreas: mergeArrays(local.marketAreas, remoteState.marketAreas, 'marketAreas'),
-        states: mergeArrays(local.states, remoteState.states, 'states'),
-        cities: mergeArrays(local.cities, remoteState.cities, 'cities'),
-        neighborhoods: mergeArrays(local.neighborhoods, remoteState.neighborhoods, 'neighborhoods'),
-        ...(remoteState.printerConfig || local.printerConfig
-          ? { printerConfig: remoteState.printerConfig || local.printerConfig }
-          : {}),
-        ...(remoteState.sidebarMenuConfig || local.sidebarMenuConfig
-          ? { sidebarMenuConfig: remoteState.sidebarMenuConfig || local.sidebarMenuConfig }
-          : {}),
-        ...(remoteState.companyStockTransfers !== undefined || (local.companyStockTransfers?.length ?? 0) > 0
-          ? { companyStockTransfers: mergeArrays(local.companyStockTransfers, remoteState.companyStockTransfers, 'companyStockTransfers') }
-          : {}),
-        chartOfAccounts: mergeArrays(local.chartOfAccounts, remoteState.chartOfAccounts, 'chartOfAccounts'),
-        salesReturns: mergeArrays(local.salesReturns, remoteState.salesReturns, 'salesReturns'),
-        ...(remoteState.customerVouchers !== undefined || (local.customerVouchers?.length ?? 0) > 0
-          ? { customerVouchers: mergeArrays(local.customerVouchers, remoteState.customerVouchers, 'customerVouchers') }
-          : {}),
-      };
-
-      // Impede que dados legados de SP/Sudeste vindos do Firestore reapareçam após a migração para Bahia
-      const bahiaMigrated = this.applyBahiaRegionalMigration(mergedState, true, isClean);
-      if (bahiaMigrated) {
-        hasLocalUnsynced = true;
-      }
+      const mergedState = computed.mergedState;
 
       // Se a Matriz já foi configurada no banco remoto, desmarca a pendência local de setup inicial
       const remoteMatriz = mergedState.companies?.find((c) => c.type === 'matriz') || mergedState.companies?.[0];
       if (remoteMatriz && remoteMatriz.cnpjCpf && remoteMatriz.cnpjCpf.trim() !== '') {
         try {
-          if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+          if (this.isStorageAvailable()) {
             localStorage.removeItem('gestaofacil_needs_matriz_setup');
           }
         } catch {}
@@ -4696,8 +5329,23 @@ export class Database {
 
       this.state = mergedState;
       this.ensureValidCurrentCompanyForUser(undefined, { skipPersist: true });
+      this.captureLocalFingerprints(this.state);
       this.writeStateToLocalStorage();
-      if (typeof window !== 'undefined' && typeof localStorage !== 'undefined' && remoteSyncTime) {
+
+      // Atualiza manifesto de IDs conhecidos do servidor (sem apagar pendências locais ainda não enviadas)
+      const remoteKnownNow = this.extractIdsMapFromState(remoteState);
+      this.remoteKnownIdsCache = remoteKnownNow;
+      this.writeJsonLedger(this.REMOTE_KNOWN_IDS_KEY, remoteKnownNow);
+
+      if (computed.adoptedRemoteDirectly || !computed.localUnsyncedChanges) {
+        // Nenhuma pendência local restante -> limpa dirty/deletions confirmados
+        this.localDirtyIdsCache = {};
+        this.pendingDeletionsCache = {};
+        this.writeJsonLedger(this.LOCAL_DIRTY_IDS_KEY, {});
+        this.writeJsonLedger(this.PENDING_DELETIONS_KEY, {});
+      }
+
+      if (this.isStorageAvailable() && remoteSyncTime) {
         try {
           localStorage.setItem(DB_KEY_PREFIX + 'last_remote_sync', remoteSyncTime);
         } catch {
@@ -4705,7 +5353,11 @@ export class Database {
         }
       }
       this.notify();
-      return { merged: true, localUnsyncedChanges: hasLocalUnsynced, bahiaMigrated };
+      return {
+        merged: true,
+        localUnsyncedChanges: computed.localUnsyncedChanges,
+        bahiaMigrated: computed.bahiaMigrated,
+      };
     } catch (e) {
       console.error('Erro na reconciliação de dados com Firebase:', e);
       return { merged: false, localUnsyncedChanges: false, bahiaMigrated: false };
@@ -5388,7 +6040,9 @@ export class Database {
     if (s.auditLogs.length > 60) {
       s.auditLogs = s.auditLogs.slice(0, 60);
     }
-    if (!skipPersist) {
+    // Evita gravação duplicada no Firestore quando um persist() da operação principal acabou de ocorrer
+    const recentlyPersisted = Date.now() - this.lastPersistTimestampMs < 2500;
+    if (!skipPersist && !recentlyPersisted) {
       this.persist();
     } else {
       this.writeStateToLocalStorage();
@@ -10561,6 +11215,7 @@ export class Database {
         role: 'admin',
         email: 'romeujr.suporte@gmail.com',
         companyId: companyMatrizId,
+        defaultCompanyId: companyMatrizId,
         status: 'ativo',
         permissions: {
           canViewCosts: true,
@@ -10581,6 +11236,7 @@ export class Database {
           canViewProfitMargin: true,
           canViewProductCosts: true,
           canViewCashBalances: true,
+          customerVouchersMigrated: true,
         },
       },
     ];
@@ -10597,14 +11253,16 @@ export class Database {
       },
     ];
 
+    const seedTimestamp = '2026-01-01T00:00:00.000Z';
+
     const cashRegisters: CashRegister[] = [
       {
         id: 'cx-01',
         companyId: companyMatrizId,
         userId: 'usr-admin',
         userName: 'Administrador Geral',
-        openedAt: new Date().toISOString(),
-        closedAt: new Date().toISOString(),
+        openedAt: seedTimestamp,
+        closedAt: seedTimestamp,
         initialBalance: 0,
         status: 'fechado',
         movements: [],
@@ -10663,7 +11321,7 @@ export class Database {
           isDefault: true,
           status: 'ativo',
           notes: 'Caixa operacional diário',
-          createdAt: new Date().toISOString(),
+          createdAt: seedTimestamp,
         },
       ],
       paymentTermsList: [...DEFAULT_PAYMENT_TERMS],

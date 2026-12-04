@@ -297,14 +297,14 @@ export const PosQuickCustomerModal: React.FC<PosQuickCustomerModalProps> = ({
     };
 
     state.customers.unshift(newCust);
-    Database.persist();
-
     Database.addAuditLog(
       'CRIAR_CLIENTE_PDV',
       'PDV',
       newCust.id,
-      `Cliente ${newCust.name} (${newCust.code}) cadastrado no PDV Balcão por ${currentUserName}`
+      `Cliente ${newCust.name} (${newCust.code}) cadastrado no PDV Balcão por ${currentUserName}`,
+      true
     );
+    Database.persist();
 
     onCustomerSelected(newCust);
     toast.success(`Cliente "${newCust.name}" cadastrado e selecionado com sucesso no PDV!`, 'Cliente Cadastrado');

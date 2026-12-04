@@ -110,22 +110,47 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Testa a conectividade inicial com o Firestore
-export async function testFirestoreConnection(): Promise<boolean> {
-  try {
-    await getDocFromServer(doc(db, "test", "connection"));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("the client is offline")) {
-      console.warn("Firebase Firestore: cliente offline ou aguardando conexão.");
-    }
-    return false;
-  }
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
-// Executa verificação inicial
-if (typeof window !== "undefined") {
-  testFirestoreConnection();
+let connectionTestPromise: Promise<boolean> | null = null;
+
+// Testa a conectividade inicial com o Firestore (executa no máximo uma vez por sessão, com timeout)
+export async function testFirestoreConnection(): Promise<boolean> {
+  if (connectionTestPromise) {
+    return connectionTestPromise;
+  }
+  connectionTestPromise = (async () => {
+    try {
+      await withTimeout(
+        getDocFromServer(doc(db, "test", "connection")),
+        8000,
+        "Tempo esgotado ao testar conectividade com o Firestore."
+      );
+      return true;
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("the client is offline")) {
+        console.warn("Firebase Firestore: cliente offline ou aguardando conexão.");
+      }
+      return false;
+    }
+  })();
+  return connectionTestPromise;
 }
 
 export interface UserProfileDoc {
@@ -280,6 +305,17 @@ function isFirestorePermissionError(err: unknown): boolean {
   return code === 'permission-denied' || msg.includes('missing or insufficient permissions');
 }
 
+function isFirestoreQuotaError(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('quota limit exceeded')
+  );
+}
+
 async function ensureUserProfileDocBeforePull(
   uid: string,
   fbEmail: string,
@@ -289,19 +325,28 @@ async function ensureUserProfileDocBeforePull(
   existingStatus?: 'ativo' | 'inativo';
   existingCreatedAt?: string;
   existingProfile?: Partial<UserProfileDoc>;
+  transientError?: boolean;
 }> {
   const docPath = `users/${uid}`;
   const docRef = doc(db, 'users', uid);
   try {
-    // Prioriza leitura direta do servidor para refletir imediatamente vínculos/reparos feitos pelo Admin Master
+    // Prioriza leitura direta do servidor (com timeout) para refletir vínculos/reparos feitos pelo Admin Master
     let snap;
     try {
-      snap = await getDocFromServer(docRef);
+      snap = await withTimeout(
+        getDocFromServer(docRef),
+        10000,
+        `Tempo esgotado ao consultar perfil ${docPath} no servidor Firestore.`
+      );
     } catch (serverErr) {
       if (isFirestorePermissionError(serverErr)) {
         throw serverErr;
       }
-      snap = await getDoc(docRef);
+      snap = await withTimeout(
+        getDoc(docRef),
+        8000,
+        `Tempo esgotado ao consultar perfil ${docPath} no Firestore.`
+      );
     }
 
     if (snap.exists()) {
@@ -338,7 +383,11 @@ async function ensureUserProfileDocBeforePull(
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    await setDoc(docRef, initialDoc);
+    await withTimeout(
+      setDoc(docRef, initialDoc),
+      10000,
+      `Tempo esgotado ao criar perfil inicial ${docPath} no Firestore.`
+    );
     cachedFirestoreUserProfile = initialDoc;
     return {
       profileExists: true,
@@ -348,7 +397,7 @@ async function ensureUserProfileDocBeforePull(
     };
   } catch (err) {
     console.warn(`Aviso ao verificar perfil ${docPath} no Firestore:`, err);
-    return { profileExists: false };
+    return { profileExists: false, transientError: !isFirestorePermissionError(err) };
   }
 }
 
@@ -375,21 +424,31 @@ export async function fetchFirestoreUserProfile(
     return cachedFirestoreUserProfile;
   }
   try {
-    const snap = await getDoc(doc(db, 'users', uid));
+    const snap = await withTimeout(
+      getDoc(doc(db, 'users', uid)),
+      10000,
+      `Tempo esgotado ao consultar perfil users/${uid} no Firestore.`
+    );
     if (snap.exists()) {
       const data = snap.data() as Partial<UserProfileDoc>;
       cachedFirestoreUserProfile = { ...data, uid: data.uid || uid };
       return cachedFirestoreUserProfile;
     }
+    return null;
   } catch (err) {
     console.warn(`Aviso ao consultar perfil users/${uid} no Firestore:`, err);
+    // Em falhas transitórias (timeout/cota/rede), preserva cache local já validado deste mesmo UID
+    if (!isFirestorePermissionError(err) && cachedFirestoreUserProfile && cachedFirestoreUserProfile.uid === uid) {
+      return cachedFirestoreUserProfile;
+    }
+    return null;
   }
-  return null;
 }
 
 type RemotePullObserver = (
   remoteState: DatabaseState,
-  remoteRegisteredCompanyIds?: Record<string, boolean> | null
+  remoteRegisteredCompanyIds?: Record<string, boolean> | null,
+  remoteMeta?: { version?: number; updatedAt?: string }
 ) => void;
 
 let remotePullObserver: RemotePullObserver | null = null;
@@ -401,6 +460,7 @@ export function registerRemotePullObserver(observer: RemotePullObserver) {
 async function pullRemoteStateDirectly(): Promise<{
   ok: boolean;
   permissionDenied?: boolean;
+  quotaExceeded?: boolean;
   error?: string;
 }> {
   const state = Database.getState();
@@ -412,12 +472,20 @@ async function pullRemoteStateDirectly(): Promise<{
     const docRef = doc(db, 'erp_sync', targetCompId);
     let snap;
     try {
-      snap = await getDocFromServer(docRef);
+      snap = await withTimeout(
+        getDocFromServer(docRef),
+        12000,
+        `Tempo esgotado ao consultar sincronização (${docPath}) no servidor Firestore.`
+      );
     } catch (serverErr) {
-      if (isFirestorePermissionError(serverErr)) {
+      if (isFirestorePermissionError(serverErr) || isFirestoreQuotaError(serverErr)) {
         throw serverErr;
       }
-      snap = await getDoc(docRef);
+      snap = await withTimeout(
+        getDoc(docRef),
+        8000,
+        `Tempo esgotado ao consultar sincronização (${docPath}) no cache Firestore.`
+      );
     }
 
     if (snap.exists()) {
@@ -428,7 +496,11 @@ async function pullRemoteStateDirectly(): Promise<{
             data.state as DatabaseState,
             data.registeredCompanyIds && typeof data.registeredCompanyIds === 'object'
               ? (data.registeredCompanyIds as Record<string, boolean>)
-              : null
+              : null,
+            {
+              version: typeof data.version === 'number' ? data.version : undefined,
+              updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+            }
           );
         }
         Database.reconcileWithRemote(data.state as DatabaseState, data.updatedAt);
@@ -438,31 +510,15 @@ async function pullRemoteStateDirectly(): Promise<{
     return { ok: false };
   } catch (err) {
     const permissionDenied = isFirestorePermissionError(err);
+    const quotaExceeded = isFirestoreQuotaError(err);
     console.warn(`Aviso ao consultar sincronização (${docPath}) no Firestore:`, err);
     return {
       ok: false,
       permissionDenied,
+      quotaExceeded,
       error: err instanceof Error ? err.message : String(err || ''),
     };
   }
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(timeoutMessage));
-    }, timeoutMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
 }
 
 function createIsolatedSecondaryAuth(prefix: string): { secondaryApp: FirebaseApp; secondaryAuth: Auth } {
@@ -958,7 +1014,11 @@ export async function loginWithSystemCredentials(
 
   if (!isNetworkOffline) {
     try {
-      await signInWithEmailAndPassword(auth, fbEmail, fbPassword);
+      await withTimeout(
+        signInWithEmailAndPassword(auth, fbEmail, fbPassword),
+        15000,
+        'Tempo esgotado ao autenticar no Firebase Authentication. Verifique sua conexão e tente novamente.'
+      );
       firebaseSignedIn = true;
     } catch (authErr: any) {
       const code = authErr?.code || '';
@@ -1313,7 +1373,11 @@ export async function verifyDiscountAuthorizerCredentials(
         : getFirestore(secondaryApp);
 
     try {
-      const cred = await signInWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword);
+      const cred = await withTimeout(
+        signInWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword),
+        15000,
+        'Tempo esgotado ao validar as credenciais do autorizador.'
+      );
       if (!cred.user?.uid) {
         return {
           ok: false,
@@ -1326,7 +1390,11 @@ export async function verifyDiscountAuthorizerCredentials(
       authedDisplayName = cred.user.displayName || '';
 
       try {
-        const snap = await getDoc(doc(secondaryDb, 'users', authedUid));
+        const snap = await withTimeout(
+          getDoc(doc(secondaryDb, 'users', authedUid)),
+          8000,
+          'Tempo esgotado ao consultar perfil do autorizador.'
+        );
         if (snap.exists()) {
           firestoreProfile = snap.data() as Partial<UserProfileDoc>;
         }
@@ -1334,7 +1402,7 @@ export async function verifyDiscountAuthorizerCredentials(
         console.warn('Aviso ao consultar perfil /users/{uid} do autorizador:', profileErr);
       }
 
-      await signOut(secondaryAuth);
+      await withTimeout(signOut(secondaryAuth), 3000, 'Timeout signOut autorizador').catch(() => {});
     } catch (authErr: any) {
       const code = authErr?.code || '';
       if (
@@ -1438,7 +1506,11 @@ export async function deleteUserProfileInFirestore(targetUserId: string, firebas
 
   const docPath = `users/${docId}`;
   try {
-    await deleteDoc(doc(db, 'users', docId));
+    await withTimeout(
+      deleteDoc(doc(db, 'users', docId)),
+      10000,
+      `Tempo esgotado ao excluir perfil ${docPath} no Firestore.`
+    );
   } catch (err) {
     try {
       handleFirestoreError(err, OperationType.DELETE, docPath);
@@ -1471,11 +1543,12 @@ export function onFirebaseAuthStateChanged(callback: (user: User | null, loading
       const fbEmail = (firebaseUser.email || '').trim().toLowerCase();
       const isMaster = fbEmail === MASTER_ADMIN_EMAIL.toLowerCase();
 
-      // Quando online, valida o perfil oficial /users/{uid} no Firestore para bloquear usuários inativos ou sem vínculo válido
+      // Quando online, reutiliza o perfil recém-validado no cache (evita leitura duplicada no login)
+      // e consulta o Firestore apenas quando ainda não há cache em memória para este UID.
       let remoteProfile: Partial<UserProfileDoc> | null = null;
       const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
       if (!isMaster && isOnline) {
-        remoteProfile = await fetchFirestoreUserProfile(firebaseUser.uid, true);
+        remoteProfile = await fetchFirestoreUserProfile(firebaseUser.uid, false);
         const remoteDefaultComp = resolveUserDefaultCompanyId(remoteProfile);
         if (!remoteProfile || remoteProfile.status === 'inativo' || !isValidCompanyIdFormat(remoteDefaultComp)) {
           clearCachedFirestoreUserProfile();

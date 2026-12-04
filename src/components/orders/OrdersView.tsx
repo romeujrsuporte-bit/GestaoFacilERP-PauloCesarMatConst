@@ -1989,20 +1989,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       state.stockMovements = [...movements, ...state.stockMovements];
       state.orders = [newSaleOrder, ...updatedOrders];
       state.accountsReceivable = updatedReceivables;
-      Database.persist();
-
-      try {
-        await FirebaseSyncService.syncToFirebase(state, true);
-      } catch (errSync) {
-        console.warn('Aviso de sincronização Firebase:', errSync);
-      }
-
       Database.addAuditLog(
         'CONVERSAO_ORCAMENTO_VENDA',
         'VENDAS',
         newSaleOrder.id,
-        `Orçamento ${quote.number} convertido na Venda ${saleNumber} por ${currentUser.name}.`
+        `Orçamento ${quote.number} convertido na Venda ${saleNumber} por ${currentUser.name}.`,
+        true
       );
+      Database.persist();
+
+      try {
+        await FirebaseSyncService.syncToFirebase(state, false);
+      } catch (errSync) {
+        console.warn('Aviso de sincronização Firebase:', errSync);
+      }
 
       toast.success(`Orçamento ${quote.number} convertido com sucesso na Venda ${saleNumber}!`);
       setSelectedOrder(newSaleOrder);
@@ -2147,23 +2147,22 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         state.stockMovements = [...movements, ...state.stockMovements];
       }
 
-      // 6. Gravar persistência local e disparar sincronização com Firebase
-      Database.persist();
-      try {
-        await FirebaseSyncService.syncToFirebase(state, true);
-      } catch (errSync) {
-        console.warn('Aviso de sincronização Firebase:', errSync);
-      }
-
-      // 7. Registro de Auditoria
+      // 6. Registro de Auditoria + persistência local + sincronização diferencial no Firebase
       Database.addAuditLog(
         deletePermanently ? 'EXCLUSAO_PEDIDO' : 'CANCELAMENTO_PEDIDO',
         'VENDAS',
         order.id,
         `${deletePermanently ? 'Exclusão definitiva' : 'Cancelamento'} do pedido ${order.number} (${orderCompanyName}) por ${currentUser.name}. Motivo: ${cancellationReason}. ${
           movements.length > 0 ? `${movements.length} item(ns) estornado(s). ` : ''
-        }${deletedReceivablesCount > 0 ? `${deletedReceivablesCount} título(s) a receber excluído(s).` : ''}`
+        }${deletedReceivablesCount > 0 ? `${deletedReceivablesCount} título(s) a receber excluído(s).` : ''}`,
+        true
       );
+      Database.persist();
+      try {
+        await FirebaseSyncService.syncToFirebase(state, false);
+      } catch (errSync) {
+        console.warn('Aviso de sincronização Firebase:', errSync);
+      }
 
       // 8. Mensagem de feedback via toast
       const successMsg = deletePermanently

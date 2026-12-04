@@ -1017,12 +1017,13 @@ export const ProductsView: React.FC = () => {
 
   const executeInactivate = (product: Product) => {
     const state = Database.getState();
+    const nowIso = new Date().toISOString();
     state.products = state.products.map((p) =>
-      p.id === product.id ? { ...p, status: 'inativo' as const } : p
+      p.id === product.id ? { ...p, status: 'inativo' as const, updatedAt: nowIso } : p
     );
+    Database.addAuditLog('INATIVAR_PRODUTO', 'CADASTROS', product.id, `Produto ${product.code} inativado`, true);
     Database.persist();
     FirebaseSyncService.syncToFirebase().catch(console.error);
-    Database.addAuditLog('INATIVAR_PRODUTO', 'CADASTROS', product.id, `Produto ${product.code} inativado`);
     setConfirmInactivateProduct(null);
     setDbState({ ...Database.getState() });
   };
@@ -1031,9 +1032,9 @@ export const ProductsView: React.FC = () => {
     const state = Database.getState();
     state.products = state.products.filter((p) => p.id !== product.id);
     state.stockBalances = state.stockBalances.filter((b) => b.productId !== product.id);
+    Database.addAuditLog('EXCLUIR_PRODUTO', 'CADASTROS', product.id, `Produto ${product.code} excluído`, true);
     Database.persist();
     FirebaseSyncService.syncToFirebase().catch(console.error);
-    Database.addAuditLog('EXCLUIR_PRODUTO', 'CADASTROS', product.id, `Produto ${product.code} excluído`);
     setConfirmDeleteProduct(null);
     setDbState({ ...Database.getState() });
   };

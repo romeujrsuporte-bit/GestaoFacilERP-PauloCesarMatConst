@@ -1787,14 +1787,14 @@ export const PosView: React.FC<PosViewProps> = ({
       state.orders = [finalizedOrder, ...state.orders];
       state.cashRegisters = updatedCashRegisters;
       state.accountsReceivable = updatedReceivables;
-      Database.persist();
-
       Database.addAuditLog(
         'FINALIZAR_VENDA_PDV',
         'VENDAS',
         finalizedOrder.id,
-        `Venda PDV ${orderNumber} finalizada com sucesso. Total: ${formatCurrency(total)} via ${paymentMethod}`
+        `Venda PDV ${orderNumber} finalizada com sucesso. Total: ${formatCurrency(total)} via ${paymentMethod}`,
+        true
       );
+      Database.persist();
 
       const syncResult = await FirebaseSyncService.commitCriticalOperation({
         operationKey: `order:${finalizedOrder.id}`,
@@ -1858,13 +1858,14 @@ export const PosView: React.FC<PosViewProps> = ({
       movements: [],
     };
     Database.getState().cashRegisters.unshift(newRegister);
-    Database.persist();
     Database.addAuditLog(
       'ABERTURA_CAIXA',
       'FINANCEIRO',
       newRegister.id,
-      `Caixa aberto por ${currentUser.name} com fundo de troco de ${formatCurrency(initBalance)}`
+      `Caixa aberto por ${currentUser.name} com fundo de troco de ${formatCurrency(initBalance)}`,
+      true
     );
+    Database.persist();
     setShowOpenRegisterModal(false);
   };
 
@@ -1913,12 +1914,13 @@ export const PosView: React.FC<PosViewProps> = ({
               ...o,
               status: 'cancelado' as const,
               notes: `${o.notes || ''} [Cancelado em ${new Date().toLocaleString('pt-BR')}: ${cancelReason}]`,
+              updatedAt: nowIso,
             }
           : o
       );
 
       const updatedReceivables = dbState.accountsReceivable.map((rec) =>
-        rec.orderId === order.id ? { ...rec, status: 'cancelado' as const } : rec
+        rec.orderId === order.id ? { ...rec, status: 'cancelado' as const, updatedAt: nowIso } : rec
       );
 
       const state = Database.getState();
@@ -1926,14 +1928,14 @@ export const PosView: React.FC<PosViewProps> = ({
       state.stockMovements = [...movements, ...state.stockMovements];
       state.orders = updatedOrders;
       state.accountsReceivable = updatedReceivables;
-      Database.persist();
-
       Database.addAuditLog(
         'CANCELAMENTO_VENDA',
         'VENDAS',
         order.id,
-        `Venda ${order.number} cancelada por ${currentUser.name}. Motivo: ${cancelReason}`
+        `Venda ${order.number} cancelada por ${currentUser.name}. Motivo: ${cancelReason}`,
+        true
       );
+      Database.persist();
 
       setCancellingOrderId(null);
       setCancelReason('');

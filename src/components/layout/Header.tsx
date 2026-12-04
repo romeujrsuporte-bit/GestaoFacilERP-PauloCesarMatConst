@@ -13,6 +13,7 @@ import {
   User as UserIcon,
   RefreshCw,
   CloudOff,
+  CheckCircle2,
 } from 'lucide-react';
 import { Database } from '../../services/db';
 import { toast } from '../../services/toast';
@@ -66,15 +67,35 @@ export const Header: React.FC<HeaderProps> = ({
     });
   }, []);
 
-  const hasSyncError = syncStatus.status === 'error' || syncStatus.failedCount > 0;
-  const isSyncingOrPending = syncStatus.status === 'syncing' || syncStatus.pendingCount > 0;
-  const showSyncIcon = isSyncingOrPending || hasSyncError;
-  const syncIconTitle =
-    syncStatus.status === 'syncing'
-      ? 'Sincronizando dados com o Firebase...'
-      : hasSyncError
-      ? `Falha na sincronização com o Firebase: ${syncStatus.lastError || 'erro ao enviar alterações'} — clique para tentar novamente`
-      : `${syncStatus.pendingCount} operação(ões) aguardando sincronização com o Firebase — clique para enviar`;
+  const isSyncing = syncStatus.status === 'syncing';
+  const hasSyncError =
+    !isSyncing &&
+    (syncStatus.status === 'error' ||
+      syncStatus.status === 'offline' ||
+      syncStatus.failedCount > 0);
+  const isQuotaError = hasSyncError && syncStatus.lastErrorCode === 'QUOTA_EXCEEDED';
+  const isOfflineError = hasSyncError && syncStatus.lastErrorCode === 'OFFLINE';
+  const isPendingOnly = !isSyncing && !hasSyncError && syncStatus.pendingCount > 0;
+  const syncLabel = isSyncing
+    ? 'Sincronizando'
+    : isQuotaError
+    ? 'Erro (Cota)'
+    : isOfflineError
+    ? 'Offline'
+    : hasSyncError
+    ? 'Erro'
+    : isPendingOnly
+    ? `Pendente (${syncStatus.pendingCount})`
+    : 'Sincronizado';
+  const syncIconTitle = isSyncing
+    ? 'Sincronizando dados com o Firebase...'
+    : hasSyncError
+    ? `Falha na sincronização com o Firebase: ${syncStatus.lastError || 'erro ao enviar alterações'} — clique para tentar novamente`
+    : isPendingOnly
+    ? `${syncStatus.pendingCount} operação(ões) aguardando sincronização com o Firebase — clique para enviar agora`
+    : syncStatus.lastSyncAt
+    ? `Dados sincronizados com o Firebase (${new Date(syncStatus.lastSyncAt).toLocaleTimeString('pt-BR')}) — clique para verificar`
+    : 'Dados sincronizados com o Firebase — clique para verificar';
 
   // Fecha o menu de perfil ao clicar fora
   useEffect(() => {
@@ -210,33 +231,40 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
 
-        {/* Ícone discreto de sincronização com o Firebase próximo ao nome da empresa */}
-        {showSyncIcon && (
-          <button
-            type="button"
-            onClick={() => {
-              if (syncStatus.status !== 'syncing') {
-                FirebaseSyncService.retryPendingSync();
-              }
-            }}
-            title={syncIconTitle}
-            aria-label={syncIconTitle}
-            className={`hidden sm:inline-flex items-center justify-center w-8 h-8 rounded-xl border transition-colors cursor-pointer shrink-0 ${
-              hasSyncError && syncStatus.status !== 'syncing'
-                ? 'bg-rose-50 text-rose-600 border-rose-200 hover:bg-rose-100'
-                : 'bg-blue-50 text-blue-600 border-blue-200 hover:bg-blue-100'
-            }`}
-          >
-            {hasSyncError && syncStatus.status !== 'syncing' ? (
-              <CloudOff size={15} />
-            ) : (
-              <RefreshCw
-                size={15}
-                className={syncStatus.status === 'syncing' ? 'animate-spin' : ''}
-              />
-            )}
-          </button>
-        )}
+        {/* Botão de status da sincronização com o Firebase (Sincronizando / Sincronizado / Erro) */}
+        <button
+          type="button"
+          onClick={() => {
+            if (!isSyncing) {
+              FirebaseSyncService.retryPendingSync();
+            }
+          }}
+          disabled={isSyncing}
+          title={syncIconTitle}
+          aria-label={syncIconTitle}
+          className={`hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer shrink-0 disabled:cursor-wait ${
+            isSyncing
+              ? 'bg-blue-50 text-blue-700 border-blue-200'
+              : hasSyncError
+              ? isOfflineError
+                ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                : 'bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100'
+              : isPendingOnly
+              ? 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+              : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+          }`}
+        >
+          {isSyncing ? (
+            <RefreshCw size={14} className="animate-spin shrink-0" />
+          ) : hasSyncError ? (
+            <CloudOff size={14} className="shrink-0" />
+          ) : isPendingOnly ? (
+            <RefreshCw size={14} className="shrink-0" />
+          ) : (
+            <CheckCircle2 size={14} className="shrink-0" />
+          )}
+          <span className="hidden lg:inline whitespace-nowrap">{syncLabel}</span>
+        </button>
       </div>
 
       {/* Lado Direito: Atalhos F1, Notificações & Perfil de Usuário */}
@@ -417,32 +445,39 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
 
-        {showSyncIcon && (
-          <button
-            type="button"
-            onClick={() => {
-              if (syncStatus.status !== 'syncing') {
-                FirebaseSyncService.retryPendingSync();
-              }
-            }}
-            title={syncIconTitle}
-            aria-label={syncIconTitle}
-            className={`shrink-0 inline-flex items-center justify-center w-7 h-7 rounded-lg border cursor-pointer ${
-              hasSyncError && syncStatus.status !== 'syncing'
-                ? 'bg-rose-500/20 text-rose-300 border-rose-400/40'
-                : 'bg-blue-500/20 text-blue-300 border-blue-400/40'
-            }`}
-          >
-            {hasSyncError && syncStatus.status !== 'syncing' ? (
-              <CloudOff size={14} />
-            ) : (
-              <RefreshCw
-                size={14}
-                className={syncStatus.status === 'syncing' ? 'animate-spin' : ''}
-              />
-            )}
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => {
+            if (!isSyncing) {
+              FirebaseSyncService.retryPendingSync();
+            }
+          }}
+          disabled={isSyncing}
+          title={syncIconTitle}
+          aria-label={syncIconTitle}
+          className={`shrink-0 inline-flex items-center gap-1 h-7 px-2 rounded-lg border text-[10px] font-bold cursor-pointer disabled:cursor-wait ${
+            isSyncing
+              ? 'bg-blue-500/20 text-blue-200 border-blue-400/40'
+              : hasSyncError
+              ? isOfflineError
+                ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+                : 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+              : isPendingOnly
+              ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+              : 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+          }`}
+        >
+          {isSyncing ? (
+            <RefreshCw size={12} className="animate-spin shrink-0" />
+          ) : hasSyncError ? (
+            <CloudOff size={12} className="shrink-0" />
+          ) : isPendingOnly ? (
+            <RefreshCw size={12} className="shrink-0" />
+          ) : (
+            <CheckCircle2 size={12} className="shrink-0" />
+          )}
+          <span>{syncLabel}</span>
+        </button>
 
         <span
           className={`shrink-0 text-[10px] font-black uppercase px-2 py-0.5 rounded-full border ${

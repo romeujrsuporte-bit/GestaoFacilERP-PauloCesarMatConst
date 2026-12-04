@@ -76,7 +76,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
       ) {
         await updateFirebaseAuthPassword(newPassword);
       }
-      await FirebaseSyncService.syncToFirebase(DbService.getState(), true).catch(console.warn);
+      await FirebaseSyncService.syncToFirebase(DbService.getState(), false).catch(console.warn);
       setIsLoading(false);
       toast.success(`Senha de ${userToChange.name} alterada com sucesso!`);
       setCurrentPassword('');

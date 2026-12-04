@@ -185,7 +185,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     try {
       Database.updateCompanyLogo(currentCompany.id, tempLogoUrl.trim() || undefined);
       try {
-        await FirebaseSyncService.syncToFirebase(Database.getState(), true);
+        await FirebaseSyncService.syncToFirebase(Database.getState(), false);
       } catch {}
       toast.success(
         tempLogoUrl ? 'Logomarca da empresa cadastrada com sucesso!' : 'Logomarca removida com sucesso!',

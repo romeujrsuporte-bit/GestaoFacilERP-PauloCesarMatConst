@@ -107,6 +107,60 @@ export const OfflineNoticeBanner: React.FC = () => {
     );
   }
 
+  // 2b. Permissão negada ou sessão Firebase expirada (não confundir com erro de internet)
+  if (
+    (syncStatus.lastErrorCode === 'PERMISSION_DENIED' || syncStatus.lastErrorCode === 'AUTH_REQUIRED') &&
+    !dismissedQuotaWarning &&
+    Database.isSessionAuthenticated()
+  ) {
+    return (
+      <div
+        role="alert"
+        className="fixed bottom-4 right-4 z-[120] w-[calc(100%-2rem)] max-w-md bg-rose-50 text-rose-950 px-4 py-3.5 rounded-2xl shadow-xl border border-rose-300 flex items-start gap-3"
+      >
+        <div className="w-8 h-8 rounded-xl bg-rose-200/80 flex items-center justify-center shrink-0 mt-0.5">
+          <AlertTriangle size={16} className="text-rose-800" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-extrabold leading-snug">
+            {syncStatus.lastErrorCode === 'PERMISSION_DENIED'
+              ? 'Permissão negada no Firebase Firestore'
+              : 'Sessão do Firebase expirada'}
+          </p>
+          <p className="text-[11px] text-rose-800 leading-snug mt-0.5">
+            {syncStatus.lastError ||
+              'Suas alterações continuam salvas localmente neste dispositivo.'}
+          </p>
+          <div className="flex flex-wrap items-center gap-2 mt-2">
+            <button
+              type="button"
+              disabled={retryingQuota}
+              onClick={async () => {
+                setRetryingQuota(true);
+                try {
+                  await FirebaseSyncService.retryPendingSync();
+                } finally {
+                  setRetryingQuota(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 text-[11px] font-bold bg-white hover:bg-rose-100 text-rose-800 border border-rose-300 px-2.5 py-1 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw size={11} className={retryingQuota ? 'animate-spin' : ''} />
+              {retryingQuota ? 'Testando...' : 'Tentar novamente'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setDismissedQuotaWarning(true)}
+              className="text-[11px] font-bold text-rose-700 hover:text-rose-950 px-1.5 py-1 cursor-pointer ml-auto"
+            >
+              Fechar
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // 3. Alerta preventivo para Admin/Gerente caso o documento centralizado se aproxime do limite de 1 MB
   if (
     syncStatus.documentSizeWarning &&
