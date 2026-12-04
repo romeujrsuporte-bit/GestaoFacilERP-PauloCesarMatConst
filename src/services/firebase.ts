@@ -988,7 +988,7 @@ export async function loginWithSystemCredentials(
       updatedAt: new Date().toISOString(),
       permissions: {
         canViewCosts: profileRole === 'admin' || profileRole === 'gerente' || profileRole === 'financeiro',
-        canEditProducts: profileRole === 'admin' || profileRole === 'gerente',
+        canEditProducts: profileRole === 'admin' || profileRole === 'gerente' || profileRole === 'balconista',
         canDeleteRecords: profileRole === 'admin',
         canCancelSales: profileRole !== 'vendedor_externo',
         canAuthorizeDiscount: profileRole === 'admin' || profileRole === 'gerente' || profileRole === 'financeiro',

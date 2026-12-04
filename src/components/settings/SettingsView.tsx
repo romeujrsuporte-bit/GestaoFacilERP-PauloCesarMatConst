@@ -1000,7 +1000,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
       },
       balconista: {
         canViewCosts: false,
-        canEditProducts: false,
+        canEditProducts: true,
         canDeleteRecords: false,
         canCancelSales: false,
         canAuthorizeDiscount: false,

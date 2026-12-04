@@ -356,12 +356,13 @@ service cloud.firestore {
       sameOptionalField('registeredCompanyIds');
     }
 
-    // Permissões de gravação por módulo para o perfil Balconista (PDV Balcão / Pedidos / Devoluções)
-    // (Bloqueado de alterar usuários, empresas, produtos, compras, produção, expedição, contas a pagar e contas bancárias)
+    // Permissões de gravação por módulo para o perfil Balconista (PDV Balcão / Pedidos / Devoluções / Produtos)
+    // (Bloqueado de alterar usuários, empresas, compras, produção, expedição, contas a pagar e contas bancárias)
     function canBalconistaUpdateState() {
       return incoming().state.diff(existing().state).affectedKeys().hasOnly([
         'orders',
         'customers',
+        'products',
         'stockBalances',
         'stockMovements',
         'cashRegisters',

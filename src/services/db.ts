@@ -2425,7 +2425,7 @@ export class Database {
               phone: '(75) 98888-0006',
               permissions: {
                 canViewCosts: false,
-                canEditProducts: false,
+                canEditProducts: true,
                 canDeleteRecords: false,
                 canCancelSales: true,
                 canAuthorizeDiscount: false,
@@ -2443,7 +2443,7 @@ export class Database {
                 canViewProductCosts: false,
                 canViewCashBalances: false,
                 allowedMenuSections: ['inicio', 'vendas', 'cadastros'],
-                allowedSubItems: ['pos', 'orders', 'orders_quotes'],
+                allowedSubItems: ['pos', 'orders', 'orders_quotes', 'products'],
               },
             });
             stateNeedsPersist = true;
@@ -3172,7 +3172,6 @@ export class Database {
 
       const perms: UserPermissions = {
         canViewCosts: rawPerms.canViewCosts ?? (role === 'admin' || role === 'gerente' || role === 'financeiro'),
-        canEditProducts: rawPerms.canEditProducts ?? (role === 'admin' || role === 'gerente'),
         canDeleteRecords: rawPerms.canDeleteRecords ?? (role === 'admin'),
         canCancelSales: rawPerms.canCancelSales ?? (role !== 'vendedor_externo'),
         canAuthorizeDiscount: rawPerms.canAuthorizeDiscount ?? (role === 'admin' || role === 'gerente' || role === 'financeiro'),
@@ -3184,6 +3183,7 @@ export class Database {
         canAdjustStock: rawPerms.canAdjustStock ?? (role === 'admin' || role === 'gerente'),
         canCloseCashRegister: rawPerms.canCloseCashRegister ?? (role !== 'vendedor_externo'),
         ...rawPerms,
+        canEditProducts: isBalconista ? true : (rawPerms.canEditProducts ?? (role === 'admin' || role === 'gerente')),
         canViewGrossProfit: isBalconista ? false : (
           rawPerms.canViewGrossProfit !== undefined
             ? rawPerms.canViewGrossProfit
@@ -8713,7 +8713,7 @@ export class Database {
         phone: '(75) 98888-0003',
         permissions: {
           canViewCosts: false,
-          canEditProducts: false,
+          canEditProducts: true,
           canDeleteRecords: false,
           canCancelSales: false,
           canAuthorizeDiscount: false,

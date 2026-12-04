@@ -192,6 +192,7 @@ const FINANCEIRO_WRITABLE_KEYS = new Set<keyof DatabaseState>([
 const BALCONISTA_WRITABLE_KEYS = new Set<keyof DatabaseState>([
   'orders',
   'customers',
+  'products',
   'stockBalances',
   'stockMovements',
   'cashRegisters',

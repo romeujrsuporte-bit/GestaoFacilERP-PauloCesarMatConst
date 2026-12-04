@@ -188,6 +188,7 @@ export const ProductsView: React.FC = () => {
   const [salePriceInput, setSalePriceInput] = useState('0,00');
   const [maxDiscountInput, setMaxDiscountInput] = useState('0,00');
   const [companyPriceInputs, setCompanyPriceInputs] = useState<Record<string, string>>({});
+  const [isSavingProduct, setIsSavingProduct] = useState(false);
 
   const locations = dbState.stockLocations.filter((l) => l.companyId === currentCompany.id);
 
@@ -513,26 +514,27 @@ export const ProductsView: React.FC = () => {
     });
   };
 
-  const handleSaveProduct = (e: React.FormEvent) => {
+  const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingProduct) return;
 
     if (!formData.code?.trim() || !formData.description?.trim()) {
-      alert('Código e Descrição são campos obrigatórios.');
+      toast.warning('Código e Descrição são campos obrigatórios.', 'Dados Incompletos');
       return;
     }
 
     // Validações do recurso Embalagem Master
     if (formData.isMasterPack) {
       if (!formData.masterPackAssociatedProductId) {
-        alert('Por favor, selecione o Produto Unitário Associado que será vendido nesta Embalagem Master.');
+        toast.warning('Por favor, selecione o Produto Unitário Associado que será vendido nesta Embalagem Master.', 'Embalagem Master');
         return;
       }
       if (!formData.masterPackUnits || Number(formData.masterPackUnits) <= 0) {
-        alert('A quantidade de unidades por Embalagem Master deve ser maior que zero (ex: 10, 20 ou 30 unidades).');
+        toast.warning('A quantidade de unidades por Embalagem Master deve ser maior que zero (ex: 10, 20 ou 30 unidades).', 'Embalagem Master');
         return;
       }
       if (formData.masterPackAssociatedProductId === editingProduct?.id) {
-        alert('A Embalagem Master não pode ser associada a ela mesma.');
+        toast.warning('A Embalagem Master não pode ser associada a ela mesma.', 'Embalagem Master');
         return;
       }
     }
@@ -543,11 +545,11 @@ export const ProductsView: React.FC = () => {
     const rawMaxDiscVal = Number(formData.maxDiscountValue ?? 0);
     if (maxDiscEnabled) {
       if (!Number.isFinite(rawMaxDiscVal) || rawMaxDiscVal < 0) {
-        alert('O Desconto Máximo Permitido deve ser um valor numérico maior ou igual a zero.');
+        toast.warning('O Desconto Máximo Permitido deve ser um valor numérico maior ou igual a zero.', 'Desconto Inválido');
         return;
       }
       if (maxDiscType === 'percent' && rawMaxDiscVal > 100) {
-        alert('O Desconto Máximo Percentual não pode ultrapassar 100%.');
+        toast.warning('O Desconto Máximo Percentual não pode ultrapassar 100%.', 'Desconto Inválido');
         return;
       }
     }
@@ -569,98 +571,135 @@ export const ProductsView: React.FC = () => {
       (p) => p.code.toUpperCase() === formData.code?.toUpperCase() && p.id !== editingProduct?.id
     );
     if (existingWithCode) {
-      alert(`Já existe um produto com o código "${formData.code}". Utilize outro código.`);
+      toast.warning(`Já existe um produto com o código "${formData.code}". Utilize outro código.`, 'Código Duplicado');
       return;
     }
 
-    const state = Database.getState();
-    const assocProd = formData.isMasterPack
-      ? state.products.find((p) => p.id === formData.masterPackAssociatedProductId)
-      : null;
+    setIsSavingProduct(true);
+    try {
+      const state = Database.getState();
+      const assocProd = formData.isMasterPack
+        ? state.products.find((p) => p.id === formData.masterPackAssociatedProductId)
+        : null;
 
-    const masterPackData = {
-      isMasterPack: !!formData.isMasterPack,
-      masterPackAssociatedProductId: formData.isMasterPack ? formData.masterPackAssociatedProductId : undefined,
-      masterPackAssociatedProductCode: formData.isMasterPack ? (assocProd?.code || formData.masterPackAssociatedProductCode) : undefined,
-      masterPackAssociatedProductDescription: formData.isMasterPack ? (assocProd?.description || formData.masterPackAssociatedProductDescription) : undefined,
-      masterPackUnits: formData.isMasterPack ? Number(formData.masterPackUnits || 10) : undefined,
-      masterPackPackagingType: formData.isMasterPack ? (formData.masterPackPackagingType || 'caixa') : undefined,
-    };
-
-    if (editingProduct) {
-      // Atualizar existente
-      state.products = state.products.map((p) =>
-        p.id === editingProduct.id
-          ? ({
-              ...p,
-              ...formData,
-              ...masterPackData,
-              ...maxDiscountData,
-              referenceCode: (formData.referenceCode || '').trim(),
-              costPrice: Number(formData.costPrice || 0),
-              salePrice: Number(formData.salePrice || 0),
-              minStock: Number(formData.minStock || 0),
-              notes: (formData.notes || '').trim(),
-              showSaleAlert: !!formData.showSaleAlert,
-            } as Product)
-          : p
-      );
-      Database.addAuditLog('ATUALIZAR_PRODUTO', 'CADASTROS', editingProduct.id, `Produto ${formData.description} atualizado ${formData.isMasterPack ? '(Embalagem Master)' : ''}`);
-    } else {
-      // Criar novo produto
-      const newProd: Product = {
-        id: 'PROD-' + Date.now() + '-' + Math.random().toString(36).substring(2, 8),
-        code: formData.code!.trim(),
-        referenceCode: (formData.referenceCode || '').trim(),
-        description: formData.description!.trim(),
-        unit: formData.unit || 'UN',
-        costPrice: Number(formData.costPrice || 0),
-        salePrice: Number(formData.salePrice || 0),
-        family: formData.family || 'Geral',
-        group: formData.group || 'Geral',
-        barcode: formData.barcode || '',
-        minStock: Number(formData.minStock || 0),
-        productType: formData.productType || 'revenda',
-        hasComposition: !!formData.hasComposition,
-        defaultLocationId: formData.defaultLocationId || locations[0]?.id || 'loc-comercial',
-        status: formData.status || 'ativo',
-        notes: (formData.notes || '').trim(),
-        showSaleAlert: !!formData.showSaleAlert,
-        companyPrices: formData.companyPrices || {},
-        supplierId: formData.supplierId,
-        taxPercent: formData.taxPercent,
-        operatingExpensesPercent: formData.operatingExpensesPercent,
-        salesCommissionPercent: formData.salesCommissionPercent,
-        otherCostsPercent: formData.otherCostsPercent,
-        profitMarginPercent: formData.profitMarginPercent,
-        ...masterPackData,
-        ...maxDiscountData,
+      const masterPackData = {
+        isMasterPack: !!formData.isMasterPack,
+        masterPackAssociatedProductId: formData.isMasterPack ? formData.masterPackAssociatedProductId : undefined,
+        masterPackAssociatedProductCode: formData.isMasterPack ? (assocProd?.code || formData.masterPackAssociatedProductCode) : undefined,
+        masterPackAssociatedProductDescription: formData.isMasterPack ? (assocProd?.description || formData.masterPackAssociatedProductDescription) : undefined,
+        masterPackUnits: formData.isMasterPack ? Number(formData.masterPackUnits || 10) : undefined,
+        masterPackPackagingType: formData.isMasterPack ? (formData.masterPackPackagingType || 'caixa') : undefined,
       };
-      state.products.unshift(newProd);
 
-      // Criar registros de saldo inicial zerado para cada empresa cadastrada
-      dbState.companies.forEach((comp) => {
-        const compLoc = StockEngine.getCompanyDefaultLocation(dbState.stockLocations, comp.id);
-        const locId = compLoc?.id || newProd.defaultLocationId;
-        const exists = state.stockBalances.some((b) => b.productId === newProd.id && b.locationId === locId);
-        if (!exists) {
-          state.stockBalances.push({
-            productId: newProd.id,
-            locationId: locId,
-            companyId: comp.id,
-            quantity: 0,
-            reserved: 0,
-            minStock: newProd.minStock,
-          });
+      const isEditing = !!editingProduct;
+      const savedDescription = formData.description!.trim();
+
+      if (editingProduct) {
+        // Atualizar existente preservando o preço de custo caso o perfil não tenha permissão de custos
+        const safeCostPrice = canViewCosts
+          ? Number(formData.costPrice || 0)
+          : Number(editingProduct.costPrice || 0);
+        state.products = state.products.map((p) =>
+          p.id === editingProduct.id
+            ? ({
+                ...p,
+                ...formData,
+                ...masterPackData,
+                ...maxDiscountData,
+                code: formData.code!.trim(),
+                description: savedDescription,
+                referenceCode: (formData.referenceCode || '').trim(),
+                costPrice: safeCostPrice,
+                salePrice: Number(formData.salePrice || 0),
+                minStock: Number(formData.minStock || 0),
+                notes: (formData.notes || '').trim(),
+                showSaleAlert: !!formData.showSaleAlert,
+              } as Product)
+            : p
+        );
+        Database.addAuditLog('ATUALIZAR_PRODUTO', 'CADASTROS', editingProduct.id, `Produto ${savedDescription} atualizado ${formData.isMasterPack ? '(Embalagem Master)' : ''}`);
+      } else {
+        // Criar novo produto
+        const newProd: Product = {
+          id: 'PROD-' + Date.now() + '-' + Math.random().toString(36).substring(2, 8),
+          code: formData.code!.trim(),
+          referenceCode: (formData.referenceCode || '').trim(),
+          description: savedDescription,
+          unit: formData.unit || 'UN',
+          costPrice: canViewCosts ? Number(formData.costPrice || 0) : 0,
+          salePrice: Number(formData.salePrice || 0),
+          family: formData.family || 'Geral',
+          group: formData.group || 'Geral',
+          barcode: formData.barcode || '',
+          minStock: Number(formData.minStock || 0),
+          productType: formData.productType || 'revenda',
+          hasComposition: !!formData.hasComposition,
+          defaultLocationId: formData.defaultLocationId || locations[0]?.id || 'loc-comercial',
+          status: formData.status || 'ativo',
+          notes: (formData.notes || '').trim(),
+          showSaleAlert: !!formData.showSaleAlert,
+          companyPrices: formData.companyPrices || {},
+          supplierId: formData.supplierId,
+          taxPercent: formData.taxPercent,
+          operatingExpensesPercent: formData.operatingExpensesPercent,
+          salesCommissionPercent: formData.salesCommissionPercent,
+          otherCostsPercent: formData.otherCostsPercent,
+          profitMarginPercent: formData.profitMarginPercent,
+          ...masterPackData,
+          ...maxDiscountData,
+        };
+        state.products.unshift(newProd);
+
+        // Criar registros de saldo inicial zerado para cada empresa cadastrada
+        dbState.companies.forEach((comp) => {
+          const compLoc = StockEngine.getCompanyDefaultLocation(dbState.stockLocations, comp.id);
+          const locId = compLoc?.id || newProd.defaultLocationId;
+          const exists = state.stockBalances.some((b) => b.productId === newProd.id && b.locationId === locId);
+          if (!exists) {
+            state.stockBalances.push({
+              productId: newProd.id,
+              locationId: locId,
+              companyId: comp.id,
+              quantity: 0,
+              reserved: 0,
+              minStock: newProd.minStock,
+            });
+          }
+        });
+
+        Database.addAuditLog('CRIAR_PRODUTO', 'CADASTROS', newProd.id, `Produto ${newProd.description} cadastrado ${newProd.isMasterPack ? '(Embalagem Master)' : ''}`);
+      }
+
+      Database.persist();
+      setDuplicatedFromCode(null);
+      setIsModalOpen(false);
+      setDbState({ ...Database.getState() });
+
+      try {
+        const synced = await FirebaseSyncService.syncToFirebase(Database.getState());
+        if (synced) {
+          toast.success(
+            isEditing
+              ? `Produto "${savedDescription}" atualizado e salvo com sucesso.`
+              : `Produto "${savedDescription}" cadastrado e salvo com sucesso.`,
+            isEditing ? 'Produto Atualizado' : 'Produto Cadastrado'
+          );
+        } else {
+          toast.warning(
+            `Produto "${savedDescription}" salvo localmente. A sincronização na nuvem será tentada novamente.`,
+            'Salvo Localmente'
+          );
         }
-      });
-
-      Database.addAuditLog('CRIAR_PRODUTO', 'CADASTROS', newProd.id, `Produto ${newProd.description} cadastrado ${newProd.isMasterPack ? '(Embalagem Master)' : ''}`);
+      } catch (syncErr) {
+        console.warn('Falha ao sincronizar produto imediatamente:', syncErr);
+        toast.warning(
+          `Produto "${savedDescription}" salvo localmente. A sincronização na nuvem será tentada novamente.`,
+          'Salvo Localmente'
+        );
+      }
+    } finally {
+      setIsSavingProduct(false);
     }
-
-    Database.persist();
-    setDuplicatedFromCode(null);
-    setIsModalOpen(false);
   };
 
   // Excluir ou Inativar respeitando integridade histórica com modais seguros (sem window.confirm)
@@ -2033,7 +2072,7 @@ export const ProductsView: React.FC = () => {
                           <option value="">Selecione o produto unitário associado...</option>
                           {availableUnitProducts.map((p) => (
                             <option key={p.id} value={p.id}>
-                              [{p.code}] {p.description} • Unidade: {p.unit} (Custo: {formatCurrency(p.costPrice)} | Venda: {formatCurrency(p.salePrice)})
+                              [{p.code}] {p.description} • Unidade: {p.unit} ({canViewCosts ? `Custo: ${formatCurrency(p.costPrice)} | ` : ''}Venda: {formatCurrency(p.salePrice)})
                             </option>
                           ))}
                         </select>
@@ -2153,22 +2192,24 @@ export const ProductsView: React.FC = () => {
                             </span>
                           </div>
 
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-slate-100 text-[11px]">
-                            <div className="flex items-center justify-between bg-slate-50 p-2 rounded-lg border border-slate-200">
-                              <span>
-                                Custo Sugerido ({formatCurrency(assoc.costPrice)} x {units}): <strong className="text-slate-800">{formatCurrency(calculatedCost)}</strong>
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setFormData({ ...formData, costPrice: calculatedCost });
-                                  setCostPriceInput(formatDecimalPtBr(calculatedCost));
-                                }}
-                                className="text-[10px] font-bold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded border border-blue-200 cursor-pointer transition-colors"
-                              >
-                                Aplicar Custo
-                              </button>
-                            </div>
+                          <div className={`grid grid-cols-1 ${canViewCosts ? 'sm:grid-cols-2' : ''} gap-2 pt-1 border-t border-slate-100 text-[11px]`}>
+                            {canViewCosts && (
+                              <div className="flex items-center justify-between bg-slate-50 p-2 rounded-lg border border-slate-200">
+                                <span>
+                                  Custo Sugerido ({formatCurrency(assoc.costPrice)} x {units}): <strong className="text-slate-800">{formatCurrency(calculatedCost)}</strong>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFormData({ ...formData, costPrice: calculatedCost });
+                                    setCostPriceInput(formatDecimalPtBr(calculatedCost));
+                                  }}
+                                  className="text-[10px] font-bold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded border border-blue-200 cursor-pointer transition-colors"
+                                >
+                                  Aplicar Custo
+                                </button>
+                              </div>
+                            )}
                             <div className="flex items-center justify-between bg-slate-50 p-2 rounded-lg border border-slate-200">
                               <span>
                                 Venda Sugerida ({formatCurrency(assoc.salePrice)} x {units}): <strong className="text-slate-800">{formatCurrency(calculatedSale)}</strong>
@@ -2263,9 +2304,10 @@ export const ProductsView: React.FC = () => {
               </button>
               <button
                 type="submit"
-                className="px-5 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-lg shadow-xs"
+                disabled={isSavingProduct}
+                className="px-5 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-lg shadow-xs"
               >
-                Salvar Produto
+                {isSavingProduct ? 'Salvando...' : 'Salvar Produto'}
               </button>
             </div>
           </form>
