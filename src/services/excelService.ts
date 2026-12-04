@@ -652,7 +652,27 @@ export class ExcelService {
       const unit = String(row['Unidade'] || '').trim().toUpperCase() as UnitOfMeasure;
       const cost = Number(row['Custo'] ?? row['Custo Unitário'] ?? 0);
       const salePrice = Number(row['PrecoVenda'] ?? row['Preço de Venda'] ?? 0);
-      const barcode = String(row['CodigoBarras'] || row['Código de Barras'] || '').trim();
+      const rawBarcodeCell =
+        row['CodigoBarras'] ??
+        row['Código de Barras'] ??
+        row['Codigo de Barras'] ??
+        row['Código de Barras (EAN)'] ??
+        row['EAN'] ??
+        row['GTIN'] ??
+        '';
+      const barcode = (() => {
+        if (typeof rawBarcodeCell === 'number' && Number.isFinite(rawBarcodeCell)) {
+          return Math.trunc(rawBarcodeCell).toString();
+        }
+        let cleaned = String(rawBarcodeCell).replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '').trim();
+        if (/^\d+(\.\d+)?[eE]\+?\d+$/.test(cleaned)) {
+          const parsedNum = Number(cleaned);
+          if (Number.isFinite(parsedNum)) cleaned = parsedNum.toFixed(0);
+        } else if (/^\d+\.0+$/.test(cleaned)) {
+          cleaned = cleaned.replace(/\.0+$/, '');
+        }
+        return cleaned;
+      })();
       const locCode = String(row['CodigoLocalPadrao'] || row['Local Padrão'] || row['LocalPadrao'] || '').trim().toUpperCase();
       const typeStr = String(row['Tipo'] || '').trim().toLowerCase();
 

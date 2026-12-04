@@ -86,6 +86,89 @@ const parseDecimalPtBr = (raw: string): number => {
   return Number(parsed.toFixed(2));
 };
 
+const normalizeBarcodeRaw = (value: unknown): string => {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.trunc(value).toString() : '';
+  }
+  let cleaned = String(value)
+    .replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '')
+    .trim();
+  if (!cleaned) return '';
+  // Trata notação científica vinda de planilhas Excel (ex: 7.894061000948E+12)
+  if (/^\d+(\.\d+)?[eE]\+?\d+$/.test(cleaned)) {
+    const parsedNum = Number(cleaned);
+    if (Number.isFinite(parsedNum)) {
+      cleaned = parsedNum.toFixed(0);
+    }
+  } else if (/^\d+\.0+$/.test(cleaned)) {
+    cleaned = cleaned.replace(/\.0+$/, '');
+  }
+  return cleaned;
+};
+
+const extractDigits = (value: string): string => value.replace(/\D/g, '');
+
+const stripLeadingZeros = (digits: string): string => digits.replace(/^0+/, '');
+
+const normalizeSearchText = (value: unknown): string =>
+  String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+
+const matchesBarcodeQuery = (storedRaw: unknown, queryRaw: string): boolean => {
+  const stored = normalizeBarcodeRaw(storedRaw);
+  const query = normalizeBarcodeRaw(queryRaw);
+  if (!stored || !query) return false;
+
+  const storedLower = stored.toLowerCase();
+  const queryLower = query.toLowerCase();
+  if (storedLower.includes(queryLower)) return true;
+
+  const storedAlnum = storedLower.replace(/[^a-z0-9]/g, '');
+  const queryAlnum = queryLower.replace(/[^a-z0-9]/g, '');
+  if (queryAlnum.length >= 3 && storedAlnum.includes(queryAlnum)) return true;
+
+  const storedDigits = extractDigits(stored);
+  const queryDigits = extractDigits(query);
+  if (queryDigits.length >= 3 && storedDigits.length >= 3) {
+    if (storedDigits === queryDigits || storedDigits.includes(queryDigits)) return true;
+
+    const storedNoZeros = stripLeadingZeros(storedDigits);
+    const queryNoZeros = stripLeadingZeros(queryDigits);
+    if (queryNoZeros.length >= 3 && storedNoZeros.length >= 3) {
+      if (storedNoZeros === queryNoZeros || storedNoZeros.includes(queryNoZeros)) {
+        return true;
+      }
+      // Compatibilidade GTIN-14 / prefixos de leitor quando o código bipado contém o EAN-13/8 completo cadastrado
+      if (queryNoZeros.length >= 8 && storedNoZeros.length >= 8 && queryNoZeros.includes(storedNoZeros)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+};
+
+const isExactBarcodeMatch = (storedRaw: unknown, queryRaw: string): boolean => {
+  const stored = normalizeBarcodeRaw(storedRaw);
+  const query = normalizeBarcodeRaw(queryRaw);
+  if (!stored || !query) return false;
+  if (stored.toLowerCase() === query.toLowerCase()) return true;
+
+  const storedDigits = extractDigits(stored);
+  const queryDigits = extractDigits(query);
+  if (queryDigits.length >= 4 && storedDigits.length >= 4) {
+    if (storedDigits === queryDigits) return true;
+    const storedNoZeros = stripLeadingZeros(storedDigits);
+    const queryNoZeros = stripLeadingZeros(queryDigits);
+    if (queryNoZeros.length >= 4 && storedNoZeros === queryNoZeros) return true;
+  }
+  return false;
+};
+
 export const ProductsView: React.FC = () => {
   const [dbState, setDbState] = useState(Database.getState());
   const currentCompany = Database.getCurrentCompany();
@@ -107,6 +190,9 @@ export const ProductsView: React.FC = () => {
   const [showAllProducts, setShowAllProducts] = useState(false);
   const [sortConfig, setSortConfig] = useState<SortConfig<ProductSortKey>>({ key: 'code', direction: 'desc' });
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const barcodeScanBufferRef = useRef<string>('');
+  const lastScanKeyTimeRef = useRef<number>(0);
 
   const handleSort = (key: ProductSortKey) => {
     setSortConfig((prev) => toggleSortConfig(prev, key));
@@ -199,9 +285,70 @@ export const ProductsView: React.FC = () => {
     (p) => p.status === 'ativo' && !p.isMasterPack && p.id !== editingProduct?.id
   );
 
-  const trimmedSearch = searchTerm.trim();
+  const trimmedSearch = normalizeBarcodeRaw(searchTerm);
   const isSearching = trimmedSearch.length > 0;
-  const isSearchTooShort = isSearching && trimmedSearch.length < 3;
+
+  const supplierCodesByProductId = useMemo(() => {
+    const map = new Map<string, string[]>();
+    const mappings = dbState.supplierProductMappings || [];
+    for (const m of mappings) {
+      if (!m?.systemProductId || !m?.supplierProdCode) continue;
+      const list = map.get(m.systemProductId) || [];
+      list.push(m.supplierProdCode);
+      map.set(m.systemProductId, list);
+    }
+    return map;
+  }, [dbState.supplierProductMappings]);
+
+  const matchesProductSearch = (p: Product, query: string): boolean => {
+    const normalizedTextQuery = normalizeSearchText(query);
+    const queryAlnum = normalizedTextQuery.replace(/[^a-z0-9]/g, '');
+    const description = normalizeSearchText(p.description);
+    const code = normalizeSearchText(p.code);
+    const codeAlnum = code.replace(/[^a-z0-9]/g, '');
+    const refCode = normalizeSearchText(p.referenceCode);
+    const supplierCode = normalizeSearchText(p.supplierCode);
+    const masterAssocCode = normalizeSearchText(p.masterPackAssociatedProductCode);
+
+    if (
+      (normalizedTextQuery.length > 0 && description.includes(normalizedTextQuery)) ||
+      (normalizedTextQuery.length > 0 && code.includes(normalizedTextQuery)) ||
+      (queryAlnum.length >= 3 && codeAlnum.includes(queryAlnum)) ||
+      (refCode.length > 0 && refCode.includes(normalizedTextQuery)) ||
+      (supplierCode.length > 0 && supplierCode.includes(normalizedTextQuery)) ||
+      (masterAssocCode.length > 0 && masterAssocCode.includes(normalizedTextQuery))
+    ) {
+      return true;
+    }
+
+    if (
+      matchesBarcodeQuery(p.barcode, query) ||
+      matchesBarcodeQuery(p.code, query) ||
+      matchesBarcodeQuery(p.referenceCode, query) ||
+      matchesBarcodeQuery(p.supplierCode, query)
+    ) {
+      return true;
+    }
+
+    const mappedCodes = supplierCodesByProductId.get(p.id);
+    if (mappedCodes && mappedCodes.some((c) => matchesBarcodeQuery(c, query) || normalizeSearchText(c).includes(normalizedTextQuery))) {
+      return true;
+    }
+
+    return false;
+  };
+
+  const hasExactShortMatch = useMemo(() => {
+    if (!isSearching || trimmedSearch.length >= 3) return false;
+    const normalizedQuery = normalizeSearchText(trimmedSearch);
+    return dbState.products.some(
+      (p) =>
+        isExactBarcodeMatch(p.barcode, trimmedSearch) ||
+        normalizeSearchText(p.code) === normalizedQuery
+    );
+  }, [dbState.products, isSearching, trimmedSearch]);
+
+  const isSearchTooShort = isSearching && trimmedSearch.length < 3 && !hasExactShortMatch;
 
   const baseFilteredProducts = useMemo(() => {
     return dbState.products.filter((p) => {
@@ -220,19 +367,39 @@ export const ProductsView: React.FC = () => {
     if (isSearchTooShort) return [];
 
     if (isSearching) {
-      const normalizedSearch = trimmedSearch.toLowerCase();
-      return baseFilteredProducts.filter((p) => {
-        const description = String(p.description ?? '').toLowerCase();
-        const code = String(p.code ?? '').toLowerCase();
-        const barcode = String(p.barcode ?? '').toLowerCase();
-        const refCode = String(p.referenceCode ?? '').toLowerCase();
-        return (
-          description.includes(normalizedSearch) ||
-          code.includes(normalizedSearch) ||
-          barcode.includes(normalizedSearch) ||
-          (refCode.length > 0 && refCode.includes(normalizedSearch))
+      if (trimmedSearch.length < 3) {
+        const normalizedQuery = normalizeSearchText(trimmedSearch);
+        return baseFilteredProducts.filter(
+          (p) =>
+            isExactBarcodeMatch(p.barcode, trimmedSearch) ||
+            normalizeSearchText(p.code) === normalizedQuery
         );
-      });
+      }
+
+      const matchesInActiveFilters = baseFilteredProducts.filter((p) =>
+        matchesProductSearch(p, trimmedSearch)
+      );
+
+      if (matchesInActiveFilters.length > 0) {
+        return matchesInActiveFilters;
+      }
+
+      // Se houver um código de barras bipado/digitado e os filtros de Família/Tipo/Embalagem
+      // estiverem ocultando o produto, localiza diretamente em todo o catálogo
+      const queryDigits = extractDigits(trimmedSearch);
+      if (queryDigits.length >= 6) {
+        const globalBarcodeMatches = dbState.products.filter(
+          (p) =>
+            isExactBarcodeMatch(p.barcode, trimmedSearch) ||
+            matchesBarcodeQuery(p.barcode, trimmedSearch) ||
+            isExactBarcodeMatch(p.referenceCode, trimmedSearch)
+        );
+        if (globalBarcodeMatches.length > 0) {
+          return globalBarcodeMatches;
+        }
+      }
+
+      return [];
     }
 
     if (showAllProducts) {
@@ -248,7 +415,100 @@ export const ProductsView: React.FC = () => {
           compareSortText(a.id, b.id, 'desc')
       )
       .slice(0, 20);
-  }, [baseFilteredProducts, isSearching, isSearchTooShort, trimmedSearch, showAllProducts]);
+  }, [baseFilteredProducts, dbState.products, isSearching, isSearchTooShort, trimmedSearch, showAllProducts, supplierCodesByProductId]);
+
+  const applyScannedBarcode = (rawScanned: string) => {
+    const cleaned = normalizeBarcodeRaw(rawScanned);
+    if (!cleaned) return;
+
+    // Se algum filtro de dropdown ocultar o produto bipado, limpa os filtros para garantir visualização
+    const hasFilterActive =
+      selectedFamily !== 'todos' ||
+      selectedType !== 'todos' ||
+      selectedStatus !== 'todos' ||
+      selectedMasterPackFilter !== 'todos';
+
+    if (hasFilterActive) {
+      const foundInFiltered = baseFilteredProducts.some((p) => matchesProductSearch(p, cleaned));
+      const foundGlobally = dbState.products.some((p) => matchesProductSearch(p, cleaned));
+      if (!foundInFiltered && foundGlobally) {
+        setSelectedFamily('todos');
+        setSelectedType('todos');
+        setSelectedStatus('todos');
+        setSelectedMasterPackFilter('todos');
+      }
+    }
+
+    setSearchTerm(cleaned);
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollTop = 0;
+    }
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  };
+
+  // Captura global de leitor de código de barras físico (USB HID) mesmo sem foco no campo de busca
+  useEffect(() => {
+    const handleGlobalBarcodeScan = (e: KeyboardEvent) => {
+      if (
+        isModalOpen ||
+        viewStockProduct ||
+        isImportModalOpen ||
+        alertWarningModal ||
+        confirmDeleteProduct ||
+        confirmInactivateProduct
+      ) {
+        return;
+      }
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isInputFocused =
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable);
+
+      if (isInputFocused) return;
+
+      const now = Date.now();
+      const diff = now - lastScanKeyTimeRef.current;
+      lastScanKeyTimeRef.current = now;
+
+      if (diff > 120) {
+        barcodeScanBufferRef.current = '';
+      }
+
+      if (e.key === 'Enter') {
+        if (barcodeScanBufferRef.current.length >= 3) {
+          e.preventDefault();
+          const scanned = barcodeScanBufferRef.current;
+          barcodeScanBufferRef.current = '';
+          applyScannedBarcode(scanned);
+        }
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        barcodeScanBufferRef.current += e.key;
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalBarcodeScan);
+    return () => window.removeEventListener('keydown', handleGlobalBarcodeScan);
+  }, [
+    isModalOpen,
+    viewStockProduct,
+    isImportModalOpen,
+    alertWarningModal,
+    confirmDeleteProduct,
+    confirmInactivateProduct,
+    selectedFamily,
+    selectedType,
+    selectedStatus,
+    selectedMasterPackFilter,
+    baseFilteredProducts,
+    dbState.products,
+  ]);
 
   const sortProductList = (list: Product[]): Product[] => {
     if (!sortConfig.key) return list;
@@ -437,6 +697,7 @@ export const ProductsView: React.FC = () => {
     const savedMaxDiscVal = Number(product.maxDiscountValue ?? 0);
     setFormData({
       ...product,
+      barcode: normalizeBarcodeRaw(product.barcode),
       referenceCode: product.referenceCode || '',
       notes: product.notes || '',
       showSaleAlert: !!product.showSaleAlert,
@@ -609,6 +870,7 @@ export const ProductsView: React.FC = () => {
                 code: formData.code!.trim(),
                 description: savedDescription,
                 referenceCode: (formData.referenceCode || '').trim(),
+                barcode: normalizeBarcodeRaw(formData.barcode),
                 costPrice: safeCostPrice,
                 salePrice: Number(formData.salePrice || 0),
                 minStock: Number(formData.minStock || 0),
@@ -630,7 +892,7 @@ export const ProductsView: React.FC = () => {
           salePrice: Number(formData.salePrice || 0),
           family: formData.family || 'Geral',
           group: formData.group || 'Geral',
-          barcode: formData.barcode || '',
+          barcode: normalizeBarcodeRaw(formData.barcode),
           minStock: Number(formData.minStock || 0),
           productType: formData.productType || 'revenda',
           hasComposition: !!formData.hasComposition,
@@ -1037,10 +1299,20 @@ export const ProductsView: React.FC = () => {
           <div className="relative sm:col-span-2">
             <Search className="absolute left-3 top-2.5 text-slate-400 pointer-events-none" size={16} />
             <input
+              ref={searchInputRef}
               type="text"
-              placeholder="Buscar por descrição, código ou código de barras (mín. 3 caracteres)..."
+              placeholder="Buscar por descrição, código ou bipar/digitar código de barras..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  applyScannedBarcode(searchTerm);
+                } else if (e.key === 'Escape' && searchTerm) {
+                  e.preventDefault();
+                  setSearchTerm('');
+                }
+              }}
               className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:outline-hidden focus:bg-white focus:ring-1 focus:ring-blue-500"
             />
             {searchTerm && (
@@ -1486,6 +1758,12 @@ export const ProductsView: React.FC = () => {
                   type="text"
                   value={formData.barcode}
                   onChange={(e) => setFormData({ ...formData, barcode: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      setFormData((prev) => ({ ...prev, barcode: normalizeBarcodeRaw(prev.barcode) }));
+                    }
+                  }}
                   placeholder="789..."
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                 />

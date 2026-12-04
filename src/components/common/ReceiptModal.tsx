@@ -383,6 +383,18 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
             -webkit-print-color-adjust: exact !important;
             print-color-adjust: exact !important;
           }
+          .receipt-modal-portal #printable-receipt,
+          .receipt-modal-portal #printable-receipt * {
+            color: #000000 !important;
+            border-color: #000000 !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          .receipt-modal-portal #printable-receipt .thermal-logo-2color {
+            filter: grayscale(100%) brightness(62%) contrast(2000%) !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
           .receipt-modal-portal .a4-via-sheet {
             max-width: 100% !important;
             margin: 0 !important;
@@ -942,20 +954,18 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                 paddingRight: `${Math.round(printerConfig.marginRight * 3.8) + 8}px`,
                 boxSizing: 'border-box',
               } as React.CSSProperties}
-              className={`printable-document-container w-full bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-slate-800 font-mono text-xs leading-relaxed space-y-4 ${
-                isBw ? 'bw-print-mode grayscale contrast-105' : ''
-              }`}
+              className="printable-document-container w-full bg-white p-4 rounded-xl border border-slate-200 shadow-sm text-black font-mono font-normal text-xs leading-relaxed space-y-4"
             >
               {Array.from({ length: copies }).map((_, viaIdx) => {
                 const badge = getViaBadge(viaIdx, copies);
                 return (
                   <div
                     key={viaIdx}
-                    className={viaIdx < copies - 1 ? 'pb-4 border-b-2 border-dashed border-slate-400' : ''}
+                    className={viaIdx < copies - 1 ? 'pb-4 border-b-2 border-dashed border-black' : ''}
                   >
                     {/* Divisor de destaque entre vias da bobina */}
                     {viaIdx > 0 && (
-                      <div className="my-3 py-1.5 border-y border-dashed border-slate-400 text-center text-[10px] font-mono font-bold text-slate-600 space-y-0.5">
+                      <div className="my-3 py-1.5 border-y border-dashed border-black text-center text-[10px] font-mono font-normal text-black space-y-0.5">
                         <div>✂ - - - - - - - - - - - - - - - - ✂</div>
                         <div>DESTACAR / CORTE DA BOBINA</div>
                         <div>- - - - - - - - - - - - - - - - -</div>
@@ -964,62 +974,68 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
 
                     {/* Identificador da Via no topo do cupom */}
                     {copies > 1 && printerConfig.orderCopiesLabelMode !== 'nenhum' && (
-                      <div className="text-center font-bold text-[10px] py-1 mb-2.5 bg-slate-100 border border-slate-300 rounded font-mono uppercase tracking-wide">
+                      <div className="text-center font-normal text-[10px] text-black py-1 mb-2.5 bg-white border border-black rounded font-mono uppercase tracking-wide">
                         *** {badge.label} ({viaIdx + 1}/{copies}) ***
                       </div>
                     )}
 
-                    {/* Cabeçalho da Empresa Dinâmico (com Logomarca na Bobina 80mm/58mm) */}
+                    {/* Cabeçalho da Empresa Dinâmico (com Logomarca em 2 cores preto/branco na Bobina 80mm/58mm) */}
                     <div
-                      className={`pb-3 border-b border-dashed border-slate-300 ${
+                      className={`pb-3 border-b border-dashed border-black text-black ${
                         printerConfig.headerAlignment === 'left' ? 'text-left' : 'text-center'
                       }`}
                     >
-                      {/* Logomarca da Empresa no Cupom Térmico (80mm e 58mm) */}
+                      {/* Logomarca da Empresa no Cupom Térmico em 2 cores (preto puro sobre branco) */}
                       {companyLogoUrl && (
                         <div className={`mb-2.5 ${printerConfig.headerAlignment === 'left' ? 'flex justify-start' : 'flex justify-center'}`}>
                           <img
                             src={companyLogoUrl}
                             alt={activeCompany.tradeName || activeCompany.name}
-                            className="max-h-14 max-w-[160px] object-contain filter grayscale contrast-125"
-                            style={{ printColorAdjust: 'exact', WebkitPrintColorAdjust: 'exact' }}
+                            className="thermal-logo-2color max-h-14 max-w-[160px] object-contain"
+                            style={{
+                              filter: 'grayscale(100%) brightness(62%) contrast(2000%)',
+                              printColorAdjust: 'exact',
+                              WebkitPrintColorAdjust: 'exact',
+                            }}
                           />
                         </div>
                       )}
                       {printerConfig.showTradeName && (
-                        <div className="font-bold text-sm tracking-wide">{activeCompany.tradeName || activeCompany.name}</div>
+                        <div className="font-bold text-sm tracking-wide text-black">{activeCompany.tradeName || activeCompany.name}</div>
                       )}
                       {printerConfig.headerFormat === 'completo' && activeCompany.name !== activeCompany.tradeName && (
-                        <div className="text-[10px] text-slate-600 truncate">{activeCompany.name}</div>
+                        <div className="text-[10px] font-normal text-black truncate">{activeCompany.name}</div>
                       )}
                       {printerConfig.showCnpj && (
-                        <div className="text-[11px] text-slate-500">CNPJ: {activeCompany.cnpjCpf}</div>
+                        <div className="text-[11px] font-normal text-black">CNPJ: {activeCompany.cnpjCpf}</div>
                       )}
                       {printerConfig.showPhone && activeCompany.phone && (
-                        <div className="text-[11px] text-slate-500">Tel: {activeCompany.phone}</div>
+                        <div className="text-[11px] font-normal text-black">Tel: {activeCompany.phone}</div>
                       )}
                       {printerConfig.showAddress && printerConfig.headerFormat === 'completo' && (
-                        <div className="text-[10px] text-slate-400">
+                        <div className="text-[10px] font-normal text-black">
                           {activeCompany.address.street}, {activeCompany.address.number} - {activeCompany.address.city}/{activeCompany.address.state}
                         </div>
                       )}
                       {printerConfig.customHeaderText && (
-                        <div className="text-[10px] font-bold text-slate-700 pt-1">{printerConfig.customHeaderText}</div>
+                        <div className="text-[10px] font-normal text-black pt-1">{printerConfig.customHeaderText}</div>
                       )}
                     </div>
 
                     {/* Dados do Pedido */}
-                    <div className="py-2.5 border-b border-dashed border-slate-300 space-y-0.5 text-[11px]">
+                    <div className="py-2.5 border-b border-dashed border-black space-y-0.5 text-[11px] font-normal text-black">
                       {isBonus && (
-                        <div className="text-center font-black uppercase text-[10px] py-1 mb-1 bg-slate-900 text-white rounded">
+                        <div className="text-center font-normal uppercase text-[10px] py-1 mb-1 bg-white text-black border border-black rounded">
                           *** PEDIDO DE BONIFICAÇÃO ***
                         </div>
                       )}
-                      <div className="flex justify-between font-bold">
-                        <span>{isBonus ? 'BONIFICAÇÃO' : isQuote ? 'ORÇAMENTO' : 'VENDA'}: {order.number}</span>
-                        <span>{new Date(order.createdAt).toLocaleDateString('pt-BR')}</span>
+                      <div className="flex justify-between text-black">
+                        <span className="font-bold">
+                          {isBonus ? 'BONIFICAÇÃO' : isQuote ? 'ORÇAMENTO' : 'VENDA'}: {order.number}
+                        </span>
+                        <span className="font-normal">{new Date(order.createdAt).toLocaleDateString('pt-BR')}</span>
                       </div>
-                      <div className="flex justify-between text-slate-500">
+                      <div className="flex justify-between font-normal text-black">
                         <span>
                           Origem:{' '}
                           {order.origin === 'pdv'
@@ -1030,30 +1046,30 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                         </span>
                         <span>{new Date(order.createdAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</span>
                       </div>
-                      <div className="text-slate-600">
-                        Vendedor: <span className="font-semibold">{order.userName}</span>
+                      <div className="font-normal text-black">
+                        Vendedor: <span>{order.userName}</span>
                       </div>
-                      <div className="text-slate-600 truncate">
-                        Cliente: <span className="font-semibold">{order.customerName}</span>
+                      <div className="font-normal text-black truncate">
+                        Cliente: <span>{order.customerName}</span>
                       </div>
                     </div>
 
                     {/* Tabela de Itens */}
-                    <div className="py-2.5 border-b border-dashed border-slate-300">
-                      <div className="text-[10px] font-bold text-slate-500 uppercase flex justify-between mb-1">
+                    <div className="py-2.5 border-b border-dashed border-black text-black">
+                      <div className="text-[10px] font-normal text-black uppercase flex justify-between mb-1">
                         <span>QTD x ITEM</span>
                         <span>TOTAL</span>
                       </div>
                       <div className="space-y-1.5">
                         {printableItems.map((item, idx) => (
-                          <div key={item.id || idx} className="text-[11px]">
-                            <div className="font-semibold text-slate-800">{item.description}</div>
-                            <div className="flex justify-between text-slate-500">
+                          <div key={item.id || idx} className="text-[11px] text-black">
+                            <div className="font-bold text-black">{item.description}</div>
+                            <div className="flex justify-between font-normal text-black">
                               <span>
                                 {formatQuantity(item.quantity)} {item.unit} x {formatCurrency(item.printedUnitPrice)}
                                 {item.printedDiscountValue > 0 && ` (-${formatCurrency(item.printedDiscountValue)})`}
                               </span>
-                              <span className="font-medium text-slate-800">{formatCurrency(item.printedTotal)}</span>
+                              <span className="font-normal text-black">{formatCurrency(item.printedTotal)}</span>
                             </div>
                           </div>
                         ))}
@@ -1061,31 +1077,31 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                     </div>
 
                     {/* Totais */}
-                    <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 text-xs">
+                    <div className="py-2.5 border-b border-dashed border-black space-y-1 text-xs text-black">
                       {isBonus ? (
                         <>
-                          <div className="flex justify-between text-slate-600 text-[11px]">
+                          <div className="flex justify-between font-normal text-black text-[11px]">
                             <span>Valor Referência:</span>
                             <span>{formatCurrency(referenceTotal || referenceSubtotal)}</span>
                           </div>
-                          <div className="flex justify-between font-bold text-sm pt-1 border-t border-slate-200">
+                          <div className="flex justify-between font-bold text-sm text-black pt-1 border-t border-black">
                             <span>TOTAL A COBRAR:</span>
                             <span>{formatCurrency(0)}</span>
                           </div>
                         </>
                       ) : (
                         <>
-                          <div className="flex justify-between text-slate-600">
+                          <div className="flex justify-between font-normal text-black">
                             <span>Subtotal Itens:</span>
                             <span>{formatCurrency(printableSubtotal)}</span>
                           </div>
                           {order.discountTotal > 0 && (
-                            <div className="flex justify-between text-rose-600 font-medium">
+                            <div className="flex justify-between font-normal text-black">
                               <span>Descontos:</span>
                               <span>-{formatCurrency(order.discountTotal)}</span>
                             </div>
                           )}
-                          <div className="flex justify-between font-bold text-sm pt-1 border-t border-slate-200">
+                          <div className="flex justify-between font-bold text-sm text-black pt-1 border-t border-black">
                             <span>VALOR TOTAL:</span>
                             <span>{formatCurrency(order.total)}</span>
                           </div>
@@ -1094,32 +1110,41 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                     </div>
 
                     {/* Pagamento */}
-                    <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 text-[11px]">
+                    <div className="py-2.5 border-b border-dashed border-black space-y-1 text-[11px] font-normal text-black">
                       {isBonus ? (
-                        <div className="text-center bg-slate-100 px-2 py-1 rounded font-black uppercase text-slate-900 text-[10px]">
+                        <div className="text-center bg-white border border-black px-2 py-1 rounded font-normal uppercase text-black text-[10px]">
                           BONIFICAÇÃO — SEM COBRANÇA FINANCEIRA
                         </div>
                       ) : (
                         <>
-                          <div className="flex justify-between items-center bg-slate-100 px-1.5 py-0.5 rounded">
-                            <span className="font-semibold text-slate-700">Forma de Pagto:</span>
-                            <span className="font-black uppercase text-slate-900">{paymentMethodLabel}</span>
+                          <div className="flex justify-between items-center text-black">
+                            <span className="font-normal text-black">Forma de Pagto:</span>
+                            <span className="font-normal uppercase text-black">{paymentMethodLabel}</span>
                           </div>
-                          <div className="flex justify-between items-center bg-slate-100 px-1.5 py-0.5 rounded">
-                            <span className="font-semibold text-slate-700">Prazo de Pagto:</span>
-                            <span className="font-black uppercase text-slate-900">{paymentTermLabel}</span>
+                          <div className="flex justify-between items-center text-black">
+                            <span className="font-normal text-black">Prazo de Pagto:</span>
+                            <span className="font-normal uppercase text-black">{paymentTermLabel}</span>
                           </div>
                         </>
                       )}
                     </div>
 
                     {/* Rodapé Comercial */}
-                    <div className="pt-3 text-center text-[10px] text-slate-400 whitespace-pre-line leading-relaxed">
+                    <div className="pt-3 text-center text-[10px] font-normal text-black whitespace-pre-line leading-relaxed">
                       {printerConfig.footerMessage || '*** DOCUMENTO NÃO FISCAL ***\nObrigado pela preferência e confiança!'}
                     </div>
-                    <div className="pt-2 mt-2 border-t border-dotted border-slate-200 flex items-center justify-center gap-1 opacity-70">
-                      <span className="text-[8px] text-slate-400">Emitido via</span>
-                      <GestaoFacilLogo size={12} showSlogan={false} compact />
+                    <div className="pt-2 mt-2 border-t border-dotted border-black flex items-center justify-center gap-1 text-black">
+                      <span className="text-[8px] font-normal text-black">Emitido via</span>
+                      <span
+                        className="thermal-logo-2color inline-flex items-center"
+                        style={{
+                          filter: 'grayscale(100%) brightness(62%) contrast(2000%)',
+                          printColorAdjust: 'exact',
+                          WebkitPrintColorAdjust: 'exact',
+                        }}
+                      >
+                        <GestaoFacilLogo size={12} showSlogan={false} compact />
+                      </span>
                     </div>
                   </div>
                 );
