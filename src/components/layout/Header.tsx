@@ -100,7 +100,8 @@ export const Header: React.FC<HeaderProps> = ({
       'TROCA_EMPRESA',
       'SISTEMA',
       newCompanyId,
-      `Usuário alternou contexto para empresa: ${compLabel} (ID: ${newCompanyId})`
+      `Usuário alternou contexto para empresa: ${compLabel} (ID: ${newCompanyId})`,
+      true
     );
     toast.success(`Visualizando dados da empresa: ${compLabel}`, 'Empresa Selecionada');
   };
@@ -116,7 +117,8 @@ export const Header: React.FC<HeaderProps> = ({
       'TROCA_PERFIL_USUARIO',
       'SEGURANCA',
       selectedUserId,
-      `Sessão simulada alterada para usuário ID: ${selectedUserId}`
+      `Sessão simulada alterada para usuário ID: ${selectedUserId}`,
+      true
     );
   };
 

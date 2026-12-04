@@ -371,7 +371,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   'TROCA_EMPRESA',
                   'SISTEMA',
                   newCompanyId,
-                  `Usuário alternou empresa no menu mobile para: ${compName}`
+                  `Usuário alternou empresa no menu mobile para: ${compName}`,
+                  true
                 );
                 toast.success(`Empresa alterada para: ${compName}`, 'Empresa Selecionada');
               }}

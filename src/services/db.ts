@@ -4484,7 +4484,8 @@ export class Database {
       const mergeArrays = <T extends { id: string }>(
         localArr: T[] | undefined,
         remoteArr: T[] | undefined,
-        collectionKey?: keyof DatabaseState
+        collectionKey?: keyof DatabaseState,
+        markUnsynced: boolean = true
       ): T[] => {
         const localList = localArr || [];
         const remoteList = remoteArr || [];
@@ -4518,7 +4519,7 @@ export class Database {
             const lUpdated = (lItem as any).updatedAt || (lItem as any).createdAt || '';
             if (lUpdated && (!rUpdated || lUpdated > rUpdated)) {
               merged.push(lItem);
-              hasLocalUnsynced = true;
+              if (markUnsynced) hasLocalUnsynced = true;
             } else {
               merged.push(rItem);
             }
@@ -4536,12 +4537,12 @@ export class Database {
               const lUpdated = (lItem as any).updatedAt || (lItem as any).createdAt || '';
               if (lUpdated && bUpdated && lUpdated > bUpdated) {
                 merged.push(lItem);
-                hasLocalUnsynced = true;
+                if (markUnsynced) hasLocalUnsynced = true;
               }
             } else {
               // Item criado localmente neste dispositivo ainda não presente no servidor -> preserva integralmente!
               merged.push(lItem);
-              hasLocalUnsynced = true;
+              if (markUnsynced) hasLocalUnsynced = true;
             }
           }
         });
@@ -4645,7 +4646,12 @@ export class Database {
         accountsReceivable: mergeArrays(local.accountsReceivable, remoteState.accountsReceivable, 'accountsReceivable'),
         accountsPayable: mergeArrays(local.accountsPayable, remoteState.accountsPayable, 'accountsPayable'),
         cashRegisters: mergeArrays(local.cashRegisters, remoteState.cashRegisters, 'cashRegisters'),
-        auditLogs: mergeArrays(filterClearedLogs(local.auditLogs), filterClearedLogs(remoteState.auditLogs), 'auditLogs'),
+        auditLogs: mergeArrays(
+          filterClearedLogs(local.auditLogs),
+          filterClearedLogs(remoteState.auditLogs),
+          'auditLogs',
+          false
+        ).slice(0, 60),
         ...(effectiveAuditClearedAt ? { auditLogsClearedAt: effectiveAuditClearedAt } : {}),
         stockBalances: mergedStockBalances,
         stockMovements: mergeArrays(local.stockMovements, remoteState.stockMovements, 'stockMovements'),
@@ -5168,7 +5174,7 @@ export class Database {
   public static logout() {
     const user = this.getCurrentUser();
     if (user) {
-      this.addAuditLog('LOGOUT_EFETUADO', 'SEGURANCA', user.id, `Usuário ${user.name} desconectou do sistema.`);
+      this.addAuditLog('LOGOUT_EFETUADO', 'SEGURANCA', user.id, `Usuário ${user.name} desconectou do sistema.`, true);
     }
     this.setSessionAuthenticated(false);
     this.notify();
@@ -5384,6 +5390,8 @@ export class Database {
     }
     if (!skipPersist) {
       this.persist();
+    } else {
+      this.writeStateToLocalStorage();
     }
   }
 

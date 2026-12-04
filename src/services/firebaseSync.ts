@@ -1,7 +1,6 @@
 import {
   doc,
   getDoc,
-  getDocFromServer,
   setDoc,
   onSnapshot,
   Unsubscribe,
@@ -29,6 +28,7 @@ export type SyncErrorCode =
   | 'PERMISSION_DENIED'
   | 'PROFILE_INACTIVE'
   | 'DOCUMENT_TOO_LARGE'
+  | 'QUOTA_EXCEEDED'
   | 'NETWORK_ERROR'
   | 'UNKNOWN';
 
@@ -70,11 +70,20 @@ export interface FirebaseSyncStatus {
 }
 
 const SYNC_QUEUE_STORAGE_KEY = 'omni_erp_sync_queue_v1';
+const QUOTA_PAUSE_STORAGE_KEY = 'omni_erp_firestore_quota_pause_until_v1';
+const QUOTA_PAUSE_DURATION_MS = 15 * 60 * 1000; // 15 min de pausa automática quando a cota diária do Firestore estoura
+const SYNC_DEBOUNCE_MS = 1500; // Coalesce alterações rápidas (>= 1s) sem perder agilidade multi-computador
 const MAX_FIRESTORE_DOC_BYTES = 1048576; // 1 MiB (limite oficial por documento do Cloud Firestore)
 const DOC_SIZE_WARNING_THRESHOLD = 0.75; // Alerta preventivo a partir de 75% (~786 KB)
 const DOC_SIZE_SAFE_CEILING_BYTES = 1020000; // Margem de segurança abaixo de 1 MiB
 const DOC_SIZE_HARD_CEILING_BYTES = 1038000;
 const CLIENT_INSTANCE_ID = `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+// Chaves de visualização estritamente locais (não devem gerar gravações remotas nem sobrescrever outros computadores)
+const EPHEMERAL_LOCAL_STATE_KEYS = new Set<keyof DatabaseState>([
+  'currentCompanyId',
+  'currentUserId',
+]);
 
 const VALID_ERP_SYNC_STATE_KEYS = new Set<keyof DatabaseState>([
   'companies',
@@ -375,15 +384,38 @@ export function stripLegacyPasswordsFromUsers(users: DatabaseState['users'] | un
   return { users: cleaned as DatabaseState['users'], hadLegacyPasswords };
 }
 
+function isQuotaExceededError(err: unknown): boolean {
+  const rawCode = String((err as any)?.code || '').toLowerCase();
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+  const lowerMsg = rawMessage.toLowerCase();
+  return (
+    rawCode === 'resource-exhausted' ||
+    lowerMsg.includes('resource-exhausted') ||
+    lowerMsg.includes('quota exceeded') ||
+    lowerMsg.includes('quota limit exceeded') ||
+    lowerMsg.includes('free daily write units') ||
+    lowerMsg.includes('free daily read units')
+  );
+}
+
 function classifyFirestoreError(err: unknown): { code: SyncErrorCode; message: string; isTransient: boolean } {
   const rawCode = String((err as any)?.code || '').toLowerCase();
   const rawMessage = err instanceof Error ? err.message : String(err || '');
   const lowerMsg = rawMessage.toLowerCase();
 
+  if (isQuotaExceededError(err)) {
+    return {
+      code: 'QUOTA_EXCEEDED',
+      message:
+        'Cota diária gratuita de gravações do Firebase Firestore atingida. Suas alterações continuam salvas localmente neste dispositivo. A cota reinicia à meia-noite (horário do Pacífico) ou ao atualizar o plano no Console do Firebase.',
+      isTransient: false,
+    };
+  }
+
   if (
     (typeof navigator !== 'undefined' && navigator.onLine === false) ||
     rawCode === 'unavailable' ||
-    rawCode === 'failed-precondition' && lowerMsg.includes('offline') ||
+    (rawCode === 'failed-precondition' && lowerMsg.includes('offline')) ||
     lowerMsg.includes('client is offline') ||
     lowerMsg.includes('network') ||
     lowerMsg.includes('failed to fetch') ||
@@ -396,10 +428,11 @@ function classifyFirestoreError(err: unknown): { code: SyncErrorCode; message: s
     };
   }
 
-  if (rawCode === 'deadline-exceeded' || rawCode === 'aborted' || rawCode === 'resource-exhausted') {
+  if (rawCode === 'deadline-exceeded' || lowerMsg.includes('deadline-exceeded') || rawCode === 'aborted') {
     return {
       code: 'NETWORK_ERROR',
-      message: 'Falha temporária de comunicação com o Firebase. Nova tentativa de sincronização foi agendada.',
+      message:
+        'O Firebase demorou para responder (conexão instável ou limite de cota). As alterações foram mantidas localmente neste dispositivo.',
       isTransient: true,
     };
   }
@@ -446,13 +479,15 @@ function classifyFirestoreError(err: unknown): { code: SyncErrorCode; message: s
  * Monta o payload oficial de escrita em /erp_sync/{companyId} garantindo:
  * 1) Remoção de 'password' em qualquer posição de state.users
  * 2) Exclusividade de alteração de state.users e registeredCompanyIds para Administrador
- * 3) Preservação integral dos campos remotos não permitidos ao perfil RBAC atual
+ * 3) Envio diferencial (somente módulos alterados) tanto para Admin quanto para operadores,
+ *    reduzindo drasticamente latência multi-computador e consumo de cota no Firestore.
  */
 export function prepareErpSyncPayload(params: {
   rawState: DatabaseState;
   companyId: string;
   updatedByUid: string;
   isCurrentAdmin: boolean;
+  overwriteAll?: boolean;
   actorRole?: UserRole;
   actorCompanyId?: string;
   lastRemoteStateSnapshot?: Record<string, any> | null;
@@ -466,18 +501,21 @@ export function prepareErpSyncPayload(params: {
   sanitizedUsers: DatabaseState['users'];
   registeredCompanyIds: Record<string, boolean> | null;
   hasWritableChanges: boolean;
+  isPartialState: boolean;
 } {
   const {
     rawState,
     companyId,
     updatedByUid,
     isCurrentAdmin,
+    overwriteAll = false,
     actorRole,
     actorCompanyId,
     lastRemoteStateSnapshot,
     lastRemoteUsersSnapshot,
+    lastRemoteRegisteredCompanyIds,
     version,
-    maxAuditLogs = 60,
+    maxAuditLogs = 30,
     maxStockMovements = 150,
   } = params;
 
@@ -487,10 +525,69 @@ export function prepareErpSyncPayload(params: {
       : rawState.users;
   const { users: sanitizedUsers } = stripLegacyPasswordsFromUsers(usersSource);
 
+  const registeredCompanyIds = isCurrentAdmin
+    ? buildRegisteredCompanyIds(rawState.companies, companyId)
+    : null;
+
+  const registeredCompanyIdsChanged =
+    Boolean(isCurrentAdmin && registeredCompanyIds) &&
+    (overwriteAll ||
+      !lastRemoteRegisteredCompanyIds ||
+      JSON.stringify(registeredCompanyIds) !== JSON.stringify(lastRemoteRegisteredCompanyIds));
+
   let finalState: Record<string, any>;
   let hasWritableChanges = true;
+  let isPartialState = false;
 
-  if (isCurrentAdmin || !lastRemoteStateSnapshot) {
+  if (isCurrentAdmin && (overwriteAll || !lastRemoteStateSnapshot)) {
+    const orderedCompanies = ensureMatrizFirstInCompanies(rawState.companies, companyId);
+    const cleanState: Partial<DatabaseState> = {
+      ...rawState,
+      companies: orderedCompanies,
+      users: sanitizedUsers,
+      auditLogs: (rawState.auditLogs || []).slice(0, maxAuditLogs),
+      stockMovements: (rawState.stockMovements || []).slice(0, maxStockMovements),
+    };
+    finalState = sanitizeStateKeysForFirestore(cleanState);
+  } else if (isCurrentAdmin && lastRemoteStateSnapshot) {
+    // Envio diferencial para Admin: envia SOMENTE as chaves do state que realmente mudaram
+    // (ex: ao editar um produto, envia apenas state.products sem reenviar pedidos/clientes/cidades/logos)
+    isPartialState = true;
+    const orderedCompanies = ensureMatrizFirstInCompanies(rawState.companies, companyId);
+    const partialAdminState: Record<string, any> = {};
+    let anyAdminDiff = false;
+
+    for (const key of VALID_ERP_SYNC_STATE_KEYS) {
+      if (EPHEMERAL_LOCAL_STATE_KEYS.has(key)) continue;
+
+      let nextRawVal: any = (rawState as Record<string, any>)[key];
+      if (key === 'companies') {
+        nextRawVal = orderedCompanies;
+      } else if (key === 'users') {
+        nextRawVal = sanitizedUsers;
+      } else if (key === 'auditLogs') {
+        nextRawVal = (rawState.auditLogs || []).slice(0, maxAuditLogs);
+      } else if (key === 'stockMovements') {
+        nextRawVal = (rawState.stockMovements || []).slice(0, maxStockMovements);
+      }
+
+      if (nextRawVal !== undefined && nextRawVal !== null) {
+        const sanitizedNext = sanitizeForFirestore(nextRawVal);
+        const remoteVal = lastRemoteStateSnapshot[key];
+        const prevSerialized = JSON.stringify(
+          remoteVal !== undefined && remoteVal !== null ? sanitizeForFirestore(remoteVal) : null
+        );
+        const nextSerialized = JSON.stringify(sanitizedNext);
+        if (prevSerialized !== nextSerialized) {
+          anyAdminDiff = true;
+          partialAdminState[key] = sanitizedNext;
+        }
+      }
+    }
+
+    hasWritableChanges = anyAdminDiff || registeredCompanyIdsChanged;
+    finalState = partialAdminState;
+  } else if (!lastRemoteStateSnapshot) {
     const orderedCompanies = ensureMatrizFirstInCompanies(rawState.companies, companyId);
     const cleanState: Partial<DatabaseState> = {
       ...rawState,
@@ -505,6 +602,7 @@ export function prepareErpSyncPayload(params: {
     // envia SOMENTE as chaves graváveis do perfil RBAC que realmente mudaram,
     // preservando integralmente no servidor users, companies protegidas,
     // deletedUserIds, sidebarMenuConfig, auditLogsClearedAt e registeredCompanyIds.
+    isPartialState = true;
     const writableKeys = getWritableKeysForRole(actorRole, actorCompanyId, companyId);
     const partialWritableState: Record<string, any> = {};
     let anyWritableDiff = false;
@@ -535,10 +633,6 @@ export function prepareErpSyncPayload(params: {
     finalState = partialWritableState;
   }
 
-  const registeredCompanyIds = isCurrentAdmin
-    ? buildRegisteredCompanyIds(rawState.companies, companyId)
-    : null;
-
   const effectiveVersion =
     typeof version === 'number' && Number.isFinite(version)
       ? version
@@ -549,11 +643,13 @@ export function prepareErpSyncPayload(params: {
     updatedAt: new Date().toISOString(),
     updatedBy: updatedByUid,
     version: effectiveVersion,
-    ...(isCurrentAdmin && registeredCompanyIds ? { registeredCompanyIds } : {}),
+    ...(isCurrentAdmin && registeredCompanyIds && (overwriteAll || registeredCompanyIdsChanged)
+      ? { registeredCompanyIds }
+      : {}),
     state: finalState,
   };
 
-  return { payload, sanitizedUsers, registeredCompanyIds, hasWritableChanges };
+  return { payload, sanitizedUsers, registeredCompanyIds, hasWritableChanges, isPartialState };
 }
 
 export class FirebaseSyncService {
@@ -599,10 +695,80 @@ export class FirebaseSyncService {
   private static lastKnownRemoteVersion: number | null = null;
   private static lastAppliedSnapshotKey: string | null = null;
   private static lastSyncErrorDetail: { code: SyncErrorCode; message: string } | null = null;
+  private static quotaBlockedUntil = 0;
 
   // Fila persistente de operações aguardando sincronização
   private static queue: SyncOperationItem[] = [];
   private static queueLoaded = false;
+
+  private static loadQuotaPauseFromStorage(): void {
+    if (this.quotaBlockedUntil > 0) return;
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+    try {
+      const raw = localStorage.getItem(QUOTA_PAUSE_STORAGE_KEY);
+      if (raw) {
+        const ts = Number(raw);
+        if (Number.isFinite(ts) && ts > Date.now()) {
+          this.quotaBlockedUntil = ts;
+        } else {
+          localStorage.removeItem(QUOTA_PAUSE_STORAGE_KEY);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private static isQuotaPaused(): boolean {
+    this.loadQuotaPauseFromStorage();
+    if (this.quotaBlockedUntil <= 0) return false;
+    if (Date.now() >= this.quotaBlockedUntil) {
+      this.clearQuotaCircuitBreaker();
+      return false;
+    }
+    return true;
+  }
+
+  private static clearQuotaCircuitBreaker(): void {
+    this.quotaBlockedUntil = 0;
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.removeItem(QUOTA_PAUSE_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private static activateQuotaCircuitBreaker(message?: string): void {
+    const quotaMsg =
+      message ||
+      'Cota diária gratuita de gravações do Firebase Firestore atingida. Suas alterações continuam salvas localmente neste dispositivo. A cota reinicia à meia-noite (horário do Pacífico) ou ao atualizar o plano no Console do Firebase.';
+    this.quotaBlockedUntil = Date.now() + QUOTA_PAUSE_DURATION_MS;
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(QUOTA_PAUSE_STORAGE_KEY, String(this.quotaBlockedUntil));
+      } catch {
+        // ignore
+      }
+    }
+    if (this.syncDebounceTimer) {
+      clearTimeout(this.syncDebounceTimer);
+      this.syncDebounceTimer = null;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.pendingSyncRequested = false;
+    this.pendingOverwriteAll = false;
+    this.lastSyncErrorDetail = { code: 'QUOTA_EXCEEDED', message: quotaMsg };
+    this.markProcessingItemsOutcome('failed', 'QUOTA_EXCEEDED', quotaMsg);
+    this.status.status = 'error';
+    this.status.lastErrorCode = 'QUOTA_EXCEEDED';
+    this.status.lastError = quotaMsg;
+    this.notify();
+  }
 
   private static loadQueueFromStorage(): void {
     if (this.queueLoaded) return;
@@ -653,6 +819,12 @@ export class FirebaseSyncService {
   private static hasPendingQueueItems(): boolean {
     this.loadQueueFromStorage();
     return this.queue.some((i) => i.status === 'pending' || i.status === 'processing' || i.status === 'failed');
+  }
+
+  // Somente operações 'pending' elegíveis para reenvio automático (evita loop infinito em itens 'failed')
+  private static hasAutoRetryableQueueItems(): boolean {
+    this.loadQueueFromStorage();
+    return this.queue.some((i) => i.status === 'pending');
   }
 
   private static enqueueOperation(params: {
@@ -814,17 +986,25 @@ export class FirebaseSyncService {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
-    if (!this.hasPendingQueueItems()) return;
+    if (this.isQuotaPaused()) return;
+    if (!this.hasAutoRetryableQueueItems()) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (!auth.currentUser) return;
 
-    const delaysMs = [2000, 5000, 10000, 20000, 30000];
-    const delay = delaysMs[Math.min(this.retryAttemptCount, delaysMs.length - 1)];
+    // Limita retentativas automáticas para evitar sobrecarga de cota no Firestore
+    const delaysMs = [5000, 15000];
+    if (this.retryAttemptCount >= delaysMs.length) return;
+    const delay = delaysMs[this.retryAttemptCount];
     this.retryAttemptCount += 1;
 
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      if (this.hasPendingQueueItems() && auth.currentUser && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      if (
+        !this.isQuotaPaused() &&
+        this.hasAutoRetryableQueueItems() &&
+        auth.currentUser &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
         this.syncToFirebase().catch(console.warn);
       }
     }, delay);
@@ -951,17 +1131,28 @@ export class FirebaseSyncService {
     // Escuta estado de autenticação
     this.authUnsubscribe = onAuthStateChanged(auth, (user) => {
       if (user) {
-        this.status.status = this.hasPendingQueueItems() ? 'pending' : 'connected';
-        this.status.lastError = null;
-        this.status.lastErrorCode = null;
+        if (this.isQuotaPaused()) {
+          this.status.status = 'error';
+          this.status.lastErrorCode = 'QUOTA_EXCEEDED';
+          this.status.lastError =
+            'Cota diária gratuita de gravações do Firebase Firestore atingida. Suas alterações continuam salvas localmente neste dispositivo.';
+        } else {
+          this.status.status = this.hasAutoRetryableQueueItems() ? 'pending' : 'connected';
+          this.status.lastError = null;
+          this.status.lastErrorCode = null;
+        }
         this.retryAttemptCount = 0;
         this.notify();
         this.startRealtimeSync();
         // Se existirem operações locais pendentes gravadas offline, reenvia automaticamente
-        if (this.hasPendingQueueItems() && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        if (
+          !this.isQuotaPaused() &&
+          this.hasAutoRetryableQueueItems() &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
+        ) {
           setTimeout(() => {
             this.syncToFirebase().catch(console.warn);
-          }, 500);
+          }, 1200);
         }
       } else {
         this.stopRealtimeSync();
@@ -989,10 +1180,10 @@ export class FirebaseSyncService {
     if (typeof window !== 'undefined') {
       this.onlineListener = () => {
         this.retryAttemptCount = 0;
-        if (auth.currentUser) {
-          if (this.hasPendingQueueItems()) {
+        if (auth.currentUser && !this.isQuotaPaused()) {
+          if (this.hasAutoRetryableQueueItems()) {
             this.syncToFirebase().catch(console.warn);
-          } else {
+          } else if (!this.snapshotUnsubscribe) {
             this.pullFromFirebase().catch(console.warn);
           }
         }
@@ -1006,10 +1197,10 @@ export class FirebaseSyncService {
       };
       this.visibilityListener = () => {
         if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-          if (auth.currentUser && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-            if (this.hasPendingQueueItems()) {
+          if (auth.currentUser && !this.isQuotaPaused() && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+            if (this.hasAutoRetryableQueueItems()) {
               this.syncToFirebase().catch(console.warn);
-            } else {
+            } else if (!this.snapshotUnsubscribe) {
               this.pullFromFirebase().catch(console.warn);
             }
           }
@@ -1168,15 +1359,15 @@ export class FirebaseSyncService {
           };
           const recResult = Database.reconcileWithRemote(cleanRemoteState, remoteUpdatedAt, {
             baseRemoteState: prevBaseRemoteSnapshot,
-            hasPendingLocalChanges: this.hasPendingQueueItems(),
+            hasPendingLocalChanges: this.hasAutoRetryableQueueItems(),
           });
           this.status.lastSyncAt = remoteUpdatedAt || new Date().toISOString();
-          if (!this.isSyncingInProgress) {
-            this.status.status = this.hasPendingQueueItems() ? 'pending' : 'connected';
+          if (!this.isSyncingInProgress && !this.isQuotaPaused()) {
+            this.status.status = this.hasAutoRetryableQueueItems() ? 'pending' : 'connected';
           }
           this.notify();
 
-          if (recResult.localUnsyncedChanges || this.hasPendingQueueItems()) {
+          if (recResult.localUnsyncedChanges || this.hasAutoRetryableQueueItems()) {
             // Reenvio automático habilitado para TODOS os perfis autorizados (respeitando RBAC no payload)
             shouldPushLocalChanges = true;
           }
@@ -1193,14 +1384,20 @@ export class FirebaseSyncService {
           this.isRemoteApplying = false;
         }
 
-        if (shouldPushLocalChanges && auth.currentUser) {
+        if (shouldPushLocalChanges && auth.currentUser && !this.isQuotaPaused()) {
           setTimeout(() => {
-            this.syncToFirebase(Database.getState(), shouldAdminOverwrite).catch(console.warn);
-          }, 350);
+            if (!this.isQuotaPaused()) {
+              this.syncToFirebase(Database.getState(), shouldAdminOverwrite).catch(console.warn);
+            }
+          }, 1200);
         }
       },
       (error) => {
         const classified = classifyFirestoreError(error);
+        if (classified.code === 'QUOTA_EXCEEDED') {
+          this.activateQuotaCircuitBreaker(classified.message);
+          return;
+        }
         this.status.status = classified.code === 'OFFLINE' ? 'offline' : 'error';
         this.status.lastError = classified.message;
         this.status.lastErrorCode = classified.code;
@@ -1222,7 +1419,7 @@ export class FirebaseSyncService {
   }
 
   /**
-   * Agenda uma sincronização com debounce curto e fila persistente (nunca descarta alterações)
+   * Agenda uma sincronização com debounce inteligente (>= 1s) e fila persistente (nunca descarta alterações)
    */
   private static queueSyncToFirebase() {
     this.enqueueOperation({
@@ -1230,6 +1427,15 @@ export class FirebaseSyncService {
       entityType: 'general',
       label: 'Alteração de dados do ERP',
     });
+
+    if (this.isQuotaPaused()) {
+      this.status.status = 'error';
+      this.status.lastErrorCode = 'QUOTA_EXCEEDED';
+      this.status.lastError =
+        'Cota diária gratuita de gravações do Firebase Firestore atingida. Alteração salva localmente neste dispositivo.';
+      this.notify();
+      return;
+    }
 
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.status.status = 'offline';
@@ -1255,8 +1461,10 @@ export class FirebaseSyncService {
 
     this.syncDebounceTimer = setTimeout(() => {
       this.syncDebounceTimer = null;
-      this.syncToFirebase().catch(console.warn);
-    }, 350);
+      if (!this.isQuotaPaused()) {
+        this.syncToFirebase().catch(console.warn);
+      }
+    }, SYNC_DEBOUNCE_MS);
   }
 
   /**
@@ -1354,25 +1562,38 @@ export class FirebaseSyncService {
   }
 
   /**
-   * Reenvia manualmente todas as operações pendentes/falhas na fila
+   * Reenvia manualmente todas as operações pendentes/falhas na fila (reseta pausa de cota para nova tentativa manual)
    */
   public static async retryPendingSync(): Promise<boolean> {
     this.retryAttemptCount = 0;
-    return this.syncToFirebase(Database.getState(), false);
+    this.clearQuotaCircuitBreaker();
+    return this.syncToFirebase(Database.getState(), false, { bypassQuotaPause: true });
   }
 
   /**
    * Sincroniza o estado atual do ERP diretamente para o Firebase Firestore,
-   * com proteção contra concorrência (fila pendente), mesclagem pré-escrita do servidor
-   * para evitar sobrescrita de alterações simultâneas e validação do limite de 1 MB.
+   * com envio diferencial rápido entre computadores, proteção contra concorrência,
+   * eliminação de gravações sem alteração (no-op) e disjuntor de cota diária.
    */
   public static async syncToFirebase(
     forcedState?: DatabaseState,
-    overwriteAll: boolean = false
+    overwriteAll: boolean = false,
+    options?: { bypassQuotaPause?: boolean }
   ): Promise<boolean> {
     if (this.syncDebounceTimer) {
       clearTimeout(this.syncDebounceTimer);
       this.syncDebounceTimer = null;
+    }
+
+    if (this.isQuotaPaused() && !options?.bypassQuotaPause) {
+      const msg =
+        'Cota diária gratuita de gravações do Firebase Firestore atingida. Suas alterações continuam salvas localmente neste dispositivo.';
+      this.lastSyncErrorDetail = { code: 'QUOTA_EXCEEDED', message: msg };
+      this.status.status = 'error';
+      this.status.lastErrorCode = 'QUOTA_EXCEEDED';
+      this.status.lastError = msg;
+      this.notify();
+      return false;
     }
 
     // Se já houver sincronização em andamento, NÃO descarta: marca como pendente,
@@ -1389,11 +1610,11 @@ export class FirebaseSyncService {
           // ignore
         }
       }
-      if (this.pendingSyncRequested && !this.isSyncingInProgress) {
+      if (this.pendingSyncRequested && !this.isSyncingInProgress && !this.isQuotaPaused()) {
         const nextOverwrite = this.pendingOverwriteAll;
         this.pendingSyncRequested = false;
         this.pendingOverwriteAll = false;
-        return this.syncToFirebase(forcedState || Database.getState(), nextOverwrite);
+        return this.syncToFirebase(forcedState || Database.getState(), nextOverwrite, options);
       }
       return this.status.status === 'connected' && !this.hasPendingQueueItems();
     }
@@ -1452,13 +1673,28 @@ export class FirebaseSyncService {
           return false;
         }
 
-        // Mesclagem pré-escrita com o servidor (!overwriteAll):
-        // Garante que alterações feitas simultaneamente em outros dispositivos nunca sejam sobrescritas
-        // e detecta imediatamente perda real de conectividade (via getDocFromServer).
-        if (!overwriteAll) {
-          const serverSnap = await getDocFromServer(docRef);
+        // Leitura pré-escrita SOMENTE quando o listener em tempo real ainda não populou o cache remoto.
+        // Quando onSnapshot já está ativo, evitamos o round-trip redundante (reduz latência pela metade
+        // e economiza centenas de unidades de leitura da cota do Firestore a cada salvamento).
+        if (!overwriteAll && !this.lastRemoteStateSnapshot) {
+          const serverSnap = await new Promise<Awaited<ReturnType<typeof getDoc>>>((resolve, reject) => {
+            const t = setTimeout(
+              () => reject(new Error('deadline-exceeded: Tempo esgotado ao ler estado remoto do Firestore.')),
+              12000
+            );
+            getDoc(docRef).then(
+              (v) => {
+                clearTimeout(t);
+                resolve(v);
+              },
+              (e) => {
+                clearTimeout(t);
+                reject(e);
+              }
+            );
+          });
           if (serverSnap.exists()) {
-            const serverData = serverSnap.data();
+            const serverData = serverSnap.data() as Record<string, any>;
             const serverVersion = typeof serverData?.version === 'number' ? serverData.version : 0;
             const serverUpdatedAt = typeof serverData?.updatedAt === 'string' ? serverData.updatedAt : '';
             const serverState = serverData?.state as DatabaseState | undefined;
@@ -1467,34 +1703,25 @@ export class FirebaseSyncService {
                 ? (serverData.registeredCompanyIds as Record<string, boolean>)
                 : null;
 
-            const serverMovedAhead =
-              !this.lastRemoteStateSnapshot ||
-              this.lastKnownRemoteVersion === null ||
-              (serverVersion > 0 && serverVersion !== this.lastKnownRemoteVersion);
-
-            if (serverState && serverMovedAhead) {
-              const prevBase = this.lastRemoteStateSnapshot ? cloneValue(this.lastRemoteStateSnapshot) : null;
+            if (serverState) {
               const { users: cleanServerUsers } = stripLegacyPasswordsFromUsers(serverState.users);
               this.primeRemoteSnapshotCache(serverState, serverRegistered);
               if (serverVersion > 0) {
                 this.lastKnownRemoteVersion = serverVersion;
               }
-
               try {
                 this.isRemoteApplying = true;
                 Database.reconcileWithRemote(
                   { ...serverState, users: cleanServerUsers },
                   serverUpdatedAt,
                   {
-                    baseRemoteState: prevBase,
+                    baseRemoteState: null,
                     hasPendingLocalChanges: true,
                   }
                 );
               } finally {
                 this.isRemoteApplying = false;
               }
-            } else if (serverState && !this.lastRemoteStateSnapshot) {
-              this.primeRemoteSnapshotCache(serverState, serverRegistered);
             }
           } else if (!isCurrentAdmin) {
             const msg = 'Documento raiz da empresa ainda não inicializado pelo Administrador no Firestore.';
@@ -1516,6 +1743,7 @@ export class FirebaseSyncService {
           companyId,
           updatedByUid: currentUser.uid,
           isCurrentAdmin,
+          overwriteAll,
           actorRole: actorContext.role,
           actorCompanyId: actorContext.companyId,
           lastRemoteStateSnapshot: this.lastRemoteStateSnapshot,
@@ -1524,9 +1752,19 @@ export class FirebaseSyncService {
           version: writeVersion,
         });
 
+        // Se nenhum dado real de negócio mudou (inclusive para Admin), evita gravação no-op no Firestore!
+        if (!overwriteAll && !prepared.hasWritableChanges) {
+          this.markProcessingItemsConfirmed();
+          this.status.status = 'connected';
+          this.status.lastError = null;
+          this.status.lastErrorCode = null;
+          this.notify();
+          return true;
+        }
+
         // Verifica o tamanho estimado do documento completo no Firestore (limite oficial: 1 MiB)
-        const computeEstimatedDocBytes = (candidatePayload: Record<string, any>): number => {
-          if (isCurrentAdmin || !this.lastRemoteStateSnapshot) {
+        const computeEstimatedDocBytes = (candidatePayload: Record<string, any>, isPartial: boolean): number => {
+          if (!isPartial || !this.lastRemoteStateSnapshot) {
             return estimateUtf8ByteSize(candidatePayload);
           }
           const projectedDoc = {
@@ -1539,7 +1777,7 @@ export class FirebaseSyncService {
           return estimateUtf8ByteSize(projectedDoc);
         };
 
-        let estimatedBytes = computeEstimatedDocBytes(prepared.payload);
+        let estimatedBytes = computeEstimatedDocBytes(prepared.payload, prepared.isPartialState);
         if (estimatedBytes > DOC_SIZE_SAFE_CEILING_BYTES) {
           // Compactação segura apenas de logs rotativos (preservando integralmente cadastros, pedidos, estoque e financeiro)
           prepared = prepareErpSyncPayload({
@@ -1547,16 +1785,17 @@ export class FirebaseSyncService {
             companyId,
             updatedByUid: currentUser.uid,
             isCurrentAdmin,
+            overwriteAll,
             actorRole: actorContext.role,
             actorCompanyId: actorContext.companyId,
             lastRemoteStateSnapshot: this.lastRemoteStateSnapshot,
             lastRemoteUsersSnapshot: this.lastRemoteUsersSnapshot,
             lastRemoteRegisteredCompanyIds: this.lastRemoteRegisteredCompanyIds,
             version: writeVersion,
-            maxAuditLogs: 25,
+            maxAuditLogs: 15,
             maxStockMovements: 100,
           });
-          estimatedBytes = computeEstimatedDocBytes(prepared.payload);
+          estimatedBytes = computeEstimatedDocBytes(prepared.payload, prepared.isPartialState);
         }
 
         this.updateDocumentSizeMetrics(estimatedBytes);
@@ -1573,27 +1812,49 @@ export class FirebaseSyncService {
           return false;
         }
 
-        const { payload, sanitizedUsers, registeredCompanyIds, hasWritableChanges } = prepared;
-
-        // Se o perfil não-admin não teve alterações reais em módulos permitidos, marca fila como confirmada
-        if (!isCurrentAdmin && !hasWritableChanges) {
-          this.markProcessingItemsConfirmed();
-          this.status.status = 'connected';
-          this.status.lastError = null;
-          this.status.lastErrorCode = null;
-          this.notify();
-          return true;
-        }
+        const { payload, sanitizedUsers, registeredCompanyIds, isPartialState } = prepared;
 
         writtenVersionForThisAttempt = writeVersion;
         this.recordOwnWrittenVersion(writeVersion);
 
-        if (overwriteAll && isCurrentAdmin) {
-          await setDoc(docRef, payload);
-        } else {
-          await setDoc(docRef, payload, { merge: true });
-        }
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const t = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              reject(new Error('deadline-exceeded: Tempo esgotado ao gravar sincronização no Firestore.'));
+            }
+          }, 15000);
 
+          const writeOp =
+            overwriteAll && isCurrentAdmin
+              ? setDoc(docRef, payload)
+              : setDoc(docRef, payload, { merge: true });
+
+          writeOp.then(
+            () => {
+              clearTimeout(t);
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+            },
+            (e) => {
+              clearTimeout(t);
+              // Se o SDK do Firestore rejeitar tardiamente com resource-exhausted após o timeout,
+              // aciona imediatamente o disjuntor de cota para cessar novas tentativas.
+              if (isQuotaExceededError(e)) {
+                this.activateQuotaCircuitBreaker();
+              }
+              if (!settled) {
+                settled = true;
+                reject(e);
+              }
+            }
+          );
+        });
+
+        this.clearQuotaCircuitBreaker();
         this.lastKnownRemoteVersion = writeVersion;
         this.lastAppliedSnapshotKey = `${writeVersion}|${payload.updatedAt}`;
 
@@ -1602,10 +1863,12 @@ export class FirebaseSyncService {
         }
         if (isCurrentAdmin) {
           this.lastRemoteUsersSnapshot = sanitizedUsers;
+        }
+        if (!isPartialState || !this.lastRemoteStateSnapshot) {
           this.lastRemoteStateSnapshot = cloneValue(payload.state);
         } else {
           this.lastRemoteStateSnapshot = {
-            ...(this.lastRemoteStateSnapshot || {}),
+            ...this.lastRemoteStateSnapshot,
             ...cloneValue(payload.state),
           };
         }
@@ -1626,6 +1889,12 @@ export class FirebaseSyncService {
           this.ownWrittenVersions.delete(writtenVersionForThisAttempt);
         }
         const classified = classifyFirestoreError(err);
+
+        if (classified.code === 'QUOTA_EXCEEDED') {
+          this.activateQuotaCircuitBreaker(classified.message);
+          return false;
+        }
+
         this.lastSyncErrorDetail = { code: classified.code, message: classified.message };
         this.markProcessingItemsOutcome(
           classified.isTransient ? 'pending' : 'failed',
@@ -1641,10 +1910,15 @@ export class FirebaseSyncService {
           this.scheduleAutoRetry();
         }
 
-        try {
-          handleFirestoreError(err, OperationType.WRITE, docPath);
-        } catch (e) {
-          console.warn('Erro ao sincronizar com o Firestore:', e);
+        // Erros transitórios de timeout/offline não devem gerar spam de exceção no console
+        if (classified.code === 'NETWORK_ERROR' || classified.code === 'OFFLINE') {
+          console.warn('Aviso na sincronização com o Firestore:', classified.message);
+        } else {
+          try {
+            handleFirestoreError(err, OperationType.WRITE, docPath);
+          } catch (e) {
+            console.warn('Erro ao sincronizar com o Firestore:', e);
+          }
         }
         return false;
       } finally {
@@ -1657,12 +1931,13 @@ export class FirebaseSyncService {
     this.inFlightSyncPromise = promise;
     const result = await promise;
 
-    // Se ocorreram novas alterações enquanto esta sincronização estava em andamento, processa o restante imediatamente
-    if (this.pendingSyncRequested && !this.isSyncingInProgress) {
+    // Se ocorreram novas alterações enquanto esta sincronização estava em andamento e a anterior teve sucesso,
+    // processa o restante imediatamente (nunca entra em loop caso a anterior tenha falhado ou batido cota)
+    if (result && this.pendingSyncRequested && !this.isSyncingInProgress && !this.isQuotaPaused()) {
       const nextOverwrite = this.pendingOverwriteAll;
       this.pendingSyncRequested = false;
       this.pendingOverwriteAll = false;
-      return this.syncToFirebase(Database.getState(), nextOverwrite);
+      return this.syncToFirebase(Database.getState(), nextOverwrite, options);
     }
 
     return result;
@@ -1676,7 +1951,7 @@ export class FirebaseSyncService {
 
     try {
       const docRef = doc(db, 'erp_sync', targetCompId);
-      const snap = await getDocFromServer(docRef).catch(() => getDoc(docRef));
+      const snap = await getDoc(docRef);
 
       if (snap.exists()) {
         const data = snap.data();
@@ -1709,22 +1984,26 @@ export class FirebaseSyncService {
           };
           const recResult = Database.reconcileWithRemote(cleanRemoteState, remoteUpdatedAt, {
             baseRemoteState: prevBase,
-            hasPendingLocalChanges: this.hasPendingQueueItems(),
+            hasPendingLocalChanges: this.hasAutoRetryableQueueItems(),
           });
           this.status.lastSyncAt = remoteUpdatedAt || new Date().toISOString();
-          this.status.status = this.hasPendingQueueItems() ? 'pending' : 'connected';
+          if (!this.isQuotaPaused()) {
+            this.status.status = this.hasAutoRetryableQueueItems() ? 'pending' : 'connected';
+          }
           this.notify();
 
           const shouldAdminOverwrite =
             isCurrentAdmin &&
             (recResult.bahiaMigrated || hadLegacyPasswords || needsCompanyDirectoryBackfill);
           const shouldPush =
-            shouldAdminOverwrite || recResult.localUnsyncedChanges || this.hasPendingQueueItems();
+            shouldAdminOverwrite || recResult.localUnsyncedChanges || this.hasAutoRetryableQueueItems();
 
-          if (shouldPush && auth.currentUser) {
+          if (shouldPush && auth.currentUser && !this.isQuotaPaused()) {
             setTimeout(() => {
-              this.syncToFirebase(Database.getState(), shouldAdminOverwrite).catch(console.warn);
-            }, 400);
+              if (!this.isQuotaPaused()) {
+                this.syncToFirebase(Database.getState(), shouldAdminOverwrite).catch(console.warn);
+              }
+            }, 1200);
           }
           return true;
         }

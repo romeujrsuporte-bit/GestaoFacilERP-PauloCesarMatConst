@@ -2,6 +2,8 @@
 import { initializeApp, getApps, deleteApp, FirebaseApp } from "firebase/app";
 import {
   getAuth,
+  initializeAuth,
+  inMemoryPersistence,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   signOut,
@@ -9,6 +11,7 @@ import {
   updateProfile,
   updatePassword,
   sendPasswordResetEmail,
+  Auth,
 } from "firebase/auth";
 import {
   getFirestore,
@@ -57,6 +60,8 @@ export const db =
 // E-mail exclusivo do Administrador Master com acesso geral a todos os recursos
 export const MASTER_ADMIN_EMAIL = "romeujr.suporte@gmail.com";
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const FIREBASE_DATABASE_ID = configuredDatabaseId || "(default)";
+export const FIRESTORE_QUOTA_UPGRADE_URL = `https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/firestore/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/data?openUpgradeDialog=true`;
 
 export enum OperationType {
   CREATE = 'create',
@@ -442,6 +447,48 @@ async function pullRemoteStateDirectly(): Promise<{
   }
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function createIsolatedSecondaryAuth(prefix: string): { secondaryApp: FirebaseApp; secondaryAuth: Auth } {
+  const uniqueName = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const secondaryApp = initializeApp(firebaseConfig, uniqueName);
+  const secondaryAuth = initializeAuth(secondaryApp, {
+    persistence: inMemoryPersistence,
+  });
+  return { secondaryApp, secondaryAuth };
+}
+
+function cleanupSecondaryAppInBackground(secondaryApp: FirebaseApp | null, secondaryAuth: Auth | null): void {
+  if (!secondaryApp) return;
+  const appRef = secondaryApp;
+  const authRef = secondaryAuth;
+  void (async () => {
+    try {
+      if (authRef) {
+        await withTimeout(signOut(authRef), 2000, 'Timeout signOut app secundária').catch(() => {});
+      }
+    } finally {
+      await withTimeout(deleteApp(appRef), 2500, 'Timeout deleteApp app secundária').catch(() => {});
+    }
+  })();
+}
+
 /**
  * Lista todos os documentos da coleção /users no Firestore (exclusivo do Administrador Master)
  * para diagnosticar perfis incompletos, divergências de companyId ou vínculos pendentes.
@@ -458,7 +505,11 @@ export async function listFirestoreUserProfiles(): Promise<UserProfileDoc[]> {
   }
 
   try {
-    const snap = await getDocs(collection(db, 'users'));
+    const snap = await withTimeout(
+      getDocs(collection(db, 'users')),
+      12000,
+      'Tempo esgotado ao consultar os perfis de usuários no Firestore.'
+    );
     return snap.docs.map((docSnap) => {
       const data = docSnap.data() as Partial<UserProfileDoc>;
       const resolvedDefault = (data.defaultCompanyId || data.companyId || '').trim();
@@ -506,7 +557,7 @@ export async function repairExistingUserFirestoreProfile(params: {
   const fbEmail = resolveUserFirebaseEmail(params.user.email || params.user.login, params.user);
   let resolvedUid = (params.existingUid || params.user.firebaseUid || '').trim();
 
-  // Se o UID não foi fornecido, valida via login em app secundária isolada (SEM criar nova conta)
+  // Se o UID não foi fornecido, valida via login em app secundária isolada em memória (SEM criar nova conta)
   if (!resolvedUid) {
     const cleanPass = (params.existingPassword || '').trim();
     if (!cleanPass) {
@@ -518,21 +569,25 @@ export async function repairExistingUserFirestoreProfile(params: {
       throw new Error('E-mail Google inválido para localizar a conta existente no Firebase Authentication.');
     }
 
-    const secondaryAppName = `erp-user-repair-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     let secondaryApp: FirebaseApp | null = null;
+    let secondaryAuth: Auth | null = null;
     try {
-      secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
-      const secondaryAuth = getAuth(secondaryApp);
-      const cred = await signInWithEmailAndPassword(
-        secondaryAuth,
-        fbEmail,
-        formatFirebaseAuthPassword(cleanPass)
+      const isolated = createIsolatedSecondaryAuth('erp-user-repair');
+      secondaryApp = isolated.secondaryApp;
+      secondaryAuth = isolated.secondaryAuth;
+      const cred = await withTimeout(
+        signInWithEmailAndPassword(
+          secondaryAuth,
+          fbEmail,
+          formatFirebaseAuthPassword(cleanPass)
+        ),
+        15000,
+        'Tempo esgotado ao validar a conta existente no Firebase Authentication.'
       );
       if (!cred.user?.uid) {
         throw new Error('Não foi possível obter o UID da conta existente no Firebase Authentication.');
       }
       resolvedUid = cred.user.uid;
-      await signOut(secondaryAuth);
     } catch (authErr: any) {
       const code = authErr?.code || '';
       if (code === 'auth/user-not-found') {
@@ -550,13 +605,7 @@ export async function repairExistingUserFirestoreProfile(params: {
       }
       throw new Error(authErr?.message || 'Não foi possível localizar a conta existente no Firebase Authentication.');
     } finally {
-      if (secondaryApp) {
-        try {
-          await deleteApp(secondaryApp);
-        } catch {
-          // ignore
-        }
-      }
+      cleanupSecondaryAppInBackground(secondaryApp, secondaryAuth);
     }
   }
 
@@ -567,7 +616,11 @@ export async function repairExistingUserFirestoreProfile(params: {
   const docRef = doc(db, 'users', resolvedUid);
   let existingCreatedAt: string | undefined;
   try {
-    const snap = await getDoc(docRef);
+    const snap = await withTimeout(
+      getDoc(docRef),
+      5000,
+      'Tempo esgotado ao consultar perfil existente no Firestore.'
+    );
     if (snap.exists()) {
       const existingData = snap.data() as Partial<UserProfileDoc>;
       if (typeof existingData.createdAt === 'string' && existingData.createdAt.trim().length > 0) {
@@ -588,7 +641,11 @@ export async function repairExistingUserFirestoreProfile(params: {
   const payload = buildUserProfilePayload(resolvedUid, repairedUser, fbEmail, existingCreatedAt);
 
   try {
-    await setDoc(docRef, payload, { merge: true });
+    await withTimeout(
+      setDoc(docRef, payload, { merge: true }),
+      15000,
+      `Tempo esgotado ao gravar o perfil /users/${resolvedUid} no Firestore.`
+    );
   } catch (firestoreErr) {
     handleFirestoreError(firestoreErr, OperationType.WRITE, `users/${resolvedUid}`);
   }
@@ -598,7 +655,8 @@ export async function repairExistingUserFirestoreProfile(params: {
 
 /**
  * Provisiona uma conta real no Firebase Authentication e documento /users/{uid} via app secundária
- * sem encerrar a sessão atual do Administrador Master (romeujr.suporte@gmail.com).
+ * isolada em memória (inMemoryPersistence), sem interferir no IndexedDB nem encerrar a sessão atual
+ * do Administrador Master (romeujr.suporte@gmail.com).
  */
 export async function provisionFirebaseAuthForUser(
   user: User,
@@ -629,38 +687,55 @@ export async function provisionFirebaseAuthForUser(
     throw new Error('A senha inicial deve possuir no mínimo 6 caracteres para criação no Firebase Authentication.');
   }
 
-  const secondaryAppName = 'erp-user-provisioner';
   let secondaryApp: FirebaseApp | null = null;
+  let secondaryAuth: Auth | null = null;
   let uid = '';
+  let reusedExistingAccount = false;
 
   try {
-    const existingApp = getApps().find((a) => a.name === secondaryAppName);
-    secondaryApp = existingApp || initializeApp(firebaseConfig, secondaryAppName);
-    const secondaryAuth = getAuth(secondaryApp);
+    const isolated = createIsolatedSecondaryAuth('erp-user-provisioner');
+    secondaryApp = isolated.secondaryApp;
+    secondaryAuth = isolated.secondaryAuth;
 
     try {
-      const cred = await createUserWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword);
+      const cred = await withTimeout(
+        createUserWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword),
+        15000,
+        'Tempo esgotado ao criar conta no Firebase Authentication. Verifique sua conexão e tente novamente.'
+      );
       if (!cred.user?.uid) {
         throw new Error('O Firebase Authentication não retornou o UID do novo usuário.');
       }
-      await updateProfile(cred.user, { displayName: user.name });
       uid = cred.user.uid;
-      await signOut(secondaryAuth);
+      // Atualização do displayName em modo best-effort (não bloqueia nem falha o cadastro caso oscile)
+      await withTimeout(
+        updateProfile(cred.user, { displayName: user.name }),
+        4000,
+        'Timeout updateProfile'
+      ).catch(() => {});
     } catch (authErr: any) {
       const code = authErr?.code || '';
       if (code === 'auth/email-already-in-use') {
-        // Caso a conta Google já exista no Firebase Auth (ex: usuário recriado), tenta vincular com a senha informada sem duplicar
+        // Caso a conta Google já exista no Firebase Auth (ex: tentativa anterior), recupera o UID com a senha informada sem duplicar
         try {
-          const existingCred = await signInWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword);
+          const existingCred = await withTimeout(
+            signInWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword),
+            15000,
+            'Tempo esgotado ao vincular conta existente no Firebase Authentication.'
+          );
           if (!existingCred.user?.uid) {
             throw new Error('Não foi possível obter o UID da conta existente.');
           }
-          await updateProfile(existingCred.user, { displayName: user.name });
           uid = existingCred.user.uid;
-          await signOut(secondaryAuth);
+          reusedExistingAccount = true;
+          await withTimeout(
+            updateProfile(existingCred.user, { displayName: user.name }),
+            4000,
+            'Timeout updateProfile'
+          ).catch(() => {});
         } catch {
           throw new Error(
-            `A conta Google "${fbEmail}" já está cadastrada no Firebase Authentication com outra senha. Utilize a opção "Reparar Vínculo" (com o UID ou senha atual) para completar o perfil no Firestore sem duplicar a conta.`
+            `A conta Google "${fbEmail}" já está cadastrada no Firebase Authentication com outra senha. Informe a mesma senha usada no Firebase ou utilize "Reparar Vínculo" com o UID.`
           );
         }
       } else if (code === 'auth/invalid-email') {
@@ -676,28 +751,29 @@ export async function provisionFirebaseAuthForUser(
       }
     }
   } finally {
-    if (secondaryApp) {
-      try {
-        await deleteApp(secondaryApp);
-      } catch {
-        // ignore
-      }
-    }
+    // Encerra a app secundária em segundo plano para nunca travar o fluxo após obter o UID
+    cleanupSecondaryAppInBackground(secondaryApp, secondaryAuth);
   }
 
-  // Preserva createdAt caso o documento /users/{uid} já exista (compatibilidade com imutabilidade nas regras)
+  // Preserva createdAt apenas quando a conta já existia (evita leitura desnecessária para contas recém-criadas)
   const docRef = doc(db, 'users', uid);
   let existingCreatedAt: string | undefined;
-  try {
-    const existingSnap = await getDoc(docRef);
-    if (existingSnap.exists()) {
-      const data = existingSnap.data() as Partial<UserProfileDoc>;
-      if (typeof data.createdAt === 'string' && data.createdAt.trim().length > 0) {
-        existingCreatedAt = data.createdAt;
+  if (reusedExistingAccount) {
+    try {
+      const existingSnap = await withTimeout(
+        getDoc(docRef),
+        5000,
+        'Timeout consulta perfil existente'
+      );
+      if (existingSnap.exists()) {
+        const data = existingSnap.data() as Partial<UserProfileDoc>;
+        if (typeof data.createdAt === 'string' && data.createdAt.trim().length > 0) {
+          existingCreatedAt = data.createdAt;
+        }
       }
+    } catch {
+      // prossegue com criação
     }
-  } catch {
-    // prossegue com criação
   }
 
   // Grava o perfil /users/{uid} usando a sessão autenticada do Administrador Master atual
@@ -708,8 +784,28 @@ export async function provisionFirebaseAuthForUser(
     existingCreatedAt
   );
   try {
-    await setDoc(docRef, profilePayload, { merge: true });
+    await withTimeout(
+      setDoc(docRef, profilePayload, { merge: true }),
+      15000,
+      `Usuário criado no Firebase Authentication (${fbEmail}), mas o Firestore demorou para responder ao gravar /users/${uid}.`
+    );
   } catch (firestoreErr: any) {
+    const rawCode = String(firestoreErr?.code || '').toLowerCase();
+    const rawMsg = firestoreErr instanceof Error ? firestoreErr.message : '';
+    const lowerMsg = rawMsg.toLowerCase();
+    if (
+      rawCode === 'resource-exhausted' ||
+      lowerMsg.includes('resource-exhausted') ||
+      lowerMsg.includes('quota exceeded') ||
+      lowerMsg.includes('quota limit exceeded')
+    ) {
+      throw new Error(
+        `Usuário criado no Firebase Authentication (${fbEmail}), mas a cota diária gratuita de gravações do Firestore foi atingida. A cota reinicia à meia-noite (horário do Pacífico) ou ao atualizar o plano no Console do Firebase.`
+      );
+    }
+    if (rawMsg.includes('demorou para responder')) {
+      throw new Error(rawMsg);
+    }
     throw new Error(
       `Usuário vinculado no Firebase Authentication (${fbEmail}), mas o Firestore recusou a gravação do perfil /users/${uid}. Verifique as regras de segurança publicadas.`
     );
@@ -734,15 +830,29 @@ export async function syncUserProfileStatusRoleInFirestore(user: User): Promise<
   const docPath = `users/${targetUid}`;
   try {
     const docRef = doc(db, 'users', targetUid);
-    const snap = await getDoc(docRef);
-    const existingData = snap.exists() ? (snap.data() as Partial<UserProfileDoc>) : undefined;
+    let existingCreatedAt: string | undefined;
+    try {
+      const snap = await withTimeout(getDoc(docRef), 5000, 'Timeout leitura perfil existente');
+      if (snap.exists()) {
+        const existingData = snap.data() as Partial<UserProfileDoc>;
+        if (typeof existingData.createdAt === 'string' && existingData.createdAt.trim().length > 0) {
+          existingCreatedAt = existingData.createdAt;
+        }
+      }
+    } catch {
+      // prossegue com gravação
+    }
     const payload = buildUserProfilePayload(
       targetUid,
       { ...user, companyId: validCompanyId, defaultCompanyId: validCompanyId },
       fbEmail,
-      existingData?.createdAt
+      existingCreatedAt
     );
-    await setDoc(docRef, payload, { merge: true });
+    await withTimeout(
+      setDoc(docRef, payload, { merge: true }),
+      15000,
+      `Tempo esgotado ao atualizar o perfil /users/${targetUid} no Firestore.`
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, docPath);
   }
@@ -1052,7 +1162,8 @@ export async function loginWithSystemCredentials(
     );
   }
 
-  // Sincroniza documento /users/{uid} no Firestore com o papel/status atualizado
+  // Sincroniza documento /users/{uid} no Firestore SOMENTE se ainda não existir ou tiver dados divergentes
+  // (evita gravações redundantes na cota diária do Firestore a cada login)
   if (currentFbUser) {
     try {
       const userDocRef = doc(db, 'users', currentFbUser.uid);
@@ -1063,15 +1174,38 @@ export async function loginWithSystemCredentials(
         existingProfileCreatedAt
       );
       if (fbEmail.toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase()) {
-        await setDoc(userDocRef, profilePayload, { merge: true });
-      } else if (existingProfileCreatedAt) {
+        const masterProfileMatches =
+          existingFirestoreProfile &&
+          existingFirestoreProfile.email === profilePayload.email &&
+          existingFirestoreProfile.name === profilePayload.name &&
+          existingFirestoreProfile.role === profilePayload.role &&
+          existingFirestoreProfile.status === profilePayload.status &&
+          existingFirestoreProfile.companyId === profilePayload.companyId &&
+          existingFirestoreProfile.defaultCompanyId === profilePayload.defaultCompanyId;
+        if (!masterProfileMatches) {
+          await withTimeout(
+            setDoc(userDocRef, profilePayload, { merge: true }),
+            10000,
+            'Tempo esgotado ao atualizar perfil Master no Firestore.'
+          );
+        }
+      } else if (existingProfileCreatedAt && existingFirestoreProfile) {
         const safeName = (targetUser.name || fbEmail || 'Usuário').trim().slice(0, 128);
         const safePhone = targetUser.phone ? targetUser.phone.trim().slice(0, 64) : '';
-        await updateDoc(userDocRef, {
-          name: safeName,
-          updatedAt: new Date().toISOString(),
-          ...(safePhone ? { phone: safePhone } : {}),
-        });
+        const needsSelfUpdate =
+          existingFirestoreProfile.name !== safeName ||
+          (safePhone && existingFirestoreProfile.phone !== safePhone);
+        if (needsSelfUpdate) {
+          await withTimeout(
+            updateDoc(userDocRef, {
+              name: safeName,
+              updatedAt: new Date().toISOString(),
+              ...(safePhone ? { phone: safePhone } : {}),
+            }),
+            10000,
+            'Tempo esgotado ao atualizar perfil do usuário no Firestore.'
+          );
+        }
       }
     } catch (err) {
       console.warn('Aviso ao sincronizar perfil no Firestore:', err);
@@ -1079,16 +1213,19 @@ export async function loginWithSystemCredentials(
   }
 
   // Garante normalização apenas para Administrador sem mutar state.users para demais perfis
+  let usersMutatedOnLogin = false;
   const normalizedResult = Database.normalizeUsersList(Database.getState().users);
   if (normalizedResult.changed && targetUser.role === 'admin') {
     Database.getState().users = normalizedResult.users;
     targetUser = normalizedResult.users.find((u) => u.id === targetUser!.id) || targetUser;
+    usersMutatedOnLogin = true;
   }
 
   // Vincula firebaseUid apenas se for admin para respeitar exclusividade de alteração em state.users
   if (currentFbUser && !targetUser.firebaseUid && targetUser.role === 'admin') {
     targetUser.firebaseUid = currentFbUser.uid;
     targetUser.updatedAt = new Date().toISOString();
+    usersMutatedOnLogin = true;
   }
 
   // Define a sessão ativa no Database e garante que a empresa selecionada corresponda às empresas autorizadas do usuário
@@ -1098,13 +1235,18 @@ export async function loginWithSystemCredentials(
     skipPersist: true,
   });
   Database.setSessionAuthenticated(true, rememberMe);
-  Database.persist();
+
+  // Só dispara gravação remota no Firestore durante o login se houve alteração real em state.users
+  if (usersMutatedOnLogin) {
+    Database.persist();
+  }
 
   Database.addAuditLog(
     'LOGIN_SISTEMA',
     'AUTENTICACAO',
     targetUser.id,
-    `Usuário ${targetUser.name} (@${targetUser.login}) autenticado com sucesso no sistema (Perfil: ${targetUser.role.toUpperCase()}).`
+    `Usuário ${targetUser.name} (@${targetUser.login}) autenticado com sucesso no sistema (Perfil: ${targetUser.role.toUpperCase()}).`,
+    true
   );
 
   return targetUser;

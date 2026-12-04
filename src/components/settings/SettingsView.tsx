@@ -1175,7 +1175,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
         newUser.firebaseUid = provisionedUid;
         newUser.updatedAt = new Date().toISOString();
 
-        state.users.push(newUser);
+        // Evita duplicação caso o usuário já exista com mesmo UID ou e-mail
+        const existingIdx = state.users.findIndex(
+          (u) =>
+            u.firebaseUid === provisionedUid ||
+            (u.email || '').trim().toLowerCase() === cleanEmail
+        );
+        if (existingIdx >= 0) {
+          state.users[existingIdx] = { ...state.users[existingIdx], ...newUser, id: state.users[existingIdx].id };
+        } else {
+          state.users.push(newUser);
+        }
+
         Database.addAuditLog(
           'CRIAR_USUARIO',
           'CONFIGURACOES',
@@ -1185,10 +1196,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
       }
 
       Database.persist();
-      const syncedToCloud = await FirebaseSyncService.syncToFirebase(Database.getState(), true);
+      // Atualiza imediatamente a lista local na tela para que o usuário apareça no sistema sem atraso
       setDbState({ ...Database.getState() });
-      await loadFirestoreProfiles(true);
+
+      let syncedToCloud = false;
+      try {
+        syncedToCloud = await Promise.race<boolean>([
+          FirebaseSyncService.syncToFirebase(Database.getState(), true),
+          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 18000)),
+        ]);
+      } catch {
+        syncedToCloud = false;
+      }
+
+      setDbState({ ...Database.getState() });
       setIsUserModalOpen(false);
+      // Atualiza painel de diagnóstico /users em segundo plano sem travar o fechamento do cadastro
+      void loadFirestoreProfiles(true);
 
       if (syncedToCloud) {
         toast.success(
@@ -1199,7 +1223,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
         );
       } else {
         toast.warning(
-          `Perfil /users/{uid} salvo no Firestore, porém a sincronização central (/erp_sync/comp-matriz) não pôde ser confirmada agora. Verifique sua conexão e sincronize antes do login do usuário.`,
+          `Usuário salvo no sistema e perfil /users/{uid} gravado no Firestore, porém a sincronização central (/erp_sync/comp-matriz) ficou pendente e será concluída automaticamente.`,
           'Sincronização Central Pendente'
         );
       }

@@ -150,6 +150,8 @@ export interface Product {
 
   // TABELA DE PREÇOS E PARÂMETROS INDIVIDUAIS POR EMPRESA (MATRIZ E FILIAIS)
   companyPrices?: Record<string, CompanyPriceOverride>;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export type ProductMaxDiscountType = 'percent' | 'value';

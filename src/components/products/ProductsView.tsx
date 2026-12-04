@@ -854,6 +854,7 @@ export const ProductsView: React.FC = () => {
 
       const isEditing = !!editingProduct;
       const savedDescription = formData.description!.trim();
+      const nowIso = new Date().toISOString();
 
       if (editingProduct) {
         // Atualizar existente preservando o preço de custo caso o perfil não tenha permissão de custos
@@ -876,10 +877,17 @@ export const ProductsView: React.FC = () => {
                 minStock: Number(formData.minStock || 0),
                 notes: (formData.notes || '').trim(),
                 showSaleAlert: !!formData.showSaleAlert,
+                updatedAt: nowIso,
               } as Product)
             : p
         );
-        Database.addAuditLog('ATUALIZAR_PRODUTO', 'CADASTROS', editingProduct.id, `Produto ${savedDescription} atualizado ${formData.isMasterPack ? '(Embalagem Master)' : ''}`);
+        Database.addAuditLog(
+          'ATUALIZAR_PRODUTO',
+          'CADASTROS',
+          editingProduct.id,
+          `Produto ${savedDescription} atualizado ${formData.isMasterPack ? '(Embalagem Master)' : ''}`,
+          true
+        );
       } else {
         // Criar novo produto
         const newProd: Product = {
@@ -907,6 +915,8 @@ export const ProductsView: React.FC = () => {
           salesCommissionPercent: formData.salesCommissionPercent,
           otherCostsPercent: formData.otherCostsPercent,
           profitMarginPercent: formData.profitMarginPercent,
+          createdAt: nowIso,
+          updatedAt: nowIso,
           ...masterPackData,
           ...maxDiscountData,
         };
@@ -925,11 +935,18 @@ export const ProductsView: React.FC = () => {
               quantity: 0,
               reserved: 0,
               minStock: newProd.minStock,
+              updatedAt: nowIso,
             });
           }
         });
 
-        Database.addAuditLog('CRIAR_PRODUTO', 'CADASTROS', newProd.id, `Produto ${newProd.description} cadastrado ${newProd.isMasterPack ? '(Embalagem Master)' : ''}`);
+        Database.addAuditLog(
+          'CRIAR_PRODUTO',
+          'CADASTROS',
+          newProd.id,
+          `Produto ${newProd.description} cadastrado ${newProd.isMasterPack ? '(Embalagem Master)' : ''}`,
+          true
+        );
       }
 
       Database.persist();
@@ -942,20 +959,28 @@ export const ProductsView: React.FC = () => {
         if (synced) {
           toast.success(
             isEditing
-              ? `Produto "${savedDescription}" atualizado e salvo com sucesso.`
-              : `Produto "${savedDescription}" cadastrado e salvo com sucesso.`,
+              ? `Produto "${savedDescription}" atualizado e sincronizado na nuvem.`
+              : `Produto "${savedDescription}" cadastrado e sincronizado na nuvem.`,
             isEditing ? 'Produto Atualizado' : 'Produto Cadastrado'
           );
         } else {
-          toast.warning(
-            `Produto "${savedDescription}" salvo localmente. A sincronização na nuvem será tentada novamente.`,
-            'Salvo Localmente'
-          );
+          const latestSync = FirebaseSyncService.getStatus();
+          if (latestSync.lastErrorCode === 'QUOTA_EXCEEDED') {
+            toast.warning(
+              `Produto "${savedDescription}" salvo localmente. A cota diária gratuita de gravações do Firebase foi atingida.`,
+              'Cota do Firebase Atingida'
+            );
+          } else {
+            toast.warning(
+              `Produto "${savedDescription}" salvo localmente. A sincronização na nuvem será retomada automaticamente.`,
+              'Salvo Localmente'
+            );
+          }
         }
       } catch (syncErr) {
         console.warn('Falha ao sincronizar produto imediatamente:', syncErr);
         toast.warning(
-          `Produto "${savedDescription}" salvo localmente. A sincronização na nuvem será tentada novamente.`,
+          `Produto "${savedDescription}" salvo localmente. A sincronização na nuvem será retomada automaticamente.`,
           'Salvo Localmente'
         );
       }
