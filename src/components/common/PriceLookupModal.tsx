@@ -5,6 +5,7 @@ import {
   Boxes,
   CheckCircle2,
   Package,
+  Percent,
   Search,
   Tag,
   Warehouse,
@@ -42,6 +43,40 @@ function normalizeSearchText(value: string): string {
     .trim();
 }
 
+function sanitizeDiscountPercentInput(raw: string): string {
+  const cleaned = raw.replace(/[^\d.,]/g, '');
+  if (!cleaned) return '';
+
+  const firstSeparatorIndex = cleaned.search(/[.,]/);
+  let normalized = cleaned;
+  if (firstSeparatorIndex !== -1) {
+    const intPart = cleaned.slice(0, firstSeparatorIndex);
+    const decPart = cleaned
+      .slice(firstSeparatorIndex + 1)
+      .replace(/[.,]/g, '')
+      .slice(0, 2);
+    normalized = `${intPart}${cleaned[firstSeparatorIndex]}${decPart}`;
+  }
+
+  const numeric = parseFloat(normalized.replace(',', '.'));
+  if (!Number.isNaN(numeric) && numeric > 100) {
+    return '100';
+  }
+  return normalized;
+}
+
+function parseDiscountPercent(raw: string): number {
+  if (!raw) return 0;
+  const numeric = parseFloat(raw.replace(',', '.'));
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  return Math.min(100, numeric);
+}
+
+function formatDiscountPercentLabel(value: number): string {
+  const rounded = Math.round(value * 100) / 100;
+  return `${rounded.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}%`;
+}
+
 export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
   isOpen,
   onClose,
@@ -53,6 +88,7 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
   onAfterClose,
 }) => {
   const [query, setQuery] = useState<string>('');
+  const [simulatedDiscounts, setSimulatedDiscounts] = useState<Record<string, string>>({});
   const [dbState, setDbState] = useState(() => Database.getState());
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -69,6 +105,7 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setQuery('');
+    setSimulatedDiscounts({});
     const focusTimer = setTimeout(() => {
       inputRef.current?.focus();
     }, 30);
@@ -223,7 +260,21 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
 
   const handleClearQuery = () => {
     setQuery('');
+    setSimulatedDiscounts({});
     inputRef.current?.focus();
+  };
+
+  const handleSimulatedDiscountChange = (productId: string, rawValue: string) => {
+    const sanitized = sanitizeDiscountPercentInput(rawValue);
+    setSimulatedDiscounts((prev) => {
+      if (!sanitized) {
+        if (!(productId in prev)) return prev;
+        const next = { ...prev };
+        delete next[productId];
+        return next;
+      }
+      return { ...prev, [productId]: sanitized };
+    });
   };
 
   return (
@@ -399,6 +450,16 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
             const isOutOfStock = primaryAvailable <= 0;
             const displayAvailable = Math.max(0, primaryAvailable);
 
+            const discountInputValue = simulatedDiscounts[product.id] ?? '';
+            const discountPercent = parseDiscountPercent(discountInputValue);
+            const hasSimulatedDiscount = effectivePrice > 0 && discountPercent > 0;
+            const discountAmount = hasSimulatedDiscount
+              ? Math.round(effectivePrice * (discountPercent / 100) * 100) / 100
+              : 0;
+            const discountedPrice = hasSimulatedDiscount
+              ? Math.max(0, Math.round((effectivePrice - discountAmount) * 100) / 100)
+              : effectivePrice;
+
             return (
               <div
                 key={product.id}
@@ -448,13 +509,29 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Preço de Venda Vigente */}
+                  {/* Preço de Venda Vigente / Preço Simulado com Desconto */}
                   <div className="sm:text-right bg-white sm:bg-transparent px-3 py-2 sm:p-0 rounded-xl border sm:border-0 border-emerald-200 shrink-0">
-                    <span className="block text-[10px] uppercase font-bold tracking-wider text-slate-400">
-                      Preço de Venda
+                    <span
+                      className={`block text-[10px] uppercase font-bold tracking-wider ${
+                        hasSimulatedDiscount ? 'text-emerald-700' : 'text-slate-400'
+                      }`}
+                    >
+                      {hasSimulatedDiscount ? 'Preço com Desconto' : 'Preço de Venda'}
                     </span>
+
+                    {hasSimulatedDiscount && (
+                      <div className="flex items-center sm:justify-end gap-1.5 mt-0.5">
+                        <span className="text-xs font-mono font-semibold text-slate-400 line-through">
+                          {formatCurrency(effectivePrice)}
+                        </span>
+                        <span className="text-[10px] font-extrabold text-amber-800 bg-amber-100 border border-amber-200 px-1.5 py-0.2 rounded">
+                          -{formatDiscountPercentLabel(discountPercent)}
+                        </span>
+                      </div>
+                    )}
+
                     <div className="text-xl sm:text-2xl font-black text-emerald-700 font-mono leading-tight">
-                      {formatCurrency(effectivePrice)}
+                      {formatCurrency(discountedPrice)}
                     </div>
                     <span className="text-[11px] font-semibold text-slate-500">
                       por {product.unit}
@@ -466,6 +543,113 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
                     </span>
                   </div>
                 </div>
+
+                {/* Simulador Rápido de Desconto (%) para Consulta ao Cliente */}
+                {effectivePrice > 0 && (
+                  <div
+                    className={`rounded-xl px-3.5 py-2.5 border transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                      hasSimulatedDiscount
+                        ? 'bg-amber-50/70 border-amber-200'
+                        : 'bg-white border-slate-200'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label
+                        htmlFor={`price-lookup-discount-${product.id}`}
+                        className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 whitespace-nowrap"
+                      >
+                        <Percent size={14} className="text-blue-600 shrink-0" />
+                        <span>Simular desconto:</span>
+                      </label>
+
+                      <div className="relative flex items-center">
+                        <input
+                          id={`price-lookup-discount-${product.id}`}
+                          type="text"
+                          inputMode="decimal"
+                          value={discountInputValue}
+                          onChange={(e) => handleSimulatedDiscountChange(product.id, e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }
+                          }}
+                          placeholder="0"
+                          aria-label={`Percentual de desconto para ${product.description}`}
+                          className="w-20 pl-2.5 pr-6 py-1.5 bg-white border border-slate-300 focus:border-blue-600 rounded-lg text-sm font-bold font-mono text-slate-900 text-right focus:outline-hidden shadow-2xs transition-colors"
+                        />
+                        <span className="absolute right-2 text-xs font-extrabold text-slate-500 pointer-events-none">
+                          %
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        {[5, 10, 15].map((preset) => {
+                          const isPresetActive =
+                            hasSimulatedDiscount && Math.abs(discountPercent - preset) < 0.001;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() =>
+                                handleSimulatedDiscountChange(
+                                  product.id,
+                                  isPresetActive ? '' : String(preset)
+                                )
+                              }
+                              className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                                isPresetActive
+                                  ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                                  : 'bg-slate-50 hover:bg-blue-50 text-slate-700 hover:text-blue-700 border-slate-200 hover:border-blue-300'
+                              }`}
+                              title={`Simular ${preset}% de desconto`}
+                            >
+                              {preset}%
+                            </button>
+                          );
+                        })}
+
+                        {discountInputValue && (
+                          <button
+                            type="button"
+                            onClick={() => handleSimulatedDiscountChange(product.id, '')}
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                            title="Limpar simulação de desconto"
+                            aria-label="Limpar simulação de desconto"
+                          >
+                            <X size={14} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="sm:text-right">
+                      {hasSimulatedDiscount ? (
+                        <div className="flex flex-wrap items-center sm:justify-end gap-x-2.5 gap-y-1 text-xs">
+                          <span className="text-slate-600 font-semibold">
+                            Desconto:{' '}
+                            <strong className="font-mono text-amber-800">
+                              -{formatCurrency(discountAmount)}
+                            </strong>
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-extrabold shadow-2xs">
+                            <span className="text-[10px] uppercase tracking-wide text-emerald-100">
+                              Final:
+                            </span>
+                            <span className="font-mono text-sm">
+                              {formatCurrency(discountedPrice)}
+                            </span>
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-400 font-medium">
+                          Informe o % para ver o valor com desconto
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {/* Linha Inferior: Estoque Disponível em Destaque */}
                 <div

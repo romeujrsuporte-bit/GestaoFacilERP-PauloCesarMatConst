@@ -2998,7 +2998,7 @@ export const PosView: React.FC<PosViewProps> = ({
         </div>
 
         {/* Painel Direito: Cockpit Financeiro & Finalização Fixado na Tela */}
-        <div className="lg:col-span-5 xl:col-span-4 flex flex-col h-full min-h-0 justify-between gap-1.5 overflow-hidden">
+        <div className="lg:col-span-5 xl:col-span-4 flex flex-col h-full min-h-0 justify-between gap-2 overflow-hidden">
           {/* Identificação do Cliente: Somente o seletor e o botão + Novo Cliente */}
           <div className="bg-white p-2 rounded-xl border border-slate-200 shadow-xs shrink-0">
             <div className="flex items-center gap-1.5">
@@ -3088,8 +3088,8 @@ export const PosView: React.FC<PosViewProps> = ({
           </div>
 
           {/* Formas de Pagamento e Desconto com Cockpit do Operador e Botão Finalizar Destacado */}
-          <div className="bg-white p-2.5 sm:p-3 rounded-xl border border-slate-200 shadow-xs flex-1 min-h-0 flex flex-col justify-between overflow-hidden">
-            <div className="space-y-2 overflow-hidden">
+          <div className="bg-white p-2.5 sm:p-3 rounded-xl border border-slate-200 shadow-xs flex-1 min-h-0 flex flex-col justify-between gap-2 overflow-hidden">
+            <div className="space-y-2 flex-1 min-h-0 overflow-y-auto pr-0.5">
               {/* Desconto com Alternância entre % e R$ */}
               <div className="flex items-center justify-between text-xs pb-1.5 border-b border-slate-100 gap-1">
                 <div className="flex items-center gap-1">
@@ -3292,22 +3292,49 @@ export const PosView: React.FC<PosViewProps> = ({
                     )}
                   </button>
                 </div>
-                <div className="flex items-center justify-between text-[10px] text-slate-500 pt-1 border-t border-slate-200/60 font-semibold">
-                  <span className="flex items-center gap-1">
-                    <kbd className="px-1 py-0.2 bg-white border border-slate-300 rounded font-mono font-bold text-slate-700 text-[9px]">F2</kbd> Buscar
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <kbd className="px-1 py-0.2 bg-white border border-slate-300 rounded font-mono font-bold text-slate-700 text-[9px]">F4</kbd> Desconto
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <kbd className="px-1 py-0.2 bg-emerald-100 text-emerald-800 border border-emerald-300 rounded font-mono font-bold text-[9px]">F9</kbd> Finalizar
-                  </span>
+                <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-slate-200/70">
+                  <button
+                    type="button"
+                    onClick={() => setShowProductLookupModal(true)}
+                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 bg-white hover:bg-blue-50 text-slate-700 hover:text-blue-700 border border-slate-200 hover:border-blue-300 rounded-lg text-[11px] font-bold shadow-2xs transition-colors cursor-pointer"
+                    title="Consultar produtos e preços [F2]"
+                  >
+                    <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded font-mono font-extrabold text-slate-700 text-[10px] leading-none">
+                      F2
+                    </kbd>
+                    <span>Buscar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      discountInputRef.current?.focus();
+                      discountInputRef.current?.select();
+                    }}
+                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 bg-white hover:bg-amber-50 text-slate-700 hover:text-amber-800 border border-slate-200 hover:border-amber-300 rounded-lg text-[11px] font-bold shadow-2xs transition-colors cursor-pointer"
+                    title="Aplicar desconto no pedido [F4]"
+                  >
+                    <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded font-mono font-extrabold text-slate-700 text-[10px] leading-none">
+                      F4
+                    </kbd>
+                    <span>Desconto</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePreFinalizeSale}
+                    className="flex items-center justify-center gap-1.5 py-1.5 px-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 hover:border-emerald-300 rounded-lg text-[11px] font-bold shadow-2xs transition-colors cursor-pointer"
+                    title="Finalizar pedido [F9]"
+                  >
+                    <kbd className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-300 rounded font-mono font-extrabold text-[10px] leading-none">
+                      F9
+                    </kbd>
+                    <span>Finalizar</span>
+                  </button>
                 </div>
               </div>
             </div>
 
             {/* Botão FINALIZAR PEDIDO (F9) - Tom verde padrão do sistema (idêntico ao botão PDV Balcão) */}
-            <div className="pt-2 shrink-0">
+            <div className="pt-1 shrink-0">
               <button
                 type="button"
                 onClick={handlePreFinalizeSale}

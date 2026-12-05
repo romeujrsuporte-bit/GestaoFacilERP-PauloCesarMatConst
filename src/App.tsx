@@ -881,7 +881,7 @@ export default function App() {
       />
 
       {/* Conteúdo Principal com Barra Lateral */}
-      <div className={`flex-1 flex min-h-0 ${currentModule === 'pos' ? 'h-[calc(100vh-4rem)] overflow-hidden' : ''}`}>
+      <div className={`flex-1 flex min-h-0 ${currentModule === 'pos' ? 'overflow-hidden' : ''}`}>
         <Sidebar
           currentModule={currentModule}
           onNavigate={navigateTo}
@@ -897,7 +897,7 @@ export default function App() {
           key={`main-content-${currentModule}-${currentCompany.id}`}
           className={`flex-1 w-full mx-auto ${
             currentModule === 'pos'
-              ? 'p-2 sm:p-2.5 pb-14 sm:pb-16 max-w-[1700px] h-full overflow-hidden flex flex-col min-h-0'
+              ? 'p-2 sm:p-2.5 max-w-[1700px] h-full overflow-hidden flex flex-col min-h-0'
               : currentModule === 'orders' || currentModule === 'orders_quotes'
               ? 'p-2 sm:p-3 max-w-[1700px] overflow-x-clip'
               : currentModule === 'external_sales'
