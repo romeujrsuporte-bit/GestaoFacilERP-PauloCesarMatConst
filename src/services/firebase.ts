@@ -15,6 +15,7 @@ import {
 } from "firebase/auth";
 import {
   getFirestore,
+  initializeFirestore,
   collection,
   doc,
   getDoc,
@@ -52,10 +53,21 @@ export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
 const configuredDatabaseId = env.VITE_FIREBASE_DATABASE_ID || firebaseConfigJson.firestoreDatabaseId;
-export const db =
-  configuredDatabaseId && configuredDatabaseId !== "(default)"
-    ? getFirestore(app, configuredDatabaseId)
-    : getFirestore(app);
+
+function createResilientFirestore(targetApp: FirebaseApp) {
+  const settings = { experimentalAutoDetectLongPolling: true };
+  try {
+    return configuredDatabaseId && configuredDatabaseId !== "(default)"
+      ? initializeFirestore(targetApp, settings, configuredDatabaseId)
+      : initializeFirestore(targetApp, settings);
+  } catch {
+    return configuredDatabaseId && configuredDatabaseId !== "(default)"
+      ? getFirestore(targetApp, configuredDatabaseId)
+      : getFirestore(targetApp);
+  }
+}
+
+export const db = createResilientFirestore(app);
 
 // E-mail exclusivo do Administrador Master com acesso geral a todos os recursos
 export const MASTER_ADMIN_EMAIL = "romeujr.suporte@gmail.com";
@@ -130,8 +142,11 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: 
 
 let connectionTestPromise: Promise<boolean> | null = null;
 
-// Testa a conectividade inicial com o Firestore (executa no máximo uma vez por sessão, com timeout)
+// Testa a conectividade inicial com o Firestore (executa no máximo uma vez por sessão quando online, com timeout)
 export async function testFirestoreConnection(): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return false;
+  }
   if (connectionTestPromise) {
     return connectionTestPromise;
   }
@@ -144,6 +159,7 @@ export async function testFirestoreConnection(): Promise<boolean> {
       );
       return true;
     } catch (error) {
+      connectionTestPromise = null;
       if (error instanceof Error && error.message.includes("the client is offline")) {
         console.warn("Firebase Firestore: cliente offline ou aguardando conexão.");
       }
@@ -1761,10 +1777,7 @@ export async function verifyDiscountAuthorizerCredentials(
   try {
     secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
     const secondaryAuth = getAuth(secondaryApp);
-    const secondaryDb =
-      configuredDatabaseId && configuredDatabaseId !== '(default)'
-        ? getFirestore(secondaryApp, configuredDatabaseId)
-        : getFirestore(secondaryApp);
+    const secondaryDb = createResilientFirestore(secondaryApp);
 
     try {
       const cred = await withTimeout(

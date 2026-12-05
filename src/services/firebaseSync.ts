@@ -883,6 +883,7 @@ export class FirebaseSyncService {
     }
     this.pendingSyncRequested = false;
     this.pendingOverwriteAll = false;
+    this.stopRealtimeSync();
     this.lastSyncErrorDetail = { code: 'QUOTA_EXCEEDED', message: quotaMsg };
     this.markProcessingItemsOutcome('failed', 'QUOTA_EXCEEDED', quotaMsg);
     this.status.status = 'error';
@@ -1439,7 +1440,9 @@ export class FirebaseSyncService {
    */
   public static init(): () => void {
     this.loadQueueFromStorage();
-    testFirestoreConnection();
+    if (!this.isQuotaPaused()) {
+      testFirestoreConnection();
+    }
     registerRemotePullObserver((remoteState, remoteRegisteredCompanyIds, remoteMeta) => {
       this.primeRemoteSnapshotCache(remoteState, remoteRegisteredCompanyIds, remoteMeta);
     });
@@ -1448,15 +1451,18 @@ export class FirebaseSyncService {
     this.authUnsubscribe = onAuthStateChanged(auth, (user) => {
       if (user) {
         if (this.isQuotaPaused()) {
+          this.stopRealtimeSync();
           this.status.status = 'error';
           this.status.lastErrorCode = 'QUOTA_EXCEEDED';
           this.status.lastError =
             'Cota diária gratuita de gravações do Firebase Firestore atingida. Suas alterações continuam salvas localmente neste dispositivo.';
-        } else {
-          this.status.status = this.hasAutoRetryableQueueItems() ? 'pending' : 'connected';
-          this.status.lastError = null;
-          this.status.lastErrorCode = null;
+          this.retryAttemptCount = 0;
+          this.notify();
+          return;
         }
+        this.status.status = this.hasAutoRetryableQueueItems() ? 'pending' : 'connected';
+        this.status.lastError = null;
+        this.status.lastErrorCode = null;
         this.retryAttemptCount = 0;
         this.notify();
         this.startRealtimeSync();
@@ -1883,7 +1889,11 @@ export class FirebaseSyncService {
   public static async retryPendingSync(): Promise<boolean> {
     this.retryAttemptCount = 0;
     this.clearQuotaCircuitBreaker();
-    return this.syncToFirebase(Database.getState(), false, { bypassQuotaPause: true });
+    const ok = await this.syncToFirebase(Database.getState(), false, { bypassQuotaPause: true });
+    if (ok && auth.currentUser && !this.snapshotUnsubscribe && !this.isQuotaPaused()) {
+      this.startRealtimeSync();
+    }
+    return ok;
   }
 
   /**

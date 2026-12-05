@@ -79,7 +79,7 @@ export const Header: React.FC<HeaderProps> = ({
   const syncLabel = isSyncing
     ? 'Sincronizando'
     : isQuotaError
-    ? 'Erro (Cota)'
+    ? 'Cota firestore!'
     : isOfflineError
     ? 'Offline'
     : hasSyncError
@@ -89,6 +89,8 @@ export const Header: React.FC<HeaderProps> = ({
     : 'Sincronizado';
   const syncIconTitle = isSyncing
     ? 'Sincronizando dados com o Firebase...'
+    : isQuotaError
+    ? 'Cota firestore!'
     : hasSyncError
     ? `Falha na sincronização com o Firebase: ${syncStatus.lastError || 'erro ao enviar alterações'} — clique para tentar novamente`
     : isPendingOnly
@@ -256,6 +258,13 @@ export const Header: React.FC<HeaderProps> = ({
         >
           {isSyncing ? (
             <RefreshCw size={14} className="animate-spin shrink-0" />
+          ) : isQuotaError ? (
+            <span
+              className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-rose-600 text-white text-[11px] font-black leading-none shrink-0"
+              aria-hidden="true"
+            >
+              !
+            </span>
           ) : hasSyncError ? (
             <CloudOff size={14} className="shrink-0" />
           ) : isPendingOnly ? (
