@@ -4979,6 +4979,29 @@ export class Database {
       };
     }
 
+    const canonicalizeForCompare = (val: any): any => {
+      if (val === null || val === undefined) return null;
+      if (Array.isArray(val)) return val.map(canonicalizeForCompare);
+      if (typeof val === 'object') {
+        const out: Record<string, any> = {};
+        for (const k of Object.keys(val).sort()) {
+          if (val[k] !== undefined) {
+            out[k] = canonicalizeForCompare(val[k]);
+          }
+        }
+        return out;
+      }
+      return val;
+    };
+
+    const canonicalJsonEqual = (a: any, b: any): boolean => {
+      try {
+        return JSON.stringify(canonicalizeForCompare(a)) === JSON.stringify(canonicalizeForCompare(b));
+      } catch {
+        return false;
+      }
+    };
+
     const mergeArrays = <T extends { id: string }>(
       localArr: T[] | undefined,
       remoteArr: T[] | undefined,
@@ -5036,14 +5059,7 @@ export class Database {
 
         if (isLocallyDirty) {
           const baseItem = baseMap.get(rItem.id);
-          let remoteChangedSinceBase = false;
-          if (baseItem) {
-            try {
-              remoteChangedSinceBase = JSON.stringify(baseItem) !== JSON.stringify(rItem);
-            } catch {
-              remoteChangedSinceBase = true;
-            }
-          }
+          const remoteChangedSinceBase = baseItem ? !canonicalJsonEqual(baseItem, rItem) : false;
           // Se o servidor não alterou este registro específico, ou se a alteração local é mais recente/igual,
           // preserva integralmente a alteração local (protege inclusive contra pequena diferença de relógio).
           if (!remoteChangedSinceBase || !rUpdated || (lUpdated && lUpdated >= rUpdated)) {
@@ -5054,13 +5070,7 @@ export class Database {
           }
         } else if (lUpdated && (!rUpdated || lUpdated > rUpdated) && markUnsynced) {
           // Compatibilidade com edições locais legadas ainda sem dirty ledger
-          const sameContent = (() => {
-            try {
-              return JSON.stringify(lItem) === JSON.stringify(rItem);
-            } catch {
-              return false;
-            }
-          })();
+          const sameContent = canonicalJsonEqual(lItem, rItem);
           if (!sameContent) {
             merged.push(lItem);
             hasLocalUnsynced = true;
@@ -5175,14 +5185,14 @@ export class Database {
         const isDirty = Boolean(localDirtyBals[k]);
         if (isDirty) {
           const baseBal = baseBalMap.get(k);
-          const remoteChanged = baseBal ? JSON.stringify(baseBal) !== JSON.stringify(rBal) : false;
+          const remoteChanged = baseBal ? !canonicalJsonEqual(baseBal, rBal) : false;
           if (!remoteChanged || !rUpdated || (lUpdated && lUpdated >= rUpdated)) {
             merged.push(lBal);
             hasLocalUnsynced = true;
           } else {
             merged.push(rBal);
           }
-        } else if (lUpdated && (!rUpdated || lUpdated > rUpdated) && JSON.stringify(lBal) !== JSON.stringify(rBal)) {
+        } else if (lUpdated && (!rUpdated || lUpdated > rUpdated) && !canonicalJsonEqual(lBal, rBal)) {
           merged.push(lBal);
           hasLocalUnsynced = true;
         } else {

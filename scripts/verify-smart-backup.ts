@@ -450,7 +450,122 @@ async function main() {
     }
   });
 
-  console.log('\n🎉 Todos os 8 testes de Backup Inteligente passaram com sucesso!');
+  // 9. Regressão: diferença apenas de ordem de chaves (Firestore alfabético vs JS inserção) ou histórico truncado
+  //    não deve gerar falso-positivo de módulos pendentes no backup, enquanto alteração real continua sendo detectada
+  await runAsyncTest('9. Regressão: ordem alfabética do Firestore e histórico local maior não geram falso-positivo de pendências', async () => {
+    simulatedOnline = true;
+    storageMap.clear();
+    const localState = buildRichTestState();
+
+    // Popula histórico local acima do limite sincronizado (35 auditLogs > 30; 160 stockMovements > 150)
+    localState.auditLogs = Array.from({ length: 35 }, (_, idx) => ({
+      id: `log-${idx}`,
+      companyId: 'comp-matriz',
+      action: 'UPDATE',
+      module: 'PRODUTOS',
+      recordId: `rec-${idx}`,
+      details: `Evento ${idx}`,
+      timestamp: `2026-12-05T01:${String(idx).padStart(2, '0')}:00.000Z`,
+      userId: 'usr-admin',
+      userName: 'Usuário admin',
+    }));
+    localState.stockMovements = Array.from({ length: 160 }, (_, idx) => ({
+      id: `mov-${idx}`,
+      companyId: 'comp-matriz',
+      productId: 'prod-1',
+      locationId: 'loc-1',
+      type: 'entrada',
+      quantity: 1,
+      previousBalance: idx,
+      newBalance: idx + 1,
+      date: `2026-12-05T01:00:${String(idx % 60).padStart(2, '0')}.000Z`,
+      userId: 'usr-admin',
+      userName: 'Usuário admin',
+    } as any));
+
+    // Simula snapshot vindo do Firestore com todas as chaves de objetos em ordem reversa/alfabética,
+    // auditLogs truncado em 30, stockMovements truncado em 150 e coleções vazias ausentes (undefined)
+    const reorderKeysReverse = (val: any): any => {
+      if (val === null || val === undefined) return val;
+      if (Array.isArray(val)) return val.map(reorderKeysReverse);
+      if (typeof val === 'object') {
+        const out: Record<string, any> = {};
+        for (const k of Object.keys(val).sort().reverse()) {
+          if (val[k] !== undefined) out[k] = reorderKeysReverse(val[k]);
+        }
+        return out;
+      }
+      return val;
+    };
+
+    const remoteSnapshot = reorderKeysReverse({
+      ...localState,
+      auditLogs: localState.auditLogs.slice(0, 30),
+      stockMovements: localState.stockMovements.slice(0, 150),
+    });
+    // Remove chaves opcionais vazias simulando documento antigo do Firestore
+    delete remoteSnapshot.priceTables;
+    delete remoteSnapshot.accountsReceivable;
+
+    FirebaseSyncService.primeRemoteSnapshotCache(remoteSnapshot, { 'comp-matriz': true, 'comp-filial-1': true }, {
+      version: 600,
+      updatedAt: '2026-12-05T02:00:00.000Z',
+    });
+
+    const adminUser = localState.users.find((u) => u.role === 'admin')!;
+    const resClean = await createLocalDatabaseBackupZip(undefined, {
+      skipDownload: true,
+      stateOverride: localState,
+      userOverride: adminUser,
+    });
+
+    assert.deepEqual(
+      resClean.info.sincronizacao.modulosPendentesSincronizacao,
+      [],
+      'Ordem diferente de chaves e histórico truncado não devem marcar módulos como pendentes'
+    );
+    assert.equal(resClean.info.sincronizacao.alteracoesLocaisNaoSincronizadas, false);
+    assert.equal(resClean.info.sincronizacao.possuiPendenciasLocais, false);
+
+    // Operador não-administrador (Balconista) também não deve ver falso-positivo
+    const balcUser = localState.users.find((u) => u.role === 'balconista')!;
+    const resBalcClean = await createLocalDatabaseBackupZip(undefined, {
+      skipDownload: true,
+      stateOverride: localState,
+      userOverride: balcUser,
+    });
+    assert.deepEqual(resBalcClean.info.sincronizacao.modulosPendentesSincronizacao, []);
+    assert.equal(resBalcClean.info.sincronizacao.possuiPendenciasLocais, false);
+
+    // Agora faz uma alteração local REAL (novo preço + novo log no topo) e confirma que é detectada
+    const editedLocal = JSON.parse(JSON.stringify(localState)) as DatabaseState;
+    editedLocal.products[0].salePrice = 39.9;
+    editedLocal.auditLogs.unshift({
+      id: 'log-offline-new',
+      companyId: 'comp-matriz',
+      action: 'UPDATE',
+      module: 'PRODUTOS',
+      recordId: 'prod-1',
+      details: 'Alteração offline real',
+      timestamp: '2026-12-05T02:05:00.000Z',
+      userId: 'usr-admin',
+      userName: 'Usuário admin',
+    });
+
+    const resEdited = await createLocalDatabaseBackupZip(undefined, {
+      skipDownload: true,
+      stateOverride: editedLocal,
+      userOverride: adminUser,
+    });
+
+    assert.equal(resEdited.info.sincronizacao.alteracoesLocaisNaoSincronizadas, true);
+    assert.equal(resEdited.info.sincronizacao.possuiPendenciasLocais, true);
+    assert.equal(resEdited.info.sincronizacao.confirmadoNaNuvem, false);
+    assert.ok(resEdited.info.sincronizacao.modulosPendentesSincronizacao.includes('products'));
+    assert.ok(resEdited.info.sincronizacao.modulosPendentesSincronizacao.includes('auditLogs'));
+  });
+
+  console.log('\n🎉 Todos os 9 testes de Backup Inteligente passaram com sucesso!');
 }
 
 main().catch((err) => {

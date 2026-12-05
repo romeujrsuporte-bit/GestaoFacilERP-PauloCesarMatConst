@@ -347,7 +347,9 @@ export function getWritableKeysForRole(
 }
 
 /**
- * Remove recursivamente campos 'undefined' para evitar erros na serialização do Firestore
+ * Remove recursivamente campos 'undefined' e ordena as chaves de objetos alfabeticamente
+ * para evitar erros na serialização do Firestore e garantir comparações determinísticas
+ * entre objetos em memória (ordem de inserção JS) e documentos vindos do Firestore (ordem alfabética).
  */
 function sanitizeForFirestore(obj: any): any {
   if (obj === null || obj === undefined) {
@@ -358,7 +360,7 @@ function sanitizeForFirestore(obj: any): any {
   }
   if (typeof obj === 'object') {
     const cleaned: Record<string, any> = {};
-    for (const key of Object.keys(obj)) {
+    for (const key of Object.keys(obj).sort()) {
       const val = obj[key];
       if (val !== undefined) {
         cleaned[key] = sanitizeForFirestore(val);
@@ -651,7 +653,8 @@ export function prepareErpSyncPayload(params: {
     Boolean(isCurrentAdmin && registeredCompanyIds) &&
     (overwriteAll ||
       !lastRemoteRegisteredCompanyIds ||
-      JSON.stringify(registeredCompanyIds) !== JSON.stringify(lastRemoteRegisteredCompanyIds));
+      JSON.stringify(sanitizeForFirestore(registeredCompanyIds)) !==
+        JSON.stringify(sanitizeForFirestore(lastRemoteRegisteredCompanyIds)));
 
   let finalState: Record<string, any>;
   let hasWritableChanges = true;
@@ -1291,24 +1294,73 @@ export class FirebaseSyncService {
 
     const unsyncedModules: string[] = [];
     const stateToInspect = localState || Database.getState();
+    const rootCompanyIdForCompare = getSyncRootCompanyId();
+    const isAdminSession = this.isCurrentSessionAdminQuick(stateToInspect);
+    const adminExclusiveStateKeys = new Set<keyof DatabaseState>([
+      'companies',
+      'users',
+      'deletedUserIds',
+      'sidebarMenuConfig',
+      'auditLogsClearedAt',
+    ]);
 
     if (this.lastRemoteStateSnapshot && stateToInspect && typeof stateToInspect === 'object') {
       for (const key of VALID_ERP_SYNC_STATE_KEYS) {
         if (EPHEMERAL_LOCAL_STATE_KEYS.has(key)) continue;
-        // auditLogs pode ter LOGOUT_EFETUADO ou auditoria local sem disparar escrita remota;
-        // comparamos módulos de negócio e demais coleções para detectar alterações reais não enviadas
+        // Operadores não-administradores nunca enviam chaves exclusivas de Admin ao Firestore
+        if (!isAdminSession && adminExclusiveStateKeys.has(key)) continue;
+
         const localVal = (stateToInspect as Record<string, any>)[key];
         const remoteVal = this.lastRemoteStateSnapshot[key];
-        if (localVal === undefined && remoteVal === undefined) continue;
+
+        // Arrays opcionais vazios inicializados localmente vs chave ausente no servidor não representam pendência real
+        const isLocalEmptyOrMissing =
+          localVal === undefined ||
+          localVal === null ||
+          (Array.isArray(localVal) && localVal.length === 0);
+        const isRemoteEmptyOrMissing =
+          remoteVal === undefined ||
+          remoteVal === null ||
+          (Array.isArray(remoteVal) && remoteVal.length === 0);
+        if (isLocalEmptyOrMissing && isRemoteEmptyOrMissing) continue;
+
         try {
-          const cleanLocal =
-            key === 'users' && Array.isArray(localVal)
-              ? stripLegacyPasswordsFromUsers(localVal).users
+          let cleanLocal = localVal;
+          let cleanRemote = remoteVal;
+
+          if (key === 'users') {
+            cleanLocal = Array.isArray(localVal) ? stripLegacyPasswordsFromUsers(localVal).users : localVal;
+            cleanRemote = Array.isArray(remoteVal) ? stripLegacyPasswordsFromUsers(remoteVal).users : remoteVal;
+          } else if (key === 'companies') {
+            cleanLocal = Array.isArray(localVal)
+              ? ensureMatrizFirstInCompanies(localVal, rootCompanyIdForCompare)
               : localVal;
-          const cleanRemote =
-            key === 'users' && Array.isArray(remoteVal)
-              ? stripLegacyPasswordsFromUsers(remoteVal).users
+            cleanRemote = Array.isArray(remoteVal)
+              ? ensureMatrizFirstInCompanies(remoteVal, rootCompanyIdForCompare)
               : remoteVal;
+          } else if (key === 'auditLogs') {
+            // prepareErpSyncPayload trunca auditLogs (máx. 30, ou 15 sob limite de tamanho);
+            // compara a janela sincronizada no topo (unshift) para evitar falso-positivo por histórico local maior
+            const isRemoteCapped =
+              Array.isArray(remoteVal) &&
+              (remoteVal.length === 30 || remoteVal.length === 15) &&
+              Array.isArray(localVal) &&
+              localVal.length > remoteVal.length;
+            const compareLimit = isRemoteCapped ? remoteVal.length : 30;
+            cleanLocal = Array.isArray(localVal) ? localVal.slice(0, compareLimit) : localVal;
+            cleanRemote = Array.isArray(remoteVal) ? remoteVal.slice(0, compareLimit) : remoteVal;
+          } else if (key === 'stockMovements') {
+            // prepareErpSyncPayload trunca stockMovements (máx. 150, ou 100 sob limite de tamanho)
+            const isRemoteCapped =
+              Array.isArray(remoteVal) &&
+              (remoteVal.length === 150 || remoteVal.length === 100) &&
+              Array.isArray(localVal) &&
+              localVal.length > remoteVal.length;
+            const compareLimit = isRemoteCapped ? remoteVal.length : 150;
+            cleanLocal = Array.isArray(localVal) ? localVal.slice(0, compareLimit) : localVal;
+            cleanRemote = Array.isArray(remoteVal) ? remoteVal.slice(0, compareLimit) : remoteVal;
+          }
+
           const localStr = JSON.stringify(sanitizeForFirestore(cleanLocal ?? null));
           const remoteStr = JSON.stringify(sanitizeForFirestore(cleanRemote ?? null));
           if (localStr !== remoteStr) {
