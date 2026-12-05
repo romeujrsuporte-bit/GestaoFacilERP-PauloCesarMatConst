@@ -967,8 +967,8 @@ export const ProductsView: React.FC = () => {
           const latestSync = FirebaseSyncService.getStatus();
           if (latestSync.lastErrorCode === 'QUOTA_EXCEEDED') {
             toast.warning(
-              `Produto "${savedDescription}" salvo localmente. A cota diária gratuita de gravações do Firebase foi atingida.`,
-              'Cota do Firebase Atingida'
+              `Produto "${savedDescription}" salvo localmente. Cota firestore!`,
+              '! Cota firestore!'
             );
           } else {
             toast.warning(

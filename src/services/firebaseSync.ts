@@ -71,7 +71,6 @@ export interface FirebaseSyncStatus {
 
 const SYNC_QUEUE_STORAGE_KEY = 'omni_erp_sync_queue_v1';
 const QUOTA_PAUSE_STORAGE_KEY = 'omni_erp_firestore_quota_pause_until_v1';
-const QUOTA_PAUSE_DURATION_MS = 15 * 60 * 1000; // 15 min de pausa automática quando a cota diária do Firestore estoura
 const SYNC_DEBOUNCE_MS = 1500; // Coalesce alterações rápidas (>= 1s) sem perder agilidade multi-computador
 const MAX_FIRESTORE_DOC_BYTES = 1048576; // 1 MiB (limite oficial por documento do Cloud Firestore)
 const DOC_SIZE_WARNING_THRESHOLD = 0.75; // Alerta preventivo a partir de 75% (~786 KB)
@@ -514,8 +513,7 @@ export function classifyFirestoreError(err: unknown): { code: SyncErrorCode; mes
   if (isQuotaExceededError(err)) {
     return {
       code: 'QUOTA_EXCEEDED',
-      message:
-        'Cota diária gratuita do Firebase Firestore excedida (RESOURCE_EXHAUSTED). Suas alterações continuam salvas localmente neste dispositivo. A cota reinicia à meia-noite (horário do Pacífico) ou ao atualizar o plano no Console do Firebase.',
+      message: 'Cota firestore!',
       isTransient: false,
     };
   }
@@ -823,31 +821,20 @@ export class FirebaseSyncService {
   private static queueLoaded = false;
 
   private static loadQuotaPauseFromStorage(): void {
-    if (this.quotaBlockedUntil > 0) return;
-    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
-    try {
-      const raw = localStorage.getItem(QUOTA_PAUSE_STORAGE_KEY);
-      if (raw) {
-        const ts = Number(raw);
-        if (Number.isFinite(ts) && ts > Date.now()) {
-          this.quotaBlockedUntil = ts;
-        } else {
-          localStorage.removeItem(QUOTA_PAUSE_STORAGE_KEY);
-        }
+    // Remove qualquer bloqueio legado de pausa de cota salvo em localStorage para nunca impedir novas gravações no Firestore
+    this.quotaBlockedUntil = 0;
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.removeItem(QUOTA_PAUSE_STORAGE_KEY);
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
   }
 
   private static isQuotaPaused(): boolean {
-    this.loadQuotaPauseFromStorage();
-    if (this.quotaBlockedUntil <= 0) return false;
-    if (Date.now() >= this.quotaBlockedUntil) {
-      this.clearQuotaCircuitBreaker();
-      return false;
-    }
-    return true;
+    // Nunca bloqueia novas gravações no Firestore (conta Blaze / tentativa contínua)
+    return false;
   }
 
   private static clearQuotaCircuitBreaker(): void {
@@ -862,30 +849,17 @@ export class FirebaseSyncService {
   }
 
   private static activateQuotaCircuitBreaker(message?: string): void {
-    const quotaMsg =
-      message ||
-      'Cota diária gratuita de gravações do Firebase Firestore atingida. Suas alterações continuam salvas localmente neste dispositivo. A cota reinicia à meia-noite (horário do Pacífico) ou ao atualizar o plano no Console do Firebase.';
-    this.quotaBlockedUntil = Date.now() + QUOTA_PAUSE_DURATION_MS;
+    const quotaMsg = message || 'Cota firestore!';
+    this.quotaBlockedUntil = 0;
     if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       try {
-        localStorage.setItem(QUOTA_PAUSE_STORAGE_KEY, String(this.quotaBlockedUntil));
+        localStorage.removeItem(QUOTA_PAUSE_STORAGE_KEY);
       } catch {
         // ignore
       }
     }
-    if (this.syncDebounceTimer) {
-      clearTimeout(this.syncDebounceTimer);
-      this.syncDebounceTimer = null;
-    }
-    if (this.retryTimer) {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
-    this.pendingSyncRequested = false;
-    this.pendingOverwriteAll = false;
-    this.stopRealtimeSync();
     this.lastSyncErrorDetail = { code: 'QUOTA_EXCEEDED', message: quotaMsg };
-    this.markProcessingItemsOutcome('failed', 'QUOTA_EXCEEDED', quotaMsg);
+    this.markProcessingItemsOutcome('pending', 'QUOTA_EXCEEDED', quotaMsg);
     this.status.status = 'error';
     this.status.lastErrorCode = 'QUOTA_EXCEEDED';
     this.status.lastError = quotaMsg;
@@ -1439,10 +1413,9 @@ export class FirebaseSyncService {
    * Inicializa o serviço de sincronização em tempo real com o Firestore
    */
   public static init(): () => void {
+    this.loadQuotaPauseFromStorage();
     this.loadQueueFromStorage();
-    if (!this.isQuotaPaused()) {
-      testFirestoreConnection();
-    }
+    testFirestoreConnection();
     registerRemotePullObserver((remoteState, remoteRegisteredCompanyIds, remoteMeta) => {
       this.primeRemoteSnapshotCache(remoteState, remoteRegisteredCompanyIds, remoteMeta);
     });
