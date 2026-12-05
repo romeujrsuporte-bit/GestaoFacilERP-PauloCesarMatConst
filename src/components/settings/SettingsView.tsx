@@ -70,6 +70,7 @@ import {
   auth,
   MASTER_ADMIN_EMAIL,
   UserProfileDoc,
+  UserProvisioningError,
   deleteUserProfileInFirestore,
   isValidCompanyIdFormat,
   isValidGoogleAccountEmail,
@@ -439,6 +440,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
   const [isSavingUser, setIsSavingUser] = useState(false);
   const [sendingResetUserId, setSendingResetUserId] = useState<string | null>(null);
   const [userModalError, setUserModalError] = useState<string | null>(null);
+  const [pendingProvisionedContext, setPendingProvisionedContext] = useState<{ uid: string; email: string } | null>(null);
   const [userName, setUserName] = useState('');
   const [userLogin, setUserLogin] = useState('');
   const [userEmail, setUserEmail] = useState('');
@@ -1128,8 +1130,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           updatedObj.firebaseUid = auth.currentUser.uid;
         }
 
+        const reusablePendingUid =
+          pendingProvisionedContext && pendingProvisionedContext.email === effectiveEmail
+            ? pendingProvisionedContext.uid
+            : undefined;
+
         if (needsFirebaseProvisioning) {
-          const provisionedUid = await provisionFirebaseAuthForUser(updatedObj, cleanPassword);
+          const provisionedUid = await provisionFirebaseAuthForUser(
+            updatedObj,
+            cleanPassword,
+            reusablePendingUid ? { knownProvisionedUid: reusablePendingUid } : undefined
+          );
+          setPendingProvisionedContext(null);
           updatedObj.firebaseUid = provisionedUid;
           updatedObj.updatedAt = new Date().toISOString();
         } else if (updatedObj.firebaseUid) {
@@ -1141,7 +1153,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           'ATUALIZAR_USUARIO',
           'CONFIGURACOES',
           editingUser.id,
-          `Usuário ${updatedObj.name} (${updatedObj.email}) atualizado com Empresa Padrão ${matchedCompany.tradeName || matchedCompany.name} (${effectiveCompanyId}) e sincronizado no Firebase.`
+          `Usuário ${updatedObj.name} (${updatedObj.email}) atualizado com Empresa Padrão ${matchedCompany.tradeName || matchedCompany.name} (${effectiveCompanyId}) e sincronizado no Firebase.`,
+          true
         );
       } else {
         const newUser: User = {
@@ -1170,8 +1183,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           },
         };
 
+        const reusablePendingUid =
+          pendingProvisionedContext && pendingProvisionedContext.email === cleanEmail
+            ? pendingProvisionedContext.uid
+            : undefined;
+
         // Cria obrigatoriamente a conta no Firebase Authentication + documento /users/{uid} no Firestore com defaultCompanyId
-        const provisionedUid = await provisionFirebaseAuthForUser(newUser, cleanPassword);
+        // Se houver UID pendente de TIMEOUT_INCONCLUSIVE para o mesmo e-mail, verifica/conclui sem criar conta duplicada
+        const provisionedUid = await provisionFirebaseAuthForUser(
+          newUser,
+          cleanPassword,
+          reusablePendingUid ? { knownProvisionedUid: reusablePendingUid } : undefined
+        );
+        setPendingProvisionedContext(null);
         newUser.firebaseUid = provisionedUid;
         newUser.updatedAt = new Date().toISOString();
 
@@ -1191,7 +1215,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           'CRIAR_USUARIO',
           'CONFIGURACOES',
           newUser.id,
-          `Usuário ${newUser.name} (${newUser.email}, perfil ${userRole}) criado com Empresa Padrão ${matchedCompany.tradeName || matchedCompany.name} (${effectiveCompanyId}).`
+          `Usuário ${newUser.name} (${newUser.email}, perfil ${userRole}) criado com Empresa Padrão ${matchedCompany.tradeName || matchedCompany.name} (${effectiveCompanyId}).`,
+          true
         );
       }
 
@@ -1202,7 +1227,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
       let syncedToCloud = false;
       try {
         syncedToCloud = await Promise.race<boolean>([
-          FirebaseSyncService.syncToFirebase(Database.getState(), true),
+          FirebaseSyncService.syncToFirebase(Database.getState(), false),
           new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 18000)),
         ]);
       } catch {
@@ -1210,6 +1235,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
       }
 
       setDbState({ ...Database.getState() });
+      setPendingProvisionedContext(null);
       setIsUserModalOpen(false);
       // Atualiza painel de diagnóstico /users em segundo plano sem travar o fechamento do cadastro
       void loadFirestoreProfiles(true);
@@ -1228,6 +1254,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
         );
       }
     } catch (err: any) {
+      if (err instanceof UserProvisioningError && err.code === 'TIMEOUT_INCONCLUSIVE' && err.uid) {
+        setPendingProvisionedContext({
+          uid: err.uid,
+          email: (err.authEmail || cleanEmail).trim().toLowerCase(),
+        });
+      }
       const msg = err?.message || 'Não foi possível salvar e provisionar o usuário no Firebase.';
       setUserModalError(msg);
       toast.error(msg, 'Erro ao Provisionar Usuário');
@@ -1271,10 +1303,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
         'REPARAR_VINCULO_USUARIO',
         'CONFIGURACOES',
         targetUser.id,
-        `Perfil /users/${uid} sincronizado no Firestore para ${targetUser.name} com Empresa Padrão ${targetComp.tradeName || targetComp.name} (${targetComp.id}).`
+        `Perfil /users/${uid} sincronizado no Firestore para ${targetUser.name} com Empresa Padrão ${targetComp.tradeName || targetComp.name} (${targetComp.id}).`,
+        true
       );
       Database.persist();
-      const synced = await FirebaseSyncService.syncToFirebase(Database.getState(), true);
+      const synced = await FirebaseSyncService.syncToFirebase(Database.getState(), false);
       setDbState({ ...Database.getState() });
       await loadFirestoreProfiles(true);
 
@@ -1380,11 +1413,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
         'REPARAR_VINCULO_USUARIO',
         'CONFIGURACOES',
         repairTargetUser.id,
-        `Documento /users/${uid} completado/reparado no Firestore para ${repairTargetUser.name} (${repairTargetUser.email || repairTargetUser.login}) com Empresa Padrão ${targetComp.tradeName || targetComp.name} (${cleanCompanyId}).`
+        `Documento /users/${uid} completado/reparado no Firestore para ${repairTargetUser.name} (${repairTargetUser.email || repairTargetUser.login}) com Empresa Padrão ${targetComp.tradeName || targetComp.name} (${cleanCompanyId}).`,
+        true
       );
 
       Database.persist();
-      const synced = await FirebaseSyncService.syncToFirebase(Database.getState(), true);
+      const synced = await FirebaseSyncService.syncToFirebase(Database.getState(), false);
       setDbState({ ...Database.getState() });
       await loadFirestoreProfiles(true);
       setRepairTargetUser(null);
@@ -1732,6 +1766,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                   setUserMaxDiscount('10');
                   setUserCanAlterPosUnitPrice(false);
                   setUserModalError(null);
+                  setPendingProvisionedContext(null);
                   setIsUserModalOpen(true);
                 }}
                 className="flex items-center gap-1.5 px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-lg shadow-xs cursor-pointer"
@@ -2024,6 +2059,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                         setUserMaxDiscount(String(u.permissions.maxDiscountPercent));
                         setUserCanAlterPosUnitPrice(Boolean(u.permissions.canAlterPosUnitPrice));
                         setUserModalError(null);
+                        setPendingProvisionedContext(null);
                         setIsUserModalOpen(true);
                       }}
                       className="p-1.5 hover:bg-slate-100 text-slate-600 rounded-md cursor-pointer"
@@ -3190,7 +3226,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                 <button
                   type="button"
                   disabled={isSavingUser}
-                  onClick={() => setIsUserModalOpen(false)}
+                  onClick={() => {
+                    setPendingProvisionedContext(null);
+                    setIsUserModalOpen(false);
+                  }}
                   className="p-1 text-slate-400 hover:text-slate-600 rounded-lg cursor-pointer"
                 >
                   <X size={18} />
@@ -3233,6 +3272,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                     onChange={(e) => {
                       const val = e.target.value;
                       setUserEmail(val);
+                      if (
+                        pendingProvisionedContext &&
+                        pendingProvisionedContext.email !== val.trim().toLowerCase()
+                      ) {
+                        setPendingProvisionedContext(null);
+                      }
                       if (!editingUser && !userLogin.trim() && val.includes('@')) {
                         setUserLogin(val.split('@')[0].replace(/[^a-zA-Z0-9._-]/g, '').toLowerCase());
                       }
@@ -3429,7 +3474,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                 <button
                   type="button"
                   disabled={isSavingUser}
-                  onClick={() => setIsUserModalOpen(false)}
+                  onClick={() => {
+                    setPendingProvisionedContext(null);
+                    setIsUserModalOpen(false);
+                  }}
                   className="px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
                 >
                   Cancelar

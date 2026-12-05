@@ -521,6 +521,439 @@ async function pullRemoteStateDirectly(): Promise<{
   }
 }
 
+export type UserProvisioningErrorCode =
+  | 'PERMISSION_DENIED'
+  | 'QUOTA_EXCEEDED'
+  | 'TIMEOUT_INCONCLUSIVE'
+  | 'UNAVAILABLE'
+  | 'IDENTITY_MISMATCH'
+  | 'EXISTING_ACCOUNT_CONFLICT'
+  | 'WRITE_FAILED';
+
+export class UserProvisioningError extends Error {
+  readonly code: UserProvisioningErrorCode;
+  readonly uid?: string;
+  readonly authEmail?: string;
+  readonly existingDocEmail?: string;
+
+  constructor(
+    code: UserProvisioningErrorCode,
+    message: string,
+    details?: { uid?: string; authEmail?: string; existingDocEmail?: string }
+  ) {
+    super(message);
+    this.name = 'UserProvisioningError';
+    this.code = code;
+    this.uid = details?.uid;
+    this.authEmail = details?.authEmail;
+    this.existingDocEmail = details?.existingDocEmail;
+  }
+}
+
+export interface UserProfileDocIO {
+  getDocFromServer: (uid: string) => Promise<{ exists: boolean; data?: Partial<UserProfileDoc> }>;
+  setDocMerge: (uid: string, payload: UserProfileDoc) => Promise<void>;
+}
+
+export interface WriteAndVerifyUserProfileParams {
+  uid: string;
+  user: User;
+  canonicalEmail: string;
+  mode: 'new_account' | 'reused_or_pending_uid' | 'repair' | 'update_existing';
+  expectedCompanyId: string;
+  accountCreationTimeMs?: number;
+  nowMs?: number;
+  io?: UserProfileDocIO;
+  writeTimeoutMs?: number;
+  verifyTimeoutMs?: number;
+  preReadTimeoutMs?: number;
+}
+
+export interface WriteAndVerifyUserProfileResult {
+  uid: string;
+  profile: UserProfileDoc;
+  action: 'written' | 'already_synced' | 'confirmed_after_timeout';
+  writesPerformed: number;
+  verificationsPerformed: number;
+}
+
+const PROVISION_WRITE_TIMEOUT_MARKER = '__ERP_PROVISION_WRITE_TIMEOUT__';
+const PROVISION_VERIFY_TIMEOUT_MARKER = '__ERP_PROVISION_VERIFY_TIMEOUT__';
+const PROVISION_PREREAD_TIMEOUT_MARKER = '__ERP_PROVISION_PREREAD_TIMEOUT__';
+const RECENT_AUTH_CREATION_WINDOW_MS = 10 * 60 * 1000;
+
+function normalizeEmailValue(email?: string | null): string {
+  return (email || '').trim().toLowerCase();
+}
+
+export function hasEmailIdentityMismatch(
+  existingData: Partial<UserProfileDoc> | null | undefined,
+  expectedEmail: string
+): { mismatch: boolean; existingEmail: string; expectedEmail: string } {
+  const existingEmail = normalizeEmailValue(existingData?.email);
+  const cleanExpected = normalizeEmailValue(expectedEmail);
+  if (existingEmail && cleanExpected && existingEmail !== cleanExpected) {
+    return { mismatch: true, existingEmail, expectedEmail: cleanExpected };
+  }
+  return { mismatch: false, existingEmail, expectedEmail: cleanExpected };
+}
+
+export function matchesExpectedUserProfile(
+  existingData: Partial<UserProfileDoc> | null | undefined,
+  expected: UserProfileDoc
+): boolean {
+  if (!existingData) return false;
+  const existingUid = (existingData.uid || '').trim();
+  const existingEmail = normalizeEmailValue(existingData.email);
+  const expectedEmail = normalizeEmailValue(expected.email);
+  const existingName = (existingData.name || '').trim();
+  const existingCompanyId = (existingData.companyId || '').trim();
+  const existingDefaultCompanyId = resolveUserDefaultCompanyId(existingData);
+  const expectedDefaultCompanyId = resolveUserDefaultCompanyId(expected);
+
+  return (
+    existingUid === expected.uid.trim() &&
+    existingEmail.length > 0 &&
+    existingEmail === expectedEmail &&
+    existingName === expected.name.trim() &&
+    existingData.role === expected.role &&
+    existingCompanyId === expected.companyId.trim() &&
+    existingDefaultCompanyId === expectedDefaultCompanyId &&
+    existingData.status === expected.status
+  );
+}
+
+function isTimeoutErrorLike(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code === 'deadline-exceeded' ||
+    msg.includes(PROVISION_WRITE_TIMEOUT_MARKER.toLowerCase()) ||
+    msg.includes(PROVISION_VERIFY_TIMEOUT_MARKER.toLowerCase()) ||
+    msg.includes(PROVISION_PREREAD_TIMEOUT_MARKER.toLowerCase()) ||
+    msg.includes('tempo esgotado') ||
+    msg.includes('demorou para responder') ||
+    msg.includes('timeout')
+  );
+}
+
+function isUnavailableErrorLike(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'aborted' ||
+    code === 'cancelled' ||
+    msg.includes('unavailable') ||
+    msg.includes('client is offline') ||
+    msg.includes('network') ||
+    msg.includes('failed to fetch')
+  );
+}
+
+function isUnauthenticatedErrorLike(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return code === 'unauthenticated' || msg.includes('unauthenticated');
+}
+
+export function classifyUserProvisioningError(
+  err: unknown,
+  context: {
+    email: string;
+    uid: string;
+    timedOutInconclusive?: boolean;
+  }
+): UserProvisioningError {
+  if (err instanceof UserProvisioningError) {
+    return err;
+  }
+
+  const cleanEmail = normalizeEmailValue(context.email);
+  const cleanUid = context.uid.trim();
+  const rawCode = String((err as any)?.code || '').toLowerCase();
+  const rawMsg = err instanceof Error ? err.message : String(err || '');
+
+  if (isFirestorePermissionError(err) || isUnauthenticatedErrorLike(err)) {
+    return new UserProvisioningError(
+      'PERMISSION_DENIED',
+      isUnauthenticatedErrorLike(err)
+        ? `Sessão do Firebase Authentication expirada ou não autenticada ao gravar /users/${cleanUid}. Faça login novamente com ${MASTER_ADMIN_EMAIL}.`
+        : `Permissão negada pelo Firestore ao gravar /users/${cleanUid} (${cleanEmail}). Verifique as regras de segurança publicadas e confirme se o Administrador Master está autenticado.`,
+      { uid: cleanUid, authEmail: cleanEmail }
+    );
+  }
+
+  if (isFirestoreQuotaError(err)) {
+    return new UserProvisioningError(
+      'QUOTA_EXCEEDED',
+      `Conta autenticada no Firebase (${cleanEmail}, UID: ${cleanUid}), mas a cota diária gratuita de gravações do Firestore foi atingida. A cota reinicia à meia-noite (horário do Pacífico) ou ao atualizar o plano no Console do Firebase.`,
+      { uid: cleanUid, authEmail: cleanEmail }
+    );
+  }
+
+  if (context.timedOutInconclusive || isTimeoutErrorLike(err)) {
+    return new UserProvisioningError(
+      'TIMEOUT_INCONCLUSIVE',
+      `A conta no Firebase Authentication foi vinculada (${cleanEmail}, UID: ${cleanUid}), mas a confirmação da gravação de /users/${cleanUid} no Firestore excedeu o tempo limite e o estado atual é inconclusivo (a gravação original pode ainda estar sendo processada). Nenhuma conta duplicada foi criada e nenhum dado foi sobrescrito. Aguarde alguns segundos e clique novamente em salvar para verificar se a gravação foi concluída.`,
+      { uid: cleanUid, authEmail: cleanEmail }
+    );
+  }
+
+  if (isUnavailableErrorLike(err)) {
+    return new UserProvisioningError(
+      'UNAVAILABLE',
+      `Serviço do Firestore temporariamente indisponível ou sem conexão ao gravar /users/${cleanUid} (${cleanEmail}). Nenhuma conta duplicada será criada; verifique a conexão e tente novamente.`,
+      { uid: cleanUid, authEmail: cleanEmail }
+    );
+  }
+
+  const detailSuffix = rawCode || rawMsg ? ` (${rawCode || rawMsg})` : '';
+  return new UserProvisioningError(
+    'WRITE_FAILED',
+    `Falha ao gravar o perfil /users/${cleanUid} (${cleanEmail}) no Firestore${detailSuffix}.`,
+    { uid: cleanUid, authEmail: cleanEmail }
+  );
+}
+
+const defaultUserProfileDocIO: UserProfileDocIO = {
+  async getDocFromServer(uid: string) {
+    const snap = await getDocFromServer(doc(db, 'users', uid));
+    return {
+      exists: snap.exists(),
+      data: snap.exists() ? (snap.data() as Partial<UserProfileDoc>) : undefined,
+    };
+  },
+  async setDocMerge(uid: string, payload: UserProfileDoc) {
+    await setDoc(doc(db, 'users', uid), payload, { merge: true });
+  },
+};
+
+export async function writeAndVerifyUserProfileDoc(
+  params: WriteAndVerifyUserProfileParams
+): Promise<WriteAndVerifyUserProfileResult> {
+  const io = params.io || defaultUserProfileDocIO;
+  const cleanUid = params.uid.trim();
+  const canonicalEmail = normalizeEmailValue(params.canonicalEmail);
+  const writeTimeoutMs = params.writeTimeoutMs ?? 15000;
+  const verifyTimeoutMs = params.verifyTimeoutMs ?? 8000;
+  const preReadTimeoutMs = params.preReadTimeoutMs ?? 6000;
+
+  let existingCreatedAt: string | undefined;
+  let writesPerformed = 0;
+  let verificationsPerformed = 0;
+
+  const userForPayload: User = {
+    ...params.user,
+    email: canonicalEmail,
+    companyId: params.expectedCompanyId,
+    defaultCompanyId: params.expectedCompanyId,
+    firebaseUid: cleanUid,
+  };
+
+  // Quando o UID já existia ou está sendo reparado/atualizado, inspeciona o documento no servidor ANTES de qualquer gravação
+  if (params.mode !== 'new_account') {
+    let preRead: { exists: boolean; data?: Partial<UserProfileDoc> };
+    try {
+      verificationsPerformed += 1;
+      preRead = await withTimeout(
+        io.getDocFromServer(cleanUid),
+        preReadTimeoutMs,
+        PROVISION_PREREAD_TIMEOUT_MARKER
+      );
+    } catch (preReadErr) {
+      if (isFirestorePermissionError(preReadErr) || isUnauthenticatedErrorLike(preReadErr) || isFirestoreQuotaError(preReadErr)) {
+        throw classifyUserProvisioningError(preReadErr, { email: canonicalEmail, uid: cleanUid });
+      }
+      if (isTimeoutErrorLike(preReadErr)) {
+        throw classifyUserProvisioningError(preReadErr, {
+          email: canonicalEmail,
+          uid: cleanUid,
+          timedOutInconclusive: true,
+        });
+      }
+      throw classifyUserProvisioningError(preReadErr, { email: canonicalEmail, uid: cleanUid });
+    }
+
+    if (preRead.exists && preRead.data) {
+      const existingData = preRead.data;
+
+      // Garantia absoluta: nunca atualizar automaticamente o e-mail de um documento /users/{uid} existente
+      const emailCheck = hasEmailIdentityMismatch(existingData, canonicalEmail);
+      if (emailCheck.mismatch) {
+        throw new UserProvisioningError(
+          'IDENTITY_MISMATCH',
+          `Divergência de e-mail detectada para o UID ${cleanUid}: o documento /users/${cleanUid} no Firestore já está registrado com o e-mail "${emailCheck.existingEmail}", diferente do e-mail informado ("${emailCheck.expectedEmail}"). Para preservar a identidade da conta, o e-mail não foi alterado automaticamente.`,
+          {
+            uid: cleanUid,
+            authEmail: canonicalEmail,
+            existingDocEmail: emailCheck.existingEmail,
+          }
+        );
+      }
+
+      if (typeof existingData.createdAt === 'string' && existingData.createdAt.trim().length > 0) {
+        existingCreatedAt = existingData.createdAt.trim();
+      }
+
+      const expectedPayload = buildUserProfilePayload(
+        cleanUid,
+        userForPayload,
+        canonicalEmail,
+        existingCreatedAt
+      );
+
+      // Se o documento no servidor já estiver completamente correto e compatível, conclui sem regravar (0 sobrescritas)
+      if (matchesExpectedUserProfile(existingData, expectedPayload)) {
+        return {
+          uid: cleanUid,
+          profile: {
+            ...expectedPayload,
+            createdAt: existingCreatedAt || expectedPayload.createdAt,
+            updatedAt: existingData.updatedAt || expectedPayload.updatedAt,
+          },
+          action: 'already_synced',
+          writesPerformed,
+          verificationsPerformed,
+        };
+      }
+
+      // Em modo de provisionamento de conta existente/reutilizada, NUNCA sobrescrever documento divergente de outro vínculo/empresa
+      if (params.mode === 'reused_or_pending_uid') {
+        const existingCompany = resolveUserDefaultCompanyId(existingData) || 'não informada';
+        throw new UserProvisioningError(
+          'EXISTING_ACCOUNT_CONFLICT',
+          `O documento /users/${cleanUid} (${canonicalEmail}) já existe no Firestore com dados diferentes (Empresa: ${existingCompany}, Perfil: ${existingData.role || 'indefinido'}, Status: ${existingData.status || 'indefinido'}). Nenhuma sobrescrita foi realizada. Revise o cadastro existente ou utilize "Reparar Vínculo" conscientemente.`,
+          { uid: cleanUid, authEmail: canonicalEmail, existingDocEmail: existingData.email }
+        );
+      }
+    } else if (params.mode === 'reused_or_pending_uid' && typeof params.accountCreationTimeMs === 'number' && !Number.isNaN(params.accountCreationTimeMs)) {
+      // Conta já existia no Firebase Auth sem documento /users/{uid}: não associar contas antigas automaticamente sem confirmação explícita
+      const nowMs = params.nowMs ?? Date.now();
+      const accountAgeMs = nowMs - params.accountCreationTimeMs;
+      if (accountAgeMs > RECENT_AUTH_CREATION_WINDOW_MS) {
+        throw new UserProvisioningError(
+          'EXISTING_ACCOUNT_CONFLICT',
+          `A conta Google "${canonicalEmail}" (UID: ${cleanUid}) já existia previamente no Firebase Authentication sem documento /users/${cleanUid}. Por segurança, o sistema não associa contas pré-existentes automaticamente a uma empresa. Utilize "Reparar Vínculo" para confirmar conscientemente a vinculação.`,
+          { uid: cleanUid, authEmail: canonicalEmail }
+        );
+      }
+    }
+  }
+
+  const profilePayload = buildUserProfilePayload(
+    cleanUid,
+    userForPayload,
+    canonicalEmail,
+    existingCreatedAt
+  );
+
+  try {
+    writesPerformed += 1;
+    await withTimeout(
+      io.setDocMerge(cleanUid, profilePayload),
+      writeTimeoutMs,
+      PROVISION_WRITE_TIMEOUT_MARKER
+    );
+    return {
+      uid: cleanUid,
+      profile: profilePayload,
+      action: 'written',
+      writesPerformed,
+      verificationsPerformed,
+    };
+  } catch (writeErr) {
+    // Erros definitivos (permissão, sessão expirada, cota) nunca devem ser mascarados por verificação pós-timeout
+    if (
+      isFirestorePermissionError(writeErr) ||
+      isUnauthenticatedErrorLike(writeErr) ||
+      isFirestoreQuotaError(writeErr)
+    ) {
+      throw classifyUserProvisioningError(writeErr, { email: canonicalEmail, uid: cleanUid });
+    }
+
+    // Em timeout ou incerteza transitória na confirmação da gravação, executa 1 única leitura no servidor usando o mesmo UID
+    if (isTimeoutErrorLike(writeErr) || isUnavailableErrorLike(writeErr)) {
+      try {
+        verificationsPerformed += 1;
+        const postCheck = await withTimeout(
+          io.getDocFromServer(cleanUid),
+          verifyTimeoutMs,
+          PROVISION_VERIFY_TIMEOUT_MARKER
+        );
+
+        if (postCheck.exists && postCheck.data) {
+          const serverData = postCheck.data;
+          const emailCheck = hasEmailIdentityMismatch(serverData, canonicalEmail);
+          if (emailCheck.mismatch) {
+            throw new UserProvisioningError(
+              'IDENTITY_MISMATCH',
+              `Divergência de e-mail detectada após verificação de /users/${cleanUid}: o servidor possui "${emailCheck.existingEmail}", diferente de "${emailCheck.expectedEmail}". O e-mail original foi preservado sem sobrescrita.`,
+              {
+                uid: cleanUid,
+                authEmail: canonicalEmail,
+                existingDocEmail: emailCheck.existingEmail,
+              }
+            );
+          }
+
+          if (matchesExpectedUserProfile(serverData, profilePayload)) {
+            return {
+              uid: cleanUid,
+              profile: {
+                ...profilePayload,
+                createdAt: serverData.createdAt || profilePayload.createdAt,
+                updatedAt: serverData.updatedAt || profilePayload.updatedAt,
+              },
+              action: 'confirmed_after_timeout',
+              writesPerformed,
+              verificationsPerformed,
+            };
+          }
+
+          throw new UserProvisioningError(
+            'EXISTING_ACCOUNT_CONFLICT',
+            `O documento /users/${cleanUid} existe no servidor Firestore, mas seus dados atuais divergem do cadastro solicitado. Nenhuma sobrescrita automática foi realizada.`,
+            {
+              uid: cleanUid,
+              authEmail: canonicalEmail,
+              existingDocEmail: serverData.email,
+            }
+          );
+        }
+
+        // Documento não encontrado logo após timeout: gravação original pode ainda estar sendo processada — estado inconclusivo seguro (sem regravação)
+        if (isTimeoutErrorLike(writeErr)) {
+          throw classifyUserProvisioningError(writeErr, {
+            email: canonicalEmail,
+            uid: cleanUid,
+            timedOutInconclusive: true,
+          });
+        }
+        throw classifyUserProvisioningError(writeErr, { email: canonicalEmail, uid: cleanUid });
+      } catch (verifyErr) {
+        if (verifyErr instanceof UserProvisioningError) {
+          throw verifyErr;
+        }
+        if (
+          isFirestorePermissionError(verifyErr) ||
+          isUnauthenticatedErrorLike(verifyErr) ||
+          isFirestoreQuotaError(verifyErr)
+        ) {
+          throw classifyUserProvisioningError(verifyErr, { email: canonicalEmail, uid: cleanUid });
+        }
+        throw classifyUserProvisioningError(writeErr, {
+          email: canonicalEmail,
+          uid: cleanUid,
+          timedOutInconclusive: isTimeoutErrorLike(writeErr) || isTimeoutErrorLike(verifyErr),
+        });
+      }
+    }
+
+    throw classifyUserProvisioningError(writeErr, { email: canonicalEmail, uid: cleanUid });
+  }
+}
+
 function createIsolatedSecondaryAuth(prefix: string): { secondaryApp: FirebaseApp; secondaryAuth: Auth } {
   const uniqueName = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const secondaryApp = initializeApp(firebaseConfig, uniqueName);
@@ -530,19 +963,49 @@ function createIsolatedSecondaryAuth(prefix: string): { secondaryApp: FirebaseAp
   return { secondaryApp, secondaryAuth };
 }
 
-function cleanupSecondaryAppInBackground(secondaryApp: FirebaseApp | null, secondaryAuth: Auth | null): void {
+async function cleanupSecondaryAppSafely(
+  secondaryApp: FirebaseApp | null,
+  secondaryAuth: Auth | null
+): Promise<void> {
   if (!secondaryApp) return;
-  const appRef = secondaryApp;
-  const authRef = secondaryAuth;
-  void (async () => {
-    try {
-      if (authRef) {
-        await withTimeout(signOut(authRef), 2000, 'Timeout signOut app secundária').catch(() => {});
-      }
-    } finally {
-      await withTimeout(deleteApp(appRef), 2500, 'Timeout deleteApp app secundária').catch(() => {});
+  try {
+    if (secondaryAuth) {
+      await withTimeout(signOut(secondaryAuth), 2000, 'Timeout signOut app secundária').catch(() => {});
     }
-  })();
+  } finally {
+    await withTimeout(deleteApp(secondaryApp), 2500, 'Timeout deleteApp app secundária').catch(() => {});
+  }
+}
+
+/**
+ * Executa operação em instância secundária de Firebase Authentication estritamente isolada
+ * em memória (inMemoryPersistence), garantindo encerramento (signOut + deleteApp) e preservação
+ * intacta da sessão principal do Administrador Master.
+ */
+export async function withIsolatedSecondaryAuth<T>(
+  prefix: string,
+  operation: (secondaryAuth: Auth) => Promise<T>
+): Promise<T> {
+  const primaryUidBefore = auth.currentUser?.uid || null;
+  const primaryEmailBefore = normalizeEmailValue(auth.currentUser?.email);
+
+  let secondaryApp: FirebaseApp | null = null;
+  let secondaryAuth: Auth | null = null;
+  try {
+    const isolated = createIsolatedSecondaryAuth(prefix);
+    secondaryApp = isolated.secondaryApp;
+    secondaryAuth = isolated.secondaryAuth;
+    return await operation(secondaryAuth);
+  } finally {
+    await cleanupSecondaryAppSafely(secondaryApp, secondaryAuth);
+    const primaryUidAfter = auth.currentUser?.uid || null;
+    const primaryEmailAfter = normalizeEmailValue(auth.currentUser?.email);
+    if (primaryUidBefore && (primaryUidAfter !== primaryUidBefore || primaryEmailAfter !== primaryEmailBefore)) {
+      console.error(
+        'Alerta de segurança: alteração inesperada na sessão principal após uso da instância secundária de autenticação.'
+      );
+    }
+  }
 }
 
 /**
@@ -591,7 +1054,8 @@ export async function listFirestoreUserProfiles(): Promise<UserProfileDoc[]> {
 
 /**
  * Repara ou completa o documento /users/{uid} no Firestore para uma conta JÁ EXISTENTE
- * no Firebase Authentication — NUNCA chama createUserWithEmailAndPassword (zero duplicação).
+ * no Firebase Authentication — NUNCA chama createUserWithEmailAndPassword (zero duplicação)
+ * e nunca sobrescreve automaticamente o e-mail de um documento existente em caso de divergência.
  */
 export async function repairExistingUserFirestoreProfile(params: {
   user: User;
@@ -610,7 +1074,7 @@ export async function repairExistingUserFirestoreProfile(params: {
   }
 
   const validCompanyId = assertActiveRegisteredCompany(params.targetCompanyId);
-  const fbEmail = resolveUserFirebaseEmail(params.user.email || params.user.login, params.user);
+  let canonicalEmail = resolveUserFirebaseEmail(params.user.email || params.user.login, params.user);
   let resolvedUid = (params.existingUid || params.user.firebaseUid || '').trim();
 
   // Se o UID não foi fornecido, valida via login em app secundária isolada em memória (SEM criar nova conta)
@@ -621,47 +1085,47 @@ export async function repairExistingUserFirestoreProfile(params: {
         'Informe o UID existente do usuário (Firebase Authentication) ou a senha atual da conta já cadastrada para localizar o UID sem criar conta duplicada.'
       );
     }
-    if (!isValidGoogleAccountEmail(fbEmail) && fbEmail.toLowerCase() !== MASTER_ADMIN_EMAIL.toLowerCase()) {
+    if (!isValidGoogleAccountEmail(canonicalEmail) && canonicalEmail.toLowerCase() !== MASTER_ADMIN_EMAIL.toLowerCase()) {
       throw new Error('E-mail Google inválido para localizar a conta existente no Firebase Authentication.');
     }
 
-    let secondaryApp: FirebaseApp | null = null;
-    let secondaryAuth: Auth | null = null;
     try {
-      const isolated = createIsolatedSecondaryAuth('erp-user-repair');
-      secondaryApp = isolated.secondaryApp;
-      secondaryAuth = isolated.secondaryAuth;
-      const cred = await withTimeout(
-        signInWithEmailAndPassword(
-          secondaryAuth,
-          fbEmail,
-          formatFirebaseAuthPassword(cleanPass)
-        ),
-        15000,
-        'Tempo esgotado ao validar a conta existente no Firebase Authentication.'
-      );
-      if (!cred.user?.uid) {
-        throw new Error('Não foi possível obter o UID da conta existente no Firebase Authentication.');
-      }
-      resolvedUid = cred.user.uid;
+      const authIdentity = await withIsolatedSecondaryAuth('erp-user-repair', async (secondaryAuth) => {
+        const cred = await withTimeout(
+          signInWithEmailAndPassword(
+            secondaryAuth,
+            canonicalEmail,
+            formatFirebaseAuthPassword(cleanPass)
+          ),
+          15000,
+          'Tempo esgotado ao validar a conta existente no Firebase Authentication.'
+        );
+        if (!cred.user?.uid) {
+          throw new Error('Não foi possível obter o UID da conta existente no Firebase Authentication.');
+        }
+        return {
+          uid: cred.user.uid,
+          email: normalizeEmailValue(cred.user.email) || canonicalEmail,
+        };
+      });
+      resolvedUid = authIdentity.uid;
+      canonicalEmail = authIdentity.email;
     } catch (authErr: any) {
       const code = authErr?.code || '';
       if (code === 'auth/user-not-found') {
         throw new Error(
-          `Nenhuma conta existente foi encontrada no Firebase Authentication para "${fbEmail}". Use "Editar Usuário" para provisionar uma nova conta.`
+          `Nenhuma conta existente foi encontrada no Firebase Authentication para "${canonicalEmail}". Use "Editar Usuário" para provisionar uma nova conta.`
         );
       }
       if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
         throw new Error(
-          `Senha incorreta para a conta existente "${fbEmail}". Informe a senha atual dessa conta ou cole diretamente o UID do Firebase Authentication.`
+          `Senha incorreta para a conta existente "${canonicalEmail}". Informe a senha atual dessa conta ou cole diretamente o UID do Firebase Authentication.`
         );
       }
       if (code === 'auth/network-request-failed') {
         throw new Error('Falha de conexão com o Firebase Authentication. Verifique sua internet e tente novamente.');
       }
       throw new Error(authErr?.message || 'Não foi possível localizar a conta existente no Firebase Authentication.');
-    } finally {
-      cleanupSecondaryAppInBackground(secondaryApp, secondaryAuth);
     }
   }
 
@@ -669,44 +1133,15 @@ export async function repairExistingUserFirestoreProfile(params: {
     throw new Error('O UID informado possui formato inválido. Copie exatamente o UID do Firebase Authentication.');
   }
 
-  const docRef = doc(db, 'users', resolvedUid);
-  let existingCreatedAt: string | undefined;
-  try {
-    const snap = await withTimeout(
-      getDoc(docRef),
-      5000,
-      'Tempo esgotado ao consultar perfil existente no Firestore.'
-    );
-    if (snap.exists()) {
-      const existingData = snap.data() as Partial<UserProfileDoc>;
-      if (typeof existingData.createdAt === 'string' && existingData.createdAt.trim().length > 0) {
-        existingCreatedAt = existingData.createdAt;
-      }
-    }
-  } catch (readErr) {
-    console.warn(`Aviso ao consultar documento existente users/${resolvedUid}:`, readErr);
-  }
+  const result = await writeAndVerifyUserProfileDoc({
+    uid: resolvedUid,
+    user: params.user,
+    canonicalEmail,
+    mode: 'repair',
+    expectedCompanyId: validCompanyId,
+  });
 
-  const repairedUser: User = {
-    ...params.user,
-    email: fbEmail,
-    companyId: validCompanyId,
-    defaultCompanyId: validCompanyId,
-    firebaseUid: resolvedUid,
-  };
-  const payload = buildUserProfilePayload(resolvedUid, repairedUser, fbEmail, existingCreatedAt);
-
-  try {
-    await withTimeout(
-      setDoc(docRef, payload, { merge: true }),
-      15000,
-      `Tempo esgotado ao gravar o perfil /users/${resolvedUid} no Firestore.`
-    );
-  } catch (firestoreErr) {
-    handleFirestoreError(firestoreErr, OperationType.WRITE, `users/${resolvedUid}`);
-  }
-
-  return { uid: resolvedUid, profile: payload };
+  return { uid: result.uid, profile: result.profile };
 }
 
 /**
@@ -716,7 +1151,8 @@ export async function repairExistingUserFirestoreProfile(params: {
  */
 export async function provisionFirebaseAuthForUser(
   user: User,
-  rawPassword: string
+  rawPassword: string,
+  options?: { knownProvisionedUid?: string }
 ): Promise<string> {
   if (!auth.currentUser) {
     throw new Error('Sessão do Firebase Authentication não encontrada. Faça login novamente com romeujr.suporte@gmail.com.');
@@ -731,148 +1167,127 @@ export async function provisionFirebaseAuthForUser(
 
   const validCompanyId = assertActiveRegisteredCompany(resolveUserDefaultCompanyId(user));
 
-  const fbEmail = (user.email || '').trim().toLowerCase();
+  const fbEmail = normalizeEmailValue(user.email);
   if (!isValidGoogleAccountEmail(fbEmail)) {
     throw new Error(
       'Informe uma conta Google válida (@gmail.com ou @googlemail.com) para criar o acesso no Firebase Authentication.'
     );
   }
 
+  const preKnownUid = (options?.knownProvisionedUid || user.firebaseUid || '').trim();
+  const hasPreKnownUid = /^[a-zA-Z0-9_-]{4,128}$/.test(preKnownUid);
+
   const fbPassword = (rawPassword || '').trim();
-  if (fbPassword.length < 6) {
+  if (!hasPreKnownUid && fbPassword.length < 6) {
     throw new Error('A senha inicial deve possuir no mínimo 6 caracteres para criação no Firebase Authentication.');
   }
 
-  let secondaryApp: FirebaseApp | null = null;
-  let secondaryAuth: Auth | null = null;
-  let uid = '';
-  let reusedExistingAccount = false;
+  let uid = preKnownUid;
+  let canonicalEmail = fbEmail;
+  let reusedExistingAccount = hasPreKnownUid;
+  let accountCreationTimeMs: number | undefined;
 
-  try {
-    const isolated = createIsolatedSecondaryAuth('erp-user-provisioner');
-    secondaryApp = isolated.secondaryApp;
-    secondaryAuth = isolated.secondaryAuth;
-
-    try {
-      const cred = await withTimeout(
-        createUserWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword),
-        15000,
-        'Tempo esgotado ao criar conta no Firebase Authentication. Verifique sua conexão e tente novamente.'
-      );
-      if (!cred.user?.uid) {
-        throw new Error('O Firebase Authentication não retornou o UID do novo usuário.');
-      }
-      uid = cred.user.uid;
-      // Atualização do displayName em modo best-effort (não bloqueia nem falha o cadastro caso oscile)
-      await withTimeout(
-        updateProfile(cred.user, { displayName: user.name }),
-        4000,
-        'Timeout updateProfile'
-      ).catch(() => {});
-    } catch (authErr: any) {
-      const code = authErr?.code || '';
-      if (code === 'auth/email-already-in-use') {
-        // Caso a conta Google já exista no Firebase Auth (ex: tentativa anterior), recupera o UID com a senha informada sem duplicar
-        try {
-          const existingCred = await withTimeout(
-            signInWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword),
-            15000,
-            'Tempo esgotado ao vincular conta existente no Firebase Authentication.'
-          );
-          if (!existingCred.user?.uid) {
-            throw new Error('Não foi possível obter o UID da conta existente.');
+  // Se o UID já foi criado/informado (ex.: retentativa após TIMEOUT_INCONCLUSIVE ou usuário já vinculado),
+  // NUNCA chama createUserWithEmailAndPassword — evita duplicação no Authentication.
+  if (!hasPreKnownUid) {
+    const authResult = await withIsolatedSecondaryAuth('erp-user-provisioner', async (secondaryAuth) => {
+      try {
+        const cred = await withTimeout(
+          createUserWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword),
+          15000,
+          'Tempo esgotado ao criar conta no Firebase Authentication. Verifique sua conexão e tente novamente.'
+        );
+        if (!cred.user?.uid) {
+          throw new Error('O Firebase Authentication não retornou o UID do novo usuário.');
+        }
+        // Atualização do displayName em modo best-effort (apenas para conta recém-criada)
+        await withTimeout(
+          updateProfile(cred.user, { displayName: user.name }),
+          4000,
+          'Timeout updateProfile'
+        ).catch(() => {});
+        return {
+          uid: cred.user.uid,
+          email: normalizeEmailValue(cred.user.email) || fbEmail,
+          reused: false,
+          creationTimeMs: cred.user.metadata?.creationTime
+            ? Date.parse(cred.user.metadata.creationTime)
+            : Date.now(),
+        };
+      } catch (authErr: any) {
+        const code = authErr?.code || '';
+        if (code === 'auth/email-already-in-use') {
+          // O erro auth/email-already-in-use NÃO fornece o UID.
+          // Autentica na instância isolada apenas com prova de credencial para inspecionar /users/{uid} com segurança,
+          // sem alterar displayName e sem associar contas pré-existentes sem validação.
+          try {
+            const existingCred = await withTimeout(
+              signInWithEmailAndPassword(secondaryAuth, fbEmail, fbPassword),
+              15000,
+              'Tempo esgotado ao verificar conta existente no Firebase Authentication.'
+            );
+            if (!existingCred.user?.uid) {
+              throw new UserProvisioningError(
+                'EXISTING_ACCOUNT_CONFLICT',
+                `A conta Google "${fbEmail}" já está cadastrada no Firebase Authentication e não foi possível confirmar o UID com segurança. Utilize "Reparar Vínculo" informando o UID oficial.`
+              );
+            }
+            const parsedCreation = existingCred.user.metadata?.creationTime
+              ? Date.parse(existingCred.user.metadata.creationTime)
+              : undefined;
+            return {
+              uid: existingCred.user.uid,
+              email: normalizeEmailValue(existingCred.user.email) || fbEmail,
+              reused: true,
+              creationTimeMs: typeof parsedCreation === 'number' && !Number.isNaN(parsedCreation)
+                ? parsedCreation
+                : undefined,
+            };
+          } catch (signInErr) {
+            if (signInErr instanceof UserProvisioningError) {
+              throw signInErr;
+            }
+            throw new UserProvisioningError(
+              'EXISTING_ACCOUNT_CONFLICT',
+              `A conta Google "${fbEmail}" já está cadastrada no Firebase Authentication. Como não foi possível confirmar as credenciais da conta existente, nenhuma associação automática foi feita. Confira a conta no Firebase e utilize "Reparar Vínculo" com o UID oficial caso deseje vinculá-la conscientemente.`
+            );
           }
-          uid = existingCred.user.uid;
-          reusedExistingAccount = true;
-          await withTimeout(
-            updateProfile(existingCred.user, { displayName: user.name }),
-            4000,
-            'Timeout updateProfile'
-          ).catch(() => {});
-        } catch {
-          throw new Error(
-            `A conta Google "${fbEmail}" já está cadastrada no Firebase Authentication com outra senha. Informe a mesma senha usada no Firebase ou utilize "Reparar Vínculo" com o UID.`
-          );
-        }
-      } else if (code === 'auth/invalid-email') {
-        throw new Error('O endereço de e-mail Google informado é inválido.');
-      } else if (code === 'auth/weak-password') {
-        throw new Error('A senha informada é muito fraca. Utilize no mínimo 6 caracteres.');
-      } else if (code === 'auth/operation-not-allowed') {
-        throw new Error('O provedor E-mail/Senha não está habilitado no Firebase Authentication deste projeto.');
-      } else if (code === 'auth/network-request-failed') {
-        throw new Error('Falha de conexão com o Firebase Authentication. Verifique sua internet e tente novamente.');
-      } else {
-        throw new Error(authErr?.message || 'Erro ao criar usuário no Firebase Authentication.');
-      }
-    }
-  } finally {
-    // Encerra a app secundária em segundo plano para nunca travar o fluxo após obter o UID
-    cleanupSecondaryAppInBackground(secondaryApp, secondaryAuth);
-  }
-
-  // Preserva createdAt apenas quando a conta já existia (evita leitura desnecessária para contas recém-criadas)
-  const docRef = doc(db, 'users', uid);
-  let existingCreatedAt: string | undefined;
-  if (reusedExistingAccount) {
-    try {
-      const existingSnap = await withTimeout(
-        getDoc(docRef),
-        5000,
-        'Timeout consulta perfil existente'
-      );
-      if (existingSnap.exists()) {
-        const data = existingSnap.data() as Partial<UserProfileDoc>;
-        if (typeof data.createdAt === 'string' && data.createdAt.trim().length > 0) {
-          existingCreatedAt = data.createdAt;
+        } else if (code === 'auth/invalid-email') {
+          throw new Error('O endereço de e-mail Google informado é inválido.');
+        } else if (code === 'auth/weak-password') {
+          throw new Error('A senha informada é muito fraca. Utilize no mínimo 6 caracteres.');
+        } else if (code === 'auth/operation-not-allowed') {
+          throw new Error('O provedor E-mail/Senha não está habilitado no Firebase Authentication deste projeto.');
+        } else if (code === 'auth/network-request-failed') {
+          throw new Error('Falha de conexão com o Firebase Authentication. Verifique sua internet e tente novamente.');
+        } else {
+          throw new Error(authErr?.message || 'Erro ao criar usuário no Firebase Authentication.');
         }
       }
-    } catch {
-      // prossegue com criação
-    }
+    });
+
+    uid = authResult.uid;
+    canonicalEmail = authResult.email;
+    reusedExistingAccount = authResult.reused;
+    accountCreationTimeMs = authResult.creationTimeMs;
   }
 
-  // Grava o perfil /users/{uid} usando a sessão autenticada do Administrador Master atual
-  const profilePayload = buildUserProfilePayload(
+  const writeResult = await writeAndVerifyUserProfileDoc({
     uid,
-    { ...user, companyId: validCompanyId, defaultCompanyId: validCompanyId, email: fbEmail, firebaseUid: uid },
-    fbEmail,
-    existingCreatedAt
-  );
-  try {
-    await withTimeout(
-      setDoc(docRef, profilePayload, { merge: true }),
-      15000,
-      `Usuário criado no Firebase Authentication (${fbEmail}), mas o Firestore demorou para responder ao gravar /users/${uid}.`
-    );
-  } catch (firestoreErr: any) {
-    const rawCode = String(firestoreErr?.code || '').toLowerCase();
-    const rawMsg = firestoreErr instanceof Error ? firestoreErr.message : '';
-    const lowerMsg = rawMsg.toLowerCase();
-    if (
-      rawCode === 'resource-exhausted' ||
-      lowerMsg.includes('resource-exhausted') ||
-      lowerMsg.includes('quota exceeded') ||
-      lowerMsg.includes('quota limit exceeded')
-    ) {
-      throw new Error(
-        `Usuário criado no Firebase Authentication (${fbEmail}), mas a cota diária gratuita de gravações do Firestore foi atingida. A cota reinicia à meia-noite (horário do Pacífico) ou ao atualizar o plano no Console do Firebase.`
-      );
-    }
-    if (rawMsg.includes('demorou para responder')) {
-      throw new Error(rawMsg);
-    }
-    throw new Error(
-      `Usuário vinculado no Firebase Authentication (${fbEmail}), mas o Firestore recusou a gravação do perfil /users/${uid}. Verifique as regras de segurança publicadas.`
-    );
-  }
+    user,
+    canonicalEmail,
+    mode: reusedExistingAccount ? 'reused_or_pending_uid' : 'new_account',
+    expectedCompanyId: validCompanyId,
+    accountCreationTimeMs: hasPreKnownUid ? undefined : accountCreationTimeMs,
+  });
 
-  return uid;
+  return writeResult.uid;
 }
 
 /**
  * Atualiza status, nome, empresa de vinculação ou papel RBAC do documento /users/{uid}
- * quando alterado pelo Admin Master em Configurações
+ * quando alterado pelo Admin Master em Configurações, preservando sempre o e-mail original
+ * da conta em caso de divergência e validando a gravação após eventual timeout.
  */
 export async function syncUserProfileStatusRoleInFirestore(user: User): Promise<void> {
   if (!auth.currentUser) {
@@ -883,35 +1298,14 @@ export async function syncUserProfileStatusRoleInFirestore(user: User): Promise<
 
   const validCompanyId = assertActiveRegisteredCompany(resolveUserDefaultCompanyId(user));
   const fbEmail = resolveUserFirebaseEmail(user.email || user.login, user);
-  const docPath = `users/${targetUid}`;
-  try {
-    const docRef = doc(db, 'users', targetUid);
-    let existingCreatedAt: string | undefined;
-    try {
-      const snap = await withTimeout(getDoc(docRef), 5000, 'Timeout leitura perfil existente');
-      if (snap.exists()) {
-        const existingData = snap.data() as Partial<UserProfileDoc>;
-        if (typeof existingData.createdAt === 'string' && existingData.createdAt.trim().length > 0) {
-          existingCreatedAt = existingData.createdAt;
-        }
-      }
-    } catch {
-      // prossegue com gravação
-    }
-    const payload = buildUserProfilePayload(
-      targetUid,
-      { ...user, companyId: validCompanyId, defaultCompanyId: validCompanyId },
-      fbEmail,
-      existingCreatedAt
-    );
-    await withTimeout(
-      setDoc(docRef, payload, { merge: true }),
-      15000,
-      `Tempo esgotado ao atualizar o perfil /users/${targetUid} no Firestore.`
-    );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, docPath);
-  }
+
+  await writeAndVerifyUserProfileDoc({
+    uid: targetUid,
+    user,
+    canonicalEmail: fbEmail,
+    mode: 'update_existing',
+    expectedCompanyId: validCompanyId,
+  });
 }
 
 /**
