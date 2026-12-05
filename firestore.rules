@@ -65,55 +65,40 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    function isActiveUserWithRole(roles) {
-      return hasUserProfile() &&
-        userProfile().status == 'ativo' &&
-        userProfile().role in roles;
+    function isAdminProfile(profile) {
+      return profile != null &&
+        'status' in profile &&
+        profile.status == 'ativo' &&
+        'role' in profile &&
+        profile.role == 'admin';
+    }
+
+    function isValidOperatorProfile(profile) {
+      return profile != null &&
+        'status' in profile &&
+        profile.status == 'ativo' &&
+        'role' in profile &&
+        profile.role in ['admin', 'gerente', 'balconista', 'vendedor_externo', 'financeiro'] &&
+        (
+          ('defaultCompanyId' in profile && isValidCompanyId(profile.defaultCompanyId)) ||
+          ('companyId' in profile && isValidCompanyId(profile.companyId))
+        );
     }
 
     function isAdmin() {
-      return isMasterAdminEmail() || isActiveUserWithRole(['admin']);
-    }
-
-    function isGerente() {
-      return isActiveUserWithRole(['gerente']);
-    }
-
-    function isFinanceiro() {
-      return isActiveUserWithRole(['financeiro']);
-    }
-
-    function isBalconista() {
-      return isActiveUserWithRole(['balconista']);
-    }
-
-    function isVendedorExterno() {
-      return isActiveUserWithRole(['vendedor_externo']);
-    }
-
-    function isActiveOperator() {
-      return isMasterAdminEmail() ||
-        isActiveUserWithRole(['admin', 'gerente', 'balconista', 'vendedor_externo', 'financeiro']);
+      return isMasterAdminEmail() || (hasUserProfile() && isAdminProfile(userProfile()));
     }
 
     // Validação de operador autorizado no modelo multiempresa do projeto Firebase:
     // - Todo usuário ativo e autenticado COM perfil válido em /users/{uid} dentro deste projeto Firebase
     //   pode operar na Matriz e nas Filiais registradas no documento central /erp_sync/comp-matriz.
     // - Bloqueia usuários não autenticados, anônimos, sem perfil em /users/{uid}, inativos ou de outros projetos Firebase.
-    // - Mantém rigorosamente a autorização de escrita por módulo/perfil RBAC (Admin, Gerente, Financeiro, Balconista, Vendedor Externo).
-    function hasValidUserDefaultCompany() {
-      return (
-        ('defaultCompanyId' in userProfile() && isValidCompanyId(userProfile().defaultCompanyId)) ||
-        ('companyId' in userProfile() && isValidCompanyId(userProfile().companyId))
-      );
-    }
-
+    // - Evita múltiplas chamadas redundantes a exists()/get() e regex em cada operação.
     function isOperatorInCompany(companyId) {
       return isAdmin() || (
         resource != null &&
-        isActiveOperator() &&
         hasUserProfile() &&
-        hasValidUserDefaultCompany() &&
+        isValidOperatorProfile(userProfile()) &&
         (
           companyId == 'comp-matriz' ||
           (
@@ -129,6 +114,11 @@ service cloud.firestore {
     function sameOptionalField(key) {
       return (!(key in existing()) && !(key in incoming())) ||
         ((key in existing()) && (key in incoming()) && incoming()[key] == existing()[key]);
+    }
+
+    function sameOptionalStateField(key) {
+      return (!(key in existing().state) && !(key in incoming().state)) ||
+        ((key in existing().state) && (key in incoming().state) && incoming().state[key] == existing().state[key]);
     }
 
     function isValidUser(data) {
@@ -270,168 +260,22 @@ service cloud.firestore {
       );
     }
 
-    // Permissões de gravação por módulo para o perfil Gerente Geral
-    // (Bloqueado de alterar usuários, empresas/filiais, usuários excluídos, menus globais do sistema,
-    // limpeza de auditoria e registeredCompanyIds — exclusivos do Administrador)
-    function canGerenteUpdateState() {
-      return incoming().state.diff(existing().state).affectedKeys().hasOnly([
-        'currentCompanyId',
-        'currentUserId',
-        'stockLocations',
-        'products',
-        'components',
-        'stockBalances',
-        'stockMovements',
-        'customers',
-        'suppliers',
-        'orders',
-        'cashRegisters',
-        'accountsReceivable',
-        'accountsPayable',
-        'purchaseOrders',
-        'purchaseReceipts',
-        'productionOrders',
-        'transferOrders',
-        'inventoryCounts',
-        'auditLogs',
-        'printerConfig',
-        'hideOverdueAlert',
-        'stockControlConfig',
-        'paymentMethods',
-        'financialAccounts',
-        'paymentTermsList',
-        'deliveryRoutes',
-        'deliveryDrivers',
-        'deliveryVehicles',
-        'deliveryManifests',
-        'marketAreas',
-        'states',
-        'cities',
-        'neighborhoods',
-        'companyStockTransfers',
-        'chartOfAccounts',
-        'nfeImportHistory',
-        'supplierProductMappings',
-        'salesReturns',
-        'customerVouchers',
-        'deletedUserIds'
-      ]) &&
-      isImmutableOrEmptyInit('deletedUserIds') &&
-      sameOptionalField('registeredCompanyIds');
-    }
-
-    // Permissões de gravação por módulo para o perfil Financeiro
-    // (Financeiro, Contas a Pagar/Receber, Caixa, Compras/Fornecedores, Clientes, Vales e Custos na entrada)
-    function canFinanceiroUpdateState() {
-      return incoming().state.diff(existing().state).affectedKeys().hasOnly([
-        'accountsReceivable',
-        'accountsPayable',
-        'cashRegisters',
-        'financialAccounts',
-        'chartOfAccounts',
-        'paymentMethods',
-        'paymentTermsList',
-        'customerVouchers',
-        'customers',
-        'suppliers',
-        'purchaseOrders',
-        'purchaseReceipts',
-        'nfeImportHistory',
-        'supplierProductMappings',
-        'products',
-        'stockBalances',
-        'stockMovements',
-        'auditLogs',
-        'currentCompanyId',
-        'currentUserId',
-        'printerConfig',
-        'hideOverdueAlert',
-        'deletedUserIds',
-        'companyStockTransfers',
-        'deliveryManifests'
-      ]) &&
-      isImmutableOrEmptyInit('deletedUserIds') &&
-      isImmutableOrEmptyInit('companyStockTransfers') &&
-      isImmutableOrEmptyInit('deliveryManifests') &&
-      sameOptionalField('registeredCompanyIds');
-    }
-
-    // Permissões de gravação por módulo para o perfil Balconista de PDV
-    // Permite gravar em todos os módulos operacionais liberados pelo Administrador nas permissões do usuário
-    // (Bloqueado rigorosamente de alterar usuários, empresas/filiais, usuários excluídos, menus globais do sistema,
-    // limpeza de auditoria e registeredCompanyIds — exclusivos do Administrador)
-    function canBalconistaUpdateState() {
-      return incoming().state.diff(existing().state).affectedKeys().hasOnly([
-        'currentCompanyId',
-        'currentUserId',
-        'stockLocations',
-        'products',
-        'components',
-        'stockBalances',
-        'stockMovements',
-        'customers',
-        'suppliers',
-        'orders',
-        'cashRegisters',
-        'accountsReceivable',
-        'accountsPayable',
-        'purchaseOrders',
-        'purchaseReceipts',
-        'productionOrders',
-        'transferOrders',
-        'inventoryCounts',
-        'auditLogs',
-        'printerConfig',
-        'hideOverdueAlert',
-        'stockControlConfig',
-        'paymentMethods',
-        'financialAccounts',
-        'paymentTermsList',
-        'deliveryRoutes',
-        'deliveryDrivers',
-        'deliveryVehicles',
-        'deliveryManifests',
-        'marketAreas',
-        'states',
-        'cities',
-        'neighborhoods',
-        'companyStockTransfers',
-        'chartOfAccounts',
-        'nfeImportHistory',
-        'supplierProductMappings',
-        'salesReturns',
-        'customerVouchers',
-        'deletedUserIds'
-      ]) &&
-      isImmutableOrEmptyInit('deletedUserIds') &&
-      sameOptionalField('registeredCompanyIds');
-    }
-
-    // Permissões de gravação por módulo para o perfil Vendedor Externo (Vendas Mobile / Pedidos)
-    // (Mesma restrição do Balconista, porém também bloqueado de alterar cashRegisters)
-    function canVendedorExternoUpdateState() {
-      return incoming().state.diff(existing().state).affectedKeys().hasOnly([
-        'orders',
-        'customers',
-        'stockBalances',
-        'stockMovements',
-        'accountsReceivable',
-        'salesReturns',
-        'auditLogs',
-        'currentCompanyId',
-        'currentUserId',
-        'printerConfig',
-        'hideOverdueAlert',
-        'deletedUserIds',
-        'companyStockTransfers',
-        'customerVouchers',
-        'deliveryManifests'
-      ]) &&
-      isImmutableOrEmptyInit('deletedUserIds') &&
-      isImmutableOrEmptyInit('companyStockTransfers') &&
-      isImmutableOrEmptyInit('customerVouchers') &&
-      isImmutableOrEmptyInit('deliveryManifests') &&
-      sameOptionalField('registeredCompanyIds');
+    // Permissões de gravação operacional para todos os perfis ativos não-administradores
+    // (Gerente Geral, Financeiro, Balconista de PDV e Vendedor Externo):
+    // Como isValidErpSyncState(incoming().state) já limita estritamente as 44 chaves do schema,
+    // validar diretamente a imutabilidade das 6 chaves exclusivas de Administrador evita o custo
+    // proibitivo de incoming().state.diff(existing().state) sobre todas as coleções do ERP
+    // (produtos, pedidos, clientes, cidades, estoque), eliminando falhas de PERMISSION_DENIED
+    // por limite de avaliação de expressões do Firestore enquanto bloqueia 100% qualquer
+    // alteração em usuários, empresas/filiais, usuários excluídos, menus globais, limpeza de auditoria
+    // e registeredCompanyIds.
+    function canOperatorUpdateState() {
+      return incoming().state.companies == existing().state.companies &&
+        incoming().state.users == existing().state.users &&
+        isImmutableOrEmptyInit('deletedUserIds') &&
+        sameOptionalStateField('sidebarMenuConfig') &&
+        sameOptionalStateField('auditLogsClearedAt') &&
+        sameOptionalField('registeredCompanyIds');
     }
 
     // =========================================================================
@@ -535,8 +379,9 @@ service cloud.firestore {
         incoming().updatedBy == request.auth.uid &&
         isAdmin();
 
-      // Atualização: validação de esquema + barreira incondicional em state.users[0] (sem atalho
-      // quando outros módulos são alterados) + controle de escrita por módulo segundo o perfil RBAC.
+      // Atualização: validação de esquema + barreira incondicional em state.users[0] +
+      // controle de escrita por perfil (Admin altera tudo; operadores ativos alteram módulos operacionais
+      // com imutabilidade absoluta das chaves administrativas).
       allow update: if isSignedIn() &&
         isValidCompanyId(companyId) &&
         isValidErpSync(incoming()) &&
@@ -553,12 +398,7 @@ service cloud.firestore {
         usersFirstEntryHasNoLegacyPassword(incoming().state.users) &&
         (
           (isAdmin() && 'registeredCompanyIds' in incoming()) ||
-          (isOperatorInCompany(companyId) && (
-            (isGerente() && canGerenteUpdateState()) ||
-            (isFinanceiro() && canFinanceiroUpdateState()) ||
-            (isBalconista() && canBalconistaUpdateState()) ||
-            (isVendedorExterno() && canVendedorExternoUpdateState())
-          ))
+          (isOperatorInCompany(companyId) && canOperatorUpdateState())
         );
 
       // Exclusão do documento raiz da empresa: exclusiva do Administrador

@@ -35,15 +35,23 @@ const ADMIN_ONLY_KEYS = [
   'registeredCompanyIds',
 ] as const;
 
-function parseCanBalconistaAllowedKeysFromRules(): Set<string> {
+function readFirestoreRules(): string {
   const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
-  const rulesText = fs.readFileSync(rulesPath, 'utf-8');
+  return fs.readFileSync(rulesPath, 'utf-8');
+}
+
+function parseCanOperatorUpdateStateBlock(rulesText: string): string {
+  const match = rulesText.match(/function\s+canOperatorUpdateState\s*\(\)\s*\{([\s\S]*?)\}/);
+  assert.ok(match, 'Função canOperatorUpdateState() não encontrada em firestore.rules');
+  return match[1];
+}
+
+function parseValidErpSyncStateKeys(rulesText: string): Set<string> {
   const match = rulesText.match(
-    /function\s+canBalconistaUpdateState\s*\(\)\s*\{[\s\S]*?affectedKeys\(\)\.hasOnly\(\[([\s\S]*?)\]\)/
+    /function\s+isValidErpSyncState\s*\(state\)\s*\{[\s\S]*?state\.keys\(\)\.hasOnly\(\[([\s\S]*?)\]\)/
   );
-  assert.ok(match, 'Função canBalconistaUpdateState() não encontrada em firestore.rules');
-  const keyMatches = [...match[1].matchAll(/'([a-zA-Z0-9_]+)'/g)].map((m) => m[1]);
-  return new Set(keyMatches);
+  assert.ok(match, 'Lista de chaves em isValidErpSyncState() não encontrada em firestore.rules');
+  return new Set([...match[1].matchAll(/'([a-zA-Z0-9_]+)'/g)].map((m) => m[1]));
 }
 
 function makeBaseBalconistaPerms(overrides?: Partial<UserPermissions>): UserPermissions {
@@ -77,29 +85,55 @@ function runTest(name: string, fn: () => void) {
   console.log(`✅ [PASS] ${name}`);
 }
 
-const rulesKeys = parseCanBalconistaAllowedKeysFromRules();
+const rulesText = readFirestoreRules();
+const operatorFnBody = parseCanOperatorUpdateStateBlock(rulesText);
+const validStateKeys = parseValidErpSyncStateKeys(rulesText);
+const rulesOperationalKeys = new Set(
+  [...validStateKeys].filter((k) => !(ADMIN_ONLY_KEYS as readonly string[]).includes(k))
+);
 
-// Teste 1: firestore.rules protege todas as chaves de Admin e permite products + módulos operacionais
-runTest('firestore.rules permite módulos operacionais e bloqueia chaves de Admin em canBalconistaUpdateState', () => {
-  assert.ok(rulesKeys.has('products'), 'products precisa estar liberado em canBalconistaUpdateState');
-  assert.ok(rulesKeys.has('customers'), 'customers precisa estar liberado em canBalconistaUpdateState');
-  assert.ok(rulesKeys.has('orders'), 'orders precisa estar liberado em canBalconistaUpdateState');
-  assert.ok(rulesKeys.has('customerVouchers'), 'customerVouchers precisa estar liberado em canBalconistaUpdateState');
-  assert.ok(rulesKeys.has('suppliers'), 'suppliers precisa estar liberado em canBalconistaUpdateState');
-  assert.ok(rulesKeys.has('inventoryCounts'), 'inventoryCounts precisa estar liberado em canBalconistaUpdateState');
-  assert.ok(rulesKeys.has('purchaseOrders'), 'purchaseOrders precisa estar liberado em canBalconistaUpdateState');
-  assert.ok(rulesKeys.has('productionOrders'), 'productionOrders precisa estar liberado em canBalconistaUpdateState');
-  assert.ok(rulesKeys.has('deliveryManifests'), 'deliveryManifests precisa estar liberado em canBalconistaUpdateState');
-  assert.ok(rulesKeys.has('accountsPayable'), 'accountsPayable precisa estar liberado em canBalconistaUpdateState');
-
-  assert.ok(!rulesKeys.has('companies'), 'companies NÃO pode ser editável por Balconista');
-  assert.ok(!rulesKeys.has('users'), 'users NÃO pode ser editável por Balconista');
-  assert.ok(!rulesKeys.has('sidebarMenuConfig'), 'sidebarMenuConfig NÃO pode ser editável por Balconista');
-  assert.ok(!rulesKeys.has('auditLogsClearedAt'), 'auditLogsClearedAt NÃO pode ser editável por Balconista');
+// Teste 1: firestore.rules protege todas as 6 chaves de Admin e evita state.diff() custoso
+runTest('firestore.rules protege chaves exclusivas de Admin em canOperatorUpdateState sem usar state.diff()', () => {
+  assert.ok(
+    !operatorFnBody.includes('incoming().state.diff(existing().state)'),
+    'canOperatorUpdateState() não deve usar incoming().state.diff(existing().state) para evitar estouro de avaliação no Firestore'
+  );
+  assert.ok(
+    operatorFnBody.includes('incoming().state.companies == existing().state.companies'),
+    'companies precisa permanecer imutável para não-admins'
+  );
+  assert.ok(
+    operatorFnBody.includes('incoming().state.users == existing().state.users'),
+    'users precisa permanecer imutável para não-admins'
+  );
+  assert.ok(
+    operatorFnBody.includes("isImmutableOrEmptyInit('deletedUserIds')"),
+    'deletedUserIds precisa permanecer imutável para não-admins'
+  );
+  assert.ok(
+    operatorFnBody.includes("sameOptionalStateField('sidebarMenuConfig')"),
+    'sidebarMenuConfig precisa permanecer imutável para não-admins'
+  );
+  assert.ok(
+    operatorFnBody.includes("sameOptionalStateField('auditLogsClearedAt')"),
+    'auditLogsClearedAt precisa permanecer imutável para não-admins'
+  );
+  assert.ok(
+    operatorFnBody.includes("sameOptionalField('registeredCompanyIds')"),
+    'registeredCompanyIds precisa permanecer imutável para não-admins'
+  );
+  assert.ok(
+    rulesText.includes('(isOperatorInCompany(companyId) && canOperatorUpdateState())'),
+    'Regra allow update de /erp_sync/{companyId} deve delegar operadores ativos para canOperatorUpdateState()'
+  );
+  assert.ok(rulesOperationalKeys.has('products'), 'products precisa estar liberado no schema operacional');
+  assert.ok(rulesOperationalKeys.has('customers'), 'customers precisa estar liberado no schema operacional');
+  assert.ok(rulesOperationalKeys.has('orders'), 'orders precisa estar liberado no schema operacional');
 });
 
-// Teste 2: Paridade total — TODA chave que getWritableKeysForRole libera para Balconista está em firestore.rules
-runTest('100% das chaves geradas por getWritableKeysForRole(balconista) existem em canBalconistaUpdateState e excluem chaves de Admin', () => {
+// Teste 2: Paridade total — TODA chave gerada por getWritableKeysForRole para TODOS os perfis não-admin
+// existe no schema operacional e NUNCA vaza chaves exclusivas de Admin
+runTest('100% das chaves geradas por getWritableKeysForRole (todos os perfis não-admin) são válidas e excluem chaves de Admin', () => {
   const allSubItems = [
     'pos', 'orders', 'orders_quotes', 'orders_history', 'external_sales', 'sales_returns',
     'products', 'customers', 'suppliers', 'stock_locations',
@@ -124,25 +158,30 @@ runTest('100% das chaves geradas por getWritableKeysForRole(balconista) existem 
     allowedSubItems: allSubItems,
   });
 
-  const writableKeys = getWritableKeysForRole('balconista', 'comp-matriz', 'comp-matriz', perms);
+  const nonAdminRoles = ['gerente', 'balconista', 'financeiro', 'vendedor_externo'] as const;
+  for (const role of nonAdminRoles) {
+    const writableKeys = getWritableKeysForRole(role, 'comp-matriz', 'comp-matriz', perms);
 
-  for (const key of writableKeys) {
-    assert.ok(
-      rulesKeys.has(String(key)),
-      `Chave '${String(key)}' gerada por getWritableKeysForRole NÃO está permitida em canBalconistaUpdateState()`
-    );
-  }
+    assert.ok(writableKeys.has('products'), `Perfil ${role} com menu Produtos liberado precisa gravar products`);
 
-  for (const forbidden of ADMIN_ONLY_KEYS) {
-    assert.ok(
-      !writableKeys.has(forbidden as keyof DatabaseState),
-      `Chave exclusiva de Admin '${forbidden}' vazou para Balconista!`
-    );
+    for (const key of writableKeys) {
+      assert.ok(
+        rulesOperationalKeys.has(String(key)),
+        `Chave '${String(key)}' gerada para ${role} NÃO está permitida nas chaves operacionais de firestore.rules`
+      );
+    }
+
+    for (const forbidden of ADMIN_ONLY_KEYS) {
+      assert.ok(
+        !writableKeys.has(forbidden as keyof DatabaseState),
+        `Chave exclusiva de Admin '${forbidden}' vazou para ${role}!`
+      );
+    }
   }
 });
 
-// Teste 3: Edição de produto por Balconista envia apenas products no payload diferencial
-runTest('Edição de produto por Balconista gera payload diferencial válido com products e sem chaves de Admin', () => {
+// Teste 3: Edição de produto por qualquer perfil não-admin envia apenas products no payload diferencial
+runTest('Edição de produto por perfis não-admin gera payload diferencial válido com products e sem chaves de Admin', () => {
   const baseState = Database.getState();
   const remoteSnapshot = JSON.parse(JSON.stringify(baseState)) as DatabaseState;
   const localState = JSON.parse(JSON.stringify(baseState)) as DatabaseState;
@@ -164,39 +203,41 @@ runTest('Edição de produto por Balconista gera payload diferencial válido com
 
   localState.products[0] = {
     ...localState.products[0],
-    description: `${localState.products[0].description} (Editado Balconista)`,
+    description: `${localState.products[0].description} (Editado Operador)`,
     salePrice: Number(localState.products[0].salePrice || 10) + 5,
     updatedAt: new Date().toISOString(),
   };
 
-  // Mesmo se houver diferença acidental em users/companies no localState, o Balconista nunca pode enviá-las
+  // Mesmo se houver diferença acidental em users/companies no localState, operadores nunca podem enviá-las
   localState.companies = [...localState.companies];
   localState.companies[0] = { ...localState.companies[0], tradeName: 'Tentativa Indevida' };
 
-  const defaultBalconistaPerms = makeBaseBalconistaPerms();
-  const prepared = prepareErpSyncPayload({
-    rawState: localState,
-    companyId: 'comp-matriz',
-    updatedByUid: 'uid-balconista-test',
-    isCurrentAdmin: false,
-    overwriteAll: false,
-    actorRole: 'balconista',
-    actorCompanyId: 'comp-matriz',
-    actorPermissions: defaultBalconistaPerms,
-    lastRemoteStateSnapshot: remoteSnapshot,
-    lastRemoteUsersSnapshot: remoteSnapshot.users,
-    lastRemoteRegisteredCompanyIds: { 'comp-matriz': true },
-    version: 1001,
-  });
+  const defaultPerms = makeBaseBalconistaPerms();
+  for (const role of ['gerente', 'balconista', 'financeiro', 'vendedor_externo'] as const) {
+    const prepared = prepareErpSyncPayload({
+      rawState: localState,
+      companyId: 'comp-matriz',
+      updatedByUid: `uid-${role}-test`,
+      isCurrentAdmin: false,
+      overwriteAll: false,
+      actorRole: role,
+      actorCompanyId: 'comp-matriz',
+      actorPermissions: defaultPerms,
+      lastRemoteStateSnapshot: remoteSnapshot,
+      lastRemoteUsersSnapshot: remoteSnapshot.users,
+      lastRemoteRegisteredCompanyIds: { 'comp-matriz': true },
+      version: 1001,
+    });
 
-  assert.equal(prepared.hasWritableChanges, true, 'Edição de produto precisa gerar hasWritableChanges=true');
-  assert.equal(prepared.isPartialState, true, 'Balconista deve usar envio parcial (merge: true)');
-  assert.ok('products' in prepared.payload.state, 'payload.state deve conter products');
-  assert.ok(!('companies' in prepared.payload.state), 'payload.state NÃO pode conter companies');
-  assert.ok(!('users' in prepared.payload.state), 'payload.state NÃO pode conter users');
-  assert.ok(!('registeredCompanyIds' in prepared.payload), 'payload NÃO pode conter registeredCompanyIds');
-  for (const key of Object.keys(prepared.payload.state)) {
-    assert.ok(rulesKeys.has(key), `Chave '${key}' enviada pelo Balconista violaria firestore.rules`);
+    assert.equal(prepared.hasWritableChanges, true, `${role}: edição de produto precisa gerar hasWritableChanges=true`);
+    assert.equal(prepared.isPartialState, true, `${role}: deve usar envio parcial`);
+    assert.ok('products' in prepared.payload.state, `${role}: payload.state deve conter products`);
+    assert.ok(!('companies' in prepared.payload.state), `${role}: payload.state NÃO pode conter companies`);
+    assert.ok(!('users' in prepared.payload.state), `${role}: payload.state NÃO pode conter users`);
+    assert.ok(!('registeredCompanyIds' in prepared.payload), `${role}: payload NÃO pode conter registeredCompanyIds`);
+    for (const key of Object.keys(prepared.payload.state)) {
+      assert.ok(rulesOperationalKeys.has(key), `Chave '${key}' enviada por ${role} violaria firestore.rules`);
+    }
   }
 });
 

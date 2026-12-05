@@ -291,19 +291,21 @@ export function getWritableKeysForRole(
   if (role === 'gerente') {
     return new Set(GERENTE_WRITABLE_KEYS);
   }
-  if (role === 'financeiro') {
-    return new Set(FINANCEIRO_WRITABLE_KEYS);
-  }
-  if (role === 'vendedor_externo') {
-    return new Set(VENDEDOR_EXTERNO_WRITABLE_KEYS);
-  }
 
-  // Para Balconista de PDV, parte do conjunto padrão de PDV/Produtos e adiciona
-  // automaticamente todas as chaves operacionais correspondentes aos menus/submenus
-  // liberados pelo Administrador no cadastro do usuário — sempre restrito ao
-  // conjunto operacional (GERENTE_WRITABLE_KEYS), nunca liberando chaves de Admin
-  // (companies, users, deletedUserIds, sidebarMenuConfig, auditLogsClearedAt).
-  const keys = new Set<keyof DatabaseState>(BALCONISTA_WRITABLE_KEYS);
+  // Para todos os perfis operacionais (Balconista, Financeiro e Vendedor Externo),
+  // parte do conjunto base do perfil e adiciona automaticamente todas as chaves
+  // operacionais correspondentes aos menus/submenus/flags liberados pelo Administrador
+  // no cadastro do usuário — sempre restrito ao conjunto operacional (GERENTE_WRITABLE_KEYS),
+  // nunca liberando chaves exclusivas de Admin (companies, users, deletedUserIds,
+  // sidebarMenuConfig, auditLogsClearedAt).
+  const baseKeys =
+    role === 'financeiro'
+      ? FINANCEIRO_WRITABLE_KEYS
+      : role === 'vendedor_externo'
+      ? VENDEDOR_EXTERNO_WRITABLE_KEYS
+      : BALCONISTA_WRITABLE_KEYS;
+
+  const keys = new Set<keyof DatabaseState>(baseKeys);
   const addOperationalKeys = (list: (keyof DatabaseState)[] | undefined) => {
     if (!list) return;
     for (const key of list) {
@@ -324,6 +326,9 @@ export function getWritableKeysForRole(
       }
     }
 
+    if (actorPermissions.canEditProducts) {
+      addOperationalKeys(['products', 'components']);
+    }
     if (actorPermissions.canAccessPurchases) {
       addOperationalKeys(MENU_SECTION_TO_WRITABLE_STATE_KEYS.compras);
     }
@@ -2254,7 +2259,24 @@ export class FirebaseSyncService {
 
             writtenVersionForThisAttempt = effectiveVersion;
             this.recordOwnWrittenVersion(effectiveVersion);
-            tx.set(docRef, prepared.payload, { merge: true });
+            if (prepared.isPartialState) {
+              const dotUpdate: Record<string, any> = {
+                companyId: prepared.payload.companyId,
+                updatedAt: prepared.payload.updatedAt,
+                updatedBy: prepared.payload.updatedBy,
+                version: prepared.payload.version,
+              };
+              if (prepared.payload.registeredCompanyIds) {
+                dotUpdate.registeredCompanyIds = prepared.payload.registeredCompanyIds;
+              }
+              const partialState = prepared.payload.state || {};
+              for (const stateKey of Object.keys(partialState)) {
+                dotUpdate[`state.${stateKey}`] = partialState[stateKey];
+              }
+              tx.update(docRef, dotUpdate);
+            } else {
+              tx.set(docRef, prepared.payload, { merge: true });
+            }
 
             const mergedRemoteDocState: Record<string, any> = cleanServerState
               ? { ...cleanServerState, ...prepared.payload.state }
