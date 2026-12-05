@@ -1210,6 +1210,76 @@ export const PosView: React.FC<PosViewProps> = ({
   const effectiveDiscountPercent = subtotalAfterItemDiscounts > 0 ? (discountVal / subtotalAfterItemDiscounts) * 100 : 0;
   const total = Math.max(0, subtotalAfterItemDiscounts - discountVal);
 
+  // Detalhamento visual por item (desconto individual + rateio proporcional do Desconto Pedido [F4])
+  // Permite ao operador enxergar claramente em cada linha: preço original, %/R$ de desconto e valor final do item
+  const itemDiscountDisplayMap = (() => {
+    const map = new Map<
+      string,
+      {
+        grossTotal: number;
+        itemDiscountVal: number;
+        itemDiscountPct: number;
+        orderDiscountShareVal: number;
+        orderDiscountSharePct: number;
+        totalDiscountVal: number;
+        totalDiscountPct: number;
+        finalTotal: number;
+        finalUnitPrice: number;
+        hasDiscount: boolean;
+      }
+    >();
+
+    let allocatedOrderDiscount = 0;
+    cart.forEach((item, idx) => {
+      const grossTotal = Math.round(item.quantity * item.unitPrice * 100) / 100;
+      const itemDiscountVal = Math.round((item.discountValue || 0) * 100) / 100;
+      const itemDiscountPct =
+        item.discountPercent > 0
+          ? item.discountPercent
+          : grossTotal > 0
+          ? (itemDiscountVal / grossTotal) * 100
+          : 0;
+
+      let orderDiscountShareVal = 0;
+      if (discountVal > 0 && subtotalAfterItemDiscounts > 0) {
+        if (idx === cart.length - 1) {
+          orderDiscountShareVal = Math.max(
+            0,
+            Math.round((discountVal - allocatedOrderDiscount) * 100) / 100
+          );
+        } else {
+          orderDiscountShareVal =
+            Math.round(((item.totalPrice / subtotalAfterItemDiscounts) * discountVal) * 100) / 100;
+          allocatedOrderDiscount = Math.round((allocatedOrderDiscount + orderDiscountShareVal) * 100) / 100;
+        }
+      }
+
+      const orderDiscountSharePct = orderDiscountShareVal > 0 ? effectiveDiscountPercent : 0;
+      const totalDiscountVal = Math.round((itemDiscountVal + orderDiscountShareVal) * 100) / 100;
+      const totalDiscountPct = grossTotal > 0 ? (totalDiscountVal / grossTotal) * 100 : 0;
+      const finalTotal = Math.max(0, Math.round((item.totalPrice - orderDiscountShareVal) * 100) / 100);
+      const finalUnitPrice = item.quantity > 0 ? finalTotal / item.quantity : item.unitPrice;
+
+      map.set(item.id, {
+        grossTotal,
+        itemDiscountVal,
+        itemDiscountPct,
+        orderDiscountShareVal,
+        orderDiscountSharePct,
+        totalDiscountVal,
+        totalDiscountPct,
+        finalTotal,
+        finalUnitPrice,
+        hasDiscount: totalDiscountVal > 0.0001,
+      });
+    });
+
+    return map;
+  })();
+
+  const formatDiscountPercentLabel = (pct: number) =>
+    `${pct.toFixed(pct % 1 === 0 ? 0 : 2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1').replace('.', ',')}%`;
+
   const numericReceived = (() => {
     if (!receivedAmount || receivedAmount.trim() === '') return 0;
     const clean = receivedAmount.trim();
@@ -2613,6 +2683,7 @@ export const PosView: React.FC<PosViewProps> = ({
                   <th className="py-2.5 px-2.5 text-center">Qtd</th>
                   <th className="py-2.5 px-2 text-center">UN</th>
                   <th className="py-2.5 px-3 text-right">Unitário</th>
+                  <th className="py-2.5 px-2.5 text-right">Desconto</th>
                   <th className="py-2.5 px-3 text-right">Total Líquido</th>
                   <th className="py-2.5 px-2 text-center w-20">Ações</th>
                 </tr>
@@ -2620,7 +2691,7 @@ export const PosView: React.FC<PosViewProps> = ({
               <tbody className="divide-y divide-slate-100 font-medium">
                 {cart.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-16 text-center">
+                    <td colSpan={9} className="py-16 text-center">
                       <div className="max-w-xs mx-auto space-y-2 text-slate-400">
                         <Barcode size={44} className="mx-auto text-slate-300" />
                         <div className="font-extrabold text-slate-800 text-base">Nenhum item na venda</div>
@@ -2631,7 +2702,25 @@ export const PosView: React.FC<PosViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  cart.map((item, idx) => (
+                  cart.map((item, idx) => {
+                    const metrics = itemDiscountDisplayMap.get(item.id) || {
+                      grossTotal: item.quantity * item.unitPrice,
+                      itemDiscountVal: item.discountValue || 0,
+                      itemDiscountPct: item.discountPercent || 0,
+                      orderDiscountShareVal: 0,
+                      orderDiscountSharePct: 0,
+                      totalDiscountVal: item.discountValue || 0,
+                      totalDiscountPct: item.discountPercent || 0,
+                      finalTotal: item.totalPrice,
+                      finalUnitPrice: item.unitPrice,
+                      hasDiscount: (item.discountValue || 0) > 0,
+                    };
+                    const isOrderOnlyDiscount =
+                      metrics.itemDiscountVal <= 0 && metrics.orderDiscountShareVal > 0;
+                    const isCombinedDiscount =
+                      metrics.itemDiscountVal > 0 && metrics.orderDiscountShareVal > 0;
+
+                    return (
                     <tr
                       key={item.id}
                       className={`hover:bg-blue-50/50 transition-colors ${
@@ -2653,12 +2742,6 @@ export const PosView: React.FC<PosViewProps> = ({
                               Master ({item.masterPackUnits} un/{item.unit})
                             </span>
                           )}
-                          {item.discountValue > 0 && (
-                            <span className="inline-flex items-center gap-0.5 text-[10px] font-black uppercase px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 border border-amber-300">
-                              <Tag size={10} />
-                              Desc: -{formatCurrency(item.discountValue)} {item.discountPercent > 0 ? `(${item.discountPercent.toFixed(1).replace('.0', '')}%)` : ''}
-                            </span>
-                          )}
                           {(item.additionValue || 0) > 0 && (
                             <span className="inline-flex items-center gap-0.5 text-[10px] font-black uppercase px-1.5 py-0.5 rounded-md bg-blue-100 text-blue-800 border border-blue-300">
                               <Tag size={10} />
@@ -2672,6 +2755,29 @@ export const PosView: React.FC<PosViewProps> = ({
                             </span>
                           )}
                         </div>
+                        {metrics.hasDiscount && (
+                          <div className="mt-1 flex items-center flex-wrap gap-1.5 text-[11px] font-semibold">
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md font-extrabold border ${
+                                isOrderOnlyDiscount
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : 'bg-amber-100 text-amber-900 border-amber-300'
+                              }`}
+                            >
+                              <Tag size={10} />
+                              {isCombinedDiscount
+                                ? `Desc. item -${formatDiscountPercentLabel(metrics.itemDiscountPct)} + Pedido [F4] -${formatDiscountPercentLabel(metrics.orderDiscountSharePct)}`
+                                : isOrderOnlyDiscount
+                                ? `Desc. pedido [F4]: -${formatDiscountPercentLabel(metrics.orderDiscountSharePct)} (-${formatCurrency(metrics.orderDiscountShareVal)})`
+                                : `Desconto no item: -${formatDiscountPercentLabel(metrics.itemDiscountPct)} (-${formatCurrency(metrics.itemDiscountVal)})`}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-600">
+                              De <span className="line-through text-slate-400">{formatCurrency(metrics.grossTotal)}</span>{' '}
+                              <span className="text-slate-400">→</span>{' '}
+                              <span className="font-black text-emerald-700">{formatCurrency(metrics.finalTotal)}</span>
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 px-2.5 text-center">
                         <div className="inline-flex items-center border border-slate-300 rounded-lg bg-slate-50 shadow-2xs">
@@ -2704,7 +2810,7 @@ export const PosView: React.FC<PosViewProps> = ({
                       <td className="py-2 px-2 text-center text-slate-600 font-bold font-mono text-xs">
                         {item.unit}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono font-semibold text-slate-600 text-xs sm:text-sm">
+                      <td className="py-2 px-3 text-right font-mono font-semibold text-slate-600 text-xs sm:text-sm whitespace-nowrap">
                         {canAlterUnitPrice ? (
                           <button
                             type="button"
@@ -2720,28 +2826,81 @@ export const PosView: React.FC<PosViewProps> = ({
                                 : 'Clique para alterar o preço unitário deste item'
                             }
                           >
-                            <span className="inline-flex items-center gap-1">
-                              <span>{formatCurrency(item.unitPrice)}</span>
-                              <Pencil size={10} className="text-indigo-500" />
-                            </span>
-                            {item.priceOverridden && item.originalUnitPrice !== undefined && (
-                              <span className="text-[9px] text-slate-400 line-through leading-none">
-                                {formatCurrency(item.originalUnitPrice)}
-                              </span>
+                            {metrics.hasDiscount ? (
+                              <>
+                                <span className="text-[11px] text-slate-400 line-through leading-tight">
+                                  {formatCurrency(item.unitPrice)}
+                                </span>
+                                <span className="inline-flex items-center gap-1 font-extrabold text-emerald-700 leading-tight">
+                                  <span>{formatCurrency(metrics.finalUnitPrice)}</span>
+                                  <Pencil size={10} className="text-indigo-500" />
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span className="inline-flex items-center gap-1">
+                                  <span>{formatCurrency(item.unitPrice)}</span>
+                                  <Pencil size={10} className="text-indigo-500" />
+                                </span>
+                                {item.priceOverridden && item.originalUnitPrice !== undefined && (
+                                  <span className="text-[9px] text-slate-400 line-through leading-none">
+                                    {formatCurrency(item.originalUnitPrice)}
+                                  </span>
+                                )}
+                              </>
                             )}
                           </button>
+                        ) : metrics.hasDiscount ? (
+                          <div className="inline-flex flex-col items-end leading-tight">
+                            <span className="text-[11px] text-slate-400 line-through">
+                              {formatCurrency(item.unitPrice)}
+                            </span>
+                            <span className="font-extrabold text-emerald-700">
+                              {formatCurrency(metrics.finalUnitPrice)}
+                            </span>
+                          </div>
                         ) : (
                           formatCurrency(item.unitPrice)
                         )}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono">
-                        {item.discountValue > 0 ? (
-                          <div>
-                            <span className="block text-[11px] text-slate-400 line-through">
-                              {formatCurrency(item.quantity * item.unitPrice)}
+                      <td className="py-2 px-2.5 text-right font-mono whitespace-nowrap">
+                        {metrics.hasDiscount ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenItemDiscountModal(item, 'desconto')}
+                            className={`inline-flex flex-col items-end px-2 py-0.5 rounded-lg border transition-colors cursor-pointer ${
+                              isOrderOnlyDiscount
+                                ? 'bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-700'
+                                : 'bg-amber-50 hover:bg-amber-100 border-amber-300 text-amber-900'
+                            }`}
+                            title="Clique para editar ou remover o desconto deste produto"
+                          >
+                            <span className="text-xs font-black leading-tight">
+                              -{formatDiscountPercentLabel(metrics.totalDiscountPct)}
                             </span>
-                            <span className="block font-black text-slate-900 text-sm sm:text-base">
-                              {formatCurrency(item.totalPrice)}
+                            <span className="text-[11px] font-bold leading-tight opacity-90">
+                              -{formatCurrency(metrics.totalDiscountVal)}
+                            </span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenItemDiscountModal(item, 'desconto')}
+                            className="text-slate-300 hover:text-amber-600 text-xs font-bold px-1.5 py-0.5 rounded hover:bg-amber-50 transition-colors cursor-pointer"
+                            title="Aplicar desconto individual neste produto"
+                          >
+                            —
+                          </button>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono whitespace-nowrap">
+                        {metrics.hasDiscount ? (
+                          <div className="leading-tight">
+                            <span className="block text-[11px] text-slate-400 line-through">
+                              {formatCurrency(metrics.grossTotal)}
+                            </span>
+                            <span className="block font-black text-emerald-700 text-sm sm:text-base">
+                              {formatCurrency(metrics.finalTotal)}
                             </span>
                           </div>
                         ) : (
@@ -2786,14 +2945,19 @@ export const PosView: React.FC<PosViewProps> = ({
                         </div>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
           </div>
 
           {/* Rodapé Informativo do Cupom: Último Item Escaneado */}
-          {lastAddedItem && (
+          {lastAddedItem && (() => {
+            const lastMetrics = itemDiscountDisplayMap.get(lastAddedItem.id);
+            const lastHasDiscount = Boolean(lastMetrics?.hasDiscount);
+            const lastFinalTotal = lastMetrics ? lastMetrics.finalTotal : lastAddedItem.totalPrice;
+            return (
             <div className="bg-slate-900 text-white px-3.5 py-2 text-xs sm:text-sm flex items-center justify-between border-t border-slate-800 shrink-0">
               <div className="flex items-center gap-2 truncate">
                 <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
@@ -2812,17 +2976,25 @@ export const PosView: React.FC<PosViewProps> = ({
                 ) : (
                   <span className="text-emerald-300 font-mono text-xs sm:text-sm">({formatQuantity(lastAddedItem.quantity)} {lastAddedItem.unit} x {formatCurrency(lastAddedItem.unitPrice)})</span>
                 )}
-                {lastAddedItem.discountValue > 0 && (
-                  <span className="text-amber-300 text-xs font-bold font-mono">
-                    [-{formatCurrency(lastAddedItem.discountValue)}]
+                {lastHasDiscount && lastMetrics && (
+                  <span className="text-amber-300 text-xs font-extrabold font-mono bg-amber-500/15 px-1.5 py-0.5 rounded border border-amber-400/30">
+                    -{formatDiscountPercentLabel(lastMetrics.totalDiscountPct)} (-{formatCurrency(lastMetrics.totalDiscountVal)})
                   </span>
                 )}
               </div>
-              <span className="font-black text-sm sm:text-lg text-emerald-400 font-mono shrink-0 ml-3">
-                {formatCurrency(lastAddedItem.totalPrice)}
-              </span>
+              <div className="flex items-baseline gap-2 shrink-0 ml-3 font-mono">
+                {lastHasDiscount && lastMetrics && (
+                  <span className="text-xs text-slate-400 line-through">
+                    {formatCurrency(lastMetrics.grossTotal)}
+                  </span>
+                )}
+                <span className="font-black text-sm sm:text-lg text-emerald-400">
+                  {formatCurrency(lastFinalTotal)}
+                </span>
+              </div>
             </div>
-          )}
+            );
+          })()}
         </div>
 
         {/* Painel Direito: Cockpit Financeiro & Finalização Fixado na Tela */}

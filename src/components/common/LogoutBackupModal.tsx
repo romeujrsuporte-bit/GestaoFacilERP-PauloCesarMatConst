@@ -3,6 +3,7 @@ import {
   Archive,
   AlertTriangle,
   CheckCircle2,
+  CloudOff,
   DatabaseBackup,
   Download,
   Loader2,
@@ -14,7 +15,7 @@ import {
 import {
   BackupProgressState,
   BackupStepId,
-  createDatabaseBackupZip,
+  createLocalDatabaseBackupZip,
   GeneratedBackupResult,
   triggerBackupZipDownload,
 } from '../../services/firebaseBackup';
@@ -35,6 +36,14 @@ const ORDERED_STEPS: Array<{ id: BackupStepId; label: string }> = [
   { id: 'completed', label: 'Backup concluído' },
 ];
 
+const ROLE_DISPLAY_LABELS: Record<string, string> = {
+  admin: 'Administrador',
+  gerente: 'Gerente Geral',
+  financeiro: 'Financeiro',
+  balconista: 'Balconista de PDV',
+  vendedor_externo: 'Vendedor Externo',
+};
+
 export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
   isOpen,
   onCompleteLogout,
@@ -48,10 +57,13 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
   });
   const [backupResult, setBackupResult] = useState<GeneratedBackupResult | null>(null);
   const [errorDetail, setErrorDetail] = useState<string>('');
+  const [downloadWarning, setDownloadWarning] = useState<string>('');
   const [isLoggingOut, setIsLoggingOut] = useState<boolean>(false);
 
   const logoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeRunIdRef = useRef<number>(0);
+  const isRunningRef = useRef<boolean>(false);
+  const isLoggingOutRef = useRef<boolean>(false);
 
   const clearLogoutTimer = () => {
     if (logoutTimerRef.current) {
@@ -61,48 +73,82 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
   };
 
   const finishLogout = async () => {
-    if (isLoggingOut) return;
+    if (isLoggingOutRef.current) return;
+    isLoggingOutRef.current = true;
     clearLogoutTimer();
     setIsLoggingOut(true);
     try {
       await onCompleteLogout();
     } finally {
+      isLoggingOutRef.current = false;
       setIsLoggingOut(false);
     }
   };
 
+  const handleManualCancel = () => {
+    if (isRunningRef.current || isLoggingOutRef.current) return;
+    clearLogoutTimer();
+    onCancel();
+  };
+
+  const handleRedownload = () => {
+    if (!backupResult) return;
+    setDownloadWarning('');
+    try {
+      triggerBackupZipDownload(backupResult.zipBlob, backupResult.fileName);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err || '');
+      setDownloadWarning(msg || 'Não foi possível reiniciar o download do arquivo ZIP.');
+    }
+  };
+
   const startBackupProcess = async () => {
+    if (isRunningRef.current) return;
+    isRunningRef.current = true;
     clearLogoutTimer();
     const runId = ++activeRunIdRef.current;
 
     setPhase('running');
     setBackupResult(null);
     setErrorDetail('');
+    setDownloadWarning('');
     setIsLoggingOut(false);
+    isLoggingOutRef.current = false;
     setProgress({
       step: 'preparing',
       stepLabel: 'Preparando backup',
       percent: 5,
-      detail: 'Iniciando verificação segura de conexão...',
+      detail: 'Verificando estado local e pendências de sincronização...',
     });
 
     try {
-      const result = await createDatabaseBackupZip((nextProgress) => {
+      const result = await createLocalDatabaseBackupZip((nextProgress) => {
         if (activeRunIdRef.current !== runId) return;
         setProgress(nextProgress);
       });
 
       if (activeRunIdRef.current !== runId) return;
 
+      isRunningRef.current = false;
       setBackupResult(result);
       setPhase('success');
 
-      // Aguarda breve intervalo para garantir que o usuário visualize a confirmação e o navegador processe o download
-      logoutTimerRef.current = setTimeout(() => {
-        if (activeRunIdRef.current !== runId) return;
-        finishLogout();
-      }, 2200);
+      const hasPendingOrOffline =
+        result.info.sincronizacao.possuiPendenciasLocais ||
+        !result.info.sincronizacao.dispositivoOnline;
+
+      // Quando não há pendências de sincronização nem modo offline, conclui o logout
+      // automaticamente após breve intervalo para visualização e processamento do download.
+      // Quando há pendências locais/offline, aguarda decisão explícita do operador para que
+      // o aviso de que o backup local não confirma gravação na nuvem seja lido com clareza.
+      if (!hasPendingOrOffline) {
+        logoutTimerRef.current = setTimeout(() => {
+          if (activeRunIdRef.current !== runId) return;
+          finishLogout();
+        }, 2200);
+      }
     } catch (err: unknown) {
+      isRunningRef.current = false;
       if (activeRunIdRef.current !== runId) return;
       const msg = err instanceof Error ? err.message : String(err || '');
       setErrorDetail(msg);
@@ -115,14 +161,18 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
       startBackupProcess();
     } else {
       activeRunIdRef.current++;
+      isRunningRef.current = false;
+      isLoggingOutRef.current = false;
       clearLogoutTimer();
       setBackupResult(null);
       setErrorDetail('');
+      setDownloadWarning('');
       setIsLoggingOut(false);
     }
 
     return () => {
       activeRunIdRef.current++;
+      isRunningRef.current = false;
       clearLogoutTimer();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -131,6 +181,14 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
   if (!isOpen) return null;
 
   const currentStepIndex = ORDERED_STEPS.findIndex((s) => s.id === progress.step);
+  const syncInfo = backupResult?.info.sincronizacao;
+  const hasPendingOrOffline = Boolean(
+    syncInfo && (syncInfo.possuiPendenciasLocais || !syncInfo.dispositivoOnline)
+  );
+  const roleLabel =
+    ROLE_DISPLAY_LABELS[backupResult?.info.operadorResponsavel.role || ''] ||
+    backupResult?.info.operadorResponsavel.role ||
+    'Operador';
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4">
@@ -141,7 +199,9 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
             phase === 'error' || phase === 'confirm_skip'
               ? 'bg-rose-50 border-rose-200'
               : phase === 'success'
-              ? 'bg-emerald-50 border-emerald-200'
+              ? hasPendingOrOffline
+                ? 'bg-amber-50 border-amber-200'
+                : 'bg-emerald-50 border-emerald-200'
               : 'bg-slate-900 border-slate-800 text-white'
           }`}
         >
@@ -151,7 +211,9 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
                 phase === 'error' || phase === 'confirm_skip'
                   ? 'bg-rose-100 text-rose-600'
                   : phase === 'success'
-                  ? 'bg-emerald-600 text-white'
+                  ? hasPendingOrOffline
+                    ? 'bg-amber-500 text-white'
+                    : 'bg-emerald-600 text-white'
                   : 'bg-blue-600 text-white'
               }`}
             >
@@ -167,7 +229,10 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
                 }`}
               >
                 {phase === 'running' && 'Backup Automático antes de Sair'}
-                {phase === 'success' && 'Backup Concluído com Sucesso'}
+                {phase === 'success' &&
+                  (hasPendingOrOffline
+                    ? 'Backup Local Concluído (Com Pendências na Nuvem)'
+                    : 'Backup Concluído com Sucesso')}
                 {phase === 'error' && 'Falha ao Realizar o Backup'}
                 {phase === 'confirm_skip' && 'Confirmar Saída sem Backup'}
               </h3>
@@ -176,15 +241,15 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
                   phase === 'running' ? 'text-slate-300' : 'text-slate-600'
                 }`}
               >
-                Gestão Fácil ERP • Proteção de Dados (Somente Leitura)
+                Gestão Fácil ERP • Backup Local Inteligente (Zero Leituras Extras)
               </p>
             </div>
           </div>
 
-          {phase !== 'running' && phase !== 'success' && !isLoggingOut && (
+          {phase !== 'running' && !(phase === 'success' && !hasPendingOrOffline) && !isLoggingOut && (
             <button
               type="button"
-              onClick={onCancel}
+              onClick={handleManualCancel}
               className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white/70 transition-colors cursor-pointer"
               title="Cancelar e permanecer no sistema"
             >
@@ -200,7 +265,7 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
               <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 text-xs text-blue-950 font-medium leading-relaxed flex items-start gap-2.5">
                 <Loader2 size={18} className="text-blue-600 shrink-0 mt-0.5 animate-spin" />
                 <span>
-                  Preparando backup dos dados do Gestão Fácil ERP. Aguarde enquanto realizamos a exportação antes de encerrar sua sessão.
+                  Preparando backup local dos dados do Gestão Fácil ERP. Aguarde enquanto geramos e baixamos o arquivo ZIP antes de encerrar sua sessão.
                 </span>
               </div>
 
@@ -252,7 +317,7 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
 
               <div className="flex items-center gap-1.5 text-[11px] text-slate-500 justify-center pt-1">
                 <ShieldCheck size={13} className="text-emerald-600" />
-                <span>Exportação somente leitura do Cloud Firestore em formato ZIP padrão.</span>
+                <span>Exportação local em formato ZIP padrão (sem consultas extras ao Firestore).</span>
               </div>
             </>
           )}
@@ -262,9 +327,50 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
               <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-xs text-emerald-950 font-semibold leading-relaxed flex items-start gap-2.5">
                 <CheckCircle2 size={18} className="text-emerald-600 shrink-0 mt-0.5" />
                 <span>
-                  Backup realizado com sucesso! O arquivo de segurança foi gerado e o download foi iniciado. Sua sessão será encerrada.
+                  {hasPendingOrOffline
+                    ? 'Backup local gerado e baixado com sucesso, incluindo todas as alterações locais pendentes deste dispositivo.'
+                    : 'Backup realizado com sucesso! O arquivo de segurança foi gerado e o download foi iniciado. Sua sessão será encerrada.'}
                 </span>
               </div>
+
+              {hasPendingOrOffline && syncInfo && (
+                <div className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 space-y-1.5 text-xs text-amber-950">
+                  <div className="flex items-center gap-2 font-extrabold text-amber-900">
+                    {!syncInfo.dispositivoOnline ? (
+                      <CloudOff size={15} className="text-amber-700 shrink-0" />
+                    ) : (
+                      <AlertTriangle size={15} className="text-amber-700 shrink-0" />
+                    )}
+                    <span>
+                      {!syncInfo.dispositivoOnline
+                        ? 'Dispositivo offline — alterações aguardando nuvem'
+                        : 'Alterações locais pendentes de sincronização'}
+                    </span>
+                  </div>
+                  <p className="leading-relaxed text-[11px]">
+                    {syncInfo.operacoesPendentesFila > 0 || syncInfo.operacoesComFalhaFila > 0
+                      ? `Fila local preservada: ${syncInfo.operacoesPendentesFila} operação(ões) pendente(s)${
+                          syncInfo.operacoesComFalhaFila > 0
+                            ? ` e ${syncInfo.operacoesComFalhaFila} com falha`
+                            : ''
+                        }. `
+                      : ''}
+                    {syncInfo.modulosPendentesSincronizacao.length > 0
+                      ? `Módulos com alterações locais ainda não enviadas: ${syncInfo.modulosPendentesSincronizacao.join(', ')}. `
+                      : ''}
+                    Todas essas alterações foram incluídas no ZIP e a fila de sincronização <strong>não foi apagada</strong>.
+                  </p>
+                  <p className="text-[11px] font-bold text-amber-900">
+                    Importante: este backup local não confirma que os dados pendentes já estão salvos na nuvem.
+                  </p>
+                </div>
+              )}
+
+              {downloadWarning && (
+                <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-[11px] text-rose-800 font-medium">
+                  {downloadWarning}
+                </div>
+              )}
 
               {backupResult && (
                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2 text-xs">
@@ -273,14 +379,26 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
                       <Archive size={14} className="text-indigo-600" />
                       Arquivo gerado:
                     </span>
-                    <span className="font-mono font-bold text-slate-800 text-[11px] truncate max-w-[260px]" title={backupResult.fileName}>
+                    <span
+                      className="font-mono font-bold text-slate-800 text-[11px] truncate max-w-[260px]"
+                      title={backupResult.fileName}
+                    >
                       {backupResult.fileName}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500 font-medium">Registros exportados:</span>
                     <span className="font-mono font-extrabold text-emerald-700">
-                      {backupResult.info.totalGeralRegistros} registro(s) em {backupResult.info.colecoesExportadas.length} arquivos
+                      {backupResult.info.totalGeralRegistros} registro(s) em{' '}
+                      {backupResult.info.colecoesExportadas.length} arquivos
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500 font-medium">Escopo do backup:</span>
+                    <span className="font-semibold text-slate-700 text-[11px]">
+                      {backupResult.info.escopoBackup === 'completo'
+                        ? `Completo (${roleLabel})`
+                        : `Conforme permissões (${roleLabel})`}
                     </span>
                   </div>
                 </div>
@@ -290,7 +408,7 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
                 {backupResult && (
                   <button
                     type="button"
-                    onClick={() => triggerBackupZipDownload(backupResult.zipBlob, backupResult.fileName)}
+                    onClick={handleRedownload}
                     className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
                   >
                     <Download size={14} />
@@ -298,24 +416,37 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  disabled={isLoggingOut}
-                  onClick={finishLogout}
-                  className="ml-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                >
-                  {isLoggingOut ? (
-                    <>
-                      <Loader2 size={14} className="animate-spin" />
-                      <span>Encerrando Sessão...</span>
-                    </>
-                  ) : (
-                    <>
-                      <LogOut size={14} />
-                      <span>Encerrar Sessão Agora</span>
-                    </>
+                <div className="flex items-center gap-2 ml-auto">
+                  {hasPendingOrOffline && (
+                    <button
+                      type="button"
+                      disabled={isLoggingOut}
+                      onClick={handleManualCancel}
+                      className="px-3 py-2 border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-bold rounded-xl transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      Permanecer no Sistema
+                    </button>
                   )}
-                </button>
+
+                  <button
+                    type="button"
+                    disabled={isLoggingOut}
+                    onClick={finishLogout}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    {isLoggingOut ? (
+                      <>
+                        <Loader2 size={14} className="animate-spin" />
+                        <span>Encerrando Sessão...</span>
+                      </>
+                    ) : (
+                      <>
+                        <LogOut size={14} />
+                        <span>Encerrar Sessão Agora</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </>
           )}
@@ -324,7 +455,7 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
             <>
               <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 space-y-2">
                 <p className="text-xs font-bold text-rose-900 leading-relaxed">
-                  Não foi possível realizar o backup dos dados. Verifique sua conexão com a internet e tente novamente.
+                  Não foi possível concluir o backup local dos dados. Nenhum dado foi perdido e sua fila de sincronização permanece intacta.
                 </p>
                 {errorDetail && (
                   <p className="text-[11px] text-rose-700/90 font-mono break-words bg-white/70 px-2.5 py-1.5 rounded-lg border border-rose-200/80">
@@ -336,7 +467,7 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={onCancel}
+                  onClick={handleManualCancel}
                   className="px-3.5 py-2 border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs font-bold rounded-xl transition-colors cursor-pointer"
                 >
                   Cancelar
@@ -366,11 +497,9 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
           {phase === 'confirm_skip' && (
             <>
               <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 space-y-1.5 text-xs text-amber-950">
-                <p className="font-extrabold">
-                  Confirmação explícita necessária
-                </p>
+                <p className="font-extrabold">Confirmação explícita necessária</p>
                 <p className="leading-relaxed">
-                  Tem certeza de que deseja encerrar sua sessão sem gerar o arquivo de backup? Nenhum arquivo ZIP de segurança será baixado nesta saída.
+                  Tem certeza de que deseja encerrar sua sessão sem gerar o arquivo de backup? Nenhum arquivo ZIP de segurança será baixado nesta saída (seus dados locais e pendências de sincronização permanecerão preservados no dispositivo).
                 </p>
               </div>
 

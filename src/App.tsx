@@ -172,6 +172,7 @@ export default function App() {
   };
 
   const handleRequestLogout = () => {
+    if (isLogoutBackupOpen) return;
     setIsLogoutBackupOpen(true);
   };
 

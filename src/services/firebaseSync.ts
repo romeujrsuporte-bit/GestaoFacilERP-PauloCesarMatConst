@@ -1225,6 +1225,137 @@ export class FirebaseSyncService {
     };
   }
 
+  /**
+   * Inspeciona exclusivamente dados em memória e fila local (ZERO leituras/gravações no Firestore)
+   * para informar ao backup local o estado real da sincronização e pendências preservadas.
+   */
+  public static getLocalBackupSyncMetadata(localState?: DatabaseState): {
+    status: FirebaseSyncStatus['status'];
+    lastSyncAt: string | null;
+    lastKnownRemoteVersion: number | null;
+    lastErrorCode: SyncErrorCode | null;
+    lastError: string | null;
+    isOnline: boolean;
+    hasRemoteSnapshot: boolean;
+    syncInProgress: boolean;
+    hasScheduledDebounce: boolean;
+    registeredCompanyIds: Record<string, boolean> | null;
+    pendingCount: number;
+    failedCount: number;
+    pendingOperations: SyncOperationItem[];
+    hasUnsyncedLocalDiff: boolean;
+    unsyncedModules: string[];
+    hasPendingSync: boolean;
+    confirmedInCloud: boolean;
+  } {
+    this.loadQueueFromStorage();
+    this.refreshQueueCounters();
+
+    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+    const activeOpsById = new Map<string, SyncOperationItem>();
+    for (const item of this.queue) {
+      if (item.status === 'pending' || item.status === 'processing' || item.status === 'failed') {
+        activeOpsById.set(item.id, { ...item });
+      }
+    }
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const rawQueue = localStorage.getItem(SYNC_QUEUE_STORAGE_KEY);
+        if (rawQueue) {
+          const parsed = JSON.parse(rawQueue);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              if (
+                item &&
+                typeof item.id === 'string' &&
+                (item.status === 'pending' || item.status === 'processing' || item.status === 'failed') &&
+                !activeOpsById.has(item.id)
+              ) {
+                activeOpsById.set(item.id, { ...item });
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore storage parse error
+      }
+    }
+    const activeOps = Array.from(activeOpsById.values());
+    const pendingCount = activeOps.filter((i) => i.status === 'pending' || i.status === 'processing').length;
+    const failedCount = activeOps.filter((i) => i.status === 'failed').length;
+
+    const unsyncedModules: string[] = [];
+    const stateToInspect = localState || Database.getState();
+
+    if (this.lastRemoteStateSnapshot && stateToInspect && typeof stateToInspect === 'object') {
+      for (const key of VALID_ERP_SYNC_STATE_KEYS) {
+        if (EPHEMERAL_LOCAL_STATE_KEYS.has(key)) continue;
+        // auditLogs pode ter LOGOUT_EFETUADO ou auditoria local sem disparar escrita remota;
+        // comparamos módulos de negócio e demais coleções para detectar alterações reais não enviadas
+        const localVal = (stateToInspect as Record<string, any>)[key];
+        const remoteVal = this.lastRemoteStateSnapshot[key];
+        if (localVal === undefined && remoteVal === undefined) continue;
+        try {
+          const cleanLocal =
+            key === 'users' && Array.isArray(localVal)
+              ? stripLegacyPasswordsFromUsers(localVal).users
+              : localVal;
+          const cleanRemote =
+            key === 'users' && Array.isArray(remoteVal)
+              ? stripLegacyPasswordsFromUsers(remoteVal).users
+              : remoteVal;
+          const localStr = JSON.stringify(sanitizeForFirestore(cleanLocal ?? null));
+          const remoteStr = JSON.stringify(sanitizeForFirestore(cleanRemote ?? null));
+          if (localStr !== remoteStr) {
+            unsyncedModules.push(String(key));
+          }
+        } catch {
+          // ignora erro pontual de serialização na comparação heurística
+        }
+      }
+    }
+
+    const hasRemoteSnapshot = Boolean(this.lastRemoteStateSnapshot);
+    const hasUnsyncedLocalDiff = unsyncedModules.length > 0;
+    const hasScheduledDebounce = Boolean(this.syncDebounceTimer || this.pendingSyncRequested);
+    const hasPendingSync =
+      pendingCount > 0 ||
+      failedCount > 0 ||
+      hasUnsyncedLocalDiff ||
+      this.isSyncingInProgress ||
+      hasScheduledDebounce;
+    const confirmedInCloud =
+      hasRemoteSnapshot &&
+      isOnline &&
+      !hasPendingSync &&
+      this.status.status === 'connected';
+
+    const rootCompanyId = getSyncRootCompanyId();
+    const registeredCompanyIds = this.lastRemoteRegisteredCompanyIds
+      ? { ...this.lastRemoteRegisteredCompanyIds }
+      : buildRegisteredCompanyIds(stateToInspect?.companies, rootCompanyId);
+
+    return {
+      status: this.status.status,
+      lastSyncAt: this.status.lastSyncAt,
+      lastKnownRemoteVersion: this.lastKnownRemoteVersion,
+      lastErrorCode: this.status.lastErrorCode,
+      lastError: this.status.lastError,
+      isOnline,
+      hasRemoteSnapshot,
+      syncInProgress: this.isSyncingInProgress,
+      hasScheduledDebounce,
+      registeredCompanyIds,
+      pendingCount,
+      failedCount,
+      pendingOperations: activeOps,
+      hasUnsyncedLocalDiff,
+      unsyncedModules,
+      hasPendingSync,
+      confirmedInCloud,
+    };
+  }
+
   public static subscribe(listener: (status: FirebaseSyncStatus) => void): () => void {
     this.loadQueueFromStorage();
     this.listeners.push(listener);

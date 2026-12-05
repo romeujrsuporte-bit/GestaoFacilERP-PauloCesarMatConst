@@ -50,6 +50,8 @@ import {
   RefreshCw,
   Wrench,
   Link2,
+  CloudDownload,
+  Loader2,
 } from 'lucide-react';
 import {
   Database,
@@ -57,6 +59,10 @@ import {
   DEFAULT_ROLE_SUB_ITEMS,
   DEFAULT_ROLE_FINANCIAL_PERMISSIONS,
 } from '../../services/db';
+import {
+  BackupProgressState,
+  createRemoteDatabaseBackupZip,
+} from '../../services/firebaseBackup';
 import { Company, User, UserRole, SidebarMenuConfig } from '../../types';
 import { ThermalPrinterSettings } from './ThermalPrinterSettings';
 import { ProductLabelsView } from './ProductLabelsView';
@@ -418,6 +424,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [isResetting, setIsResetting] = useState(false);
   const [isRestoreJsonModalOpen, setIsRestoreJsonModalOpen] = useState(false);
+  const [isRemoteCloudBackupRunning, setIsRemoteCloudBackupRunning] = useState(false);
+  const [remoteCloudBackupProgress, setRemoteCloudBackupProgress] = useState<BackupProgressState | null>(null);
+  const [lastRemoteBackupInfo, setLastRemoteBackupInfo] = useState<string | null>(null);
 
   // Modal Empresa
   const [isCompanyModalOpen, setIsCompanyModalOpen] = useState(false);
@@ -1455,6 +1464,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
     URL.revokeObjectURL(url);
   };
 
+  // Backup Completo da Nuvem Sob Demanda (Exclusivo Admin / Master Admin — consulta direta ao Firestore)
+  const handleDownloadRemoteCloudBackup = async () => {
+    if (!isAdmin && !isMasterAdmin) {
+      toast.error(
+        'Apenas o Administrador Master ou Administrador autorizado pode executar o backup completo diretamente da nuvem.',
+        'Acesso Restrito'
+      );
+      return;
+    }
+    if (isRemoteCloudBackupRunning) return;
+
+    setIsRemoteCloudBackupRunning(true);
+    setRemoteCloudBackupProgress({
+      step: 'preparing',
+      stepLabel: 'Preparando backup da nuvem',
+      percent: 5,
+      detail: 'Conectando ao servidor Firebase Firestore...',
+    });
+
+    try {
+      const result = await createRemoteDatabaseBackupZip((prog) => {
+        setRemoteCloudBackupProgress(prog);
+      });
+      setLastRemoteBackupInfo(
+        `${result.fileName} • ${result.info.totalGeralRegistros} registro(s) • ${result.info.consultasFirestoreRealizadas.leituras} doc(s) lido(s) da nuvem em ${result.info.dataHoraBackup}`
+      );
+      toast.success(
+        `Backup completo da nuvem gerado (${result.fileName}) com ${result.info.totalGeralRegistros} registro(s).`,
+        'Backup da Nuvem Concluído'
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err || 'Erro ao gerar backup da nuvem.');
+      toast.error(msg, 'Falha no Backup da Nuvem');
+    } finally {
+      setIsRemoteCloudBackupRunning(false);
+      setRemoteCloudBackupProgress(null);
+    }
+  };
+
   // Restaurar Backup JSON
   const handleRestoreBackup = () => {
     if (!jsonBackupText.trim()) {
@@ -2266,6 +2314,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
               </div>
             )}
           </div>
+
+          {(isAdmin || isMasterAdmin) && (
+            <div className="p-4 bg-blue-50/70 border border-blue-200 rounded-xl space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <div>
+                  <h4 className="font-bold text-xs text-blue-950 uppercase flex items-center gap-1.5">
+                    <CloudDownload size={15} className="text-blue-700" />
+                    <span>Backup Completo da Nuvem (Firebase Firestore — Sob Demanda)</span>
+                  </h4>
+                  <p className="text-xs text-blue-900/80 mt-1">
+                    Consulta diretamente o servidor Firebase Firestore (somente leitura) para gerar uma cópia ZIP completa dos dados efetivamente salvos na nuvem. Este modo é exclusivo para administradores e não é executado automaticamente ao sair do sistema.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isRemoteCloudBackupRunning}
+                  onClick={handleDownloadRemoteCloudBackup}
+                  className="shrink-0 px-4 py-2.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white font-bold text-xs rounded-lg shadow-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  {isRemoteCloudBackupRunning ? (
+                    <>
+                      <Loader2 size={15} className="animate-spin" />
+                      <span>Baixando da Nuvem...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CloudDownload size={15} />
+                      <span>Baixar Backup da Nuvem (.zip)</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {isRemoteCloudBackupRunning && remoteCloudBackupProgress && (
+                <div className="space-y-1 pt-1">
+                  <div className="flex items-center justify-between text-[11px] text-blue-950 font-semibold">
+                    <span>{remoteCloudBackupProgress.stepLabel}</span>
+                    <span className="font-mono">{remoteCloudBackupProgress.percent}%</span>
+                  </div>
+                  <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-blue-600 transition-all duration-200"
+                      style={{ width: `${Math.max(4, Math.min(100, remoteCloudBackupProgress.percent))}%` }}
+                    />
+                  </div>
+                  {remoteCloudBackupProgress.detail && (
+                    <p className="text-[11px] text-blue-800/80 truncate">{remoteCloudBackupProgress.detail}</p>
+                  )}
+                </div>
+              )}
+
+              {lastRemoteBackupInfo && !isRemoteCloudBackupRunning && (
+                <p className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 font-medium">
+                  Último backup da nuvem nesta sessão: <span className="font-mono">{lastRemoteBackupInfo}</span>
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="space-y-2 pt-2 border-t border-slate-100">
             <label className="block text-xs font-bold text-slate-700">
