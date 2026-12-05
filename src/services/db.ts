@@ -3641,7 +3641,7 @@ export class Database {
 
       const isBalconista = role === 'balconista';
 
-      const perms: UserPermissions = {
+      const basePerms: UserPermissions = {
         canViewCosts: rawPerms.canViewCosts ?? (role === 'admin' || role === 'gerente' || role === 'financeiro'),
         canDeleteRecords: rawPerms.canDeleteRecords ?? (role === 'admin'),
         canCancelSales: rawPerms.canCancelSales ?? (role !== 'vendedor_externo'),
@@ -3691,11 +3691,18 @@ export class Database {
         ...(customerVouchersMigrated ? { customerVouchersMigrated: true } : {}),
       };
 
+      const perms = this.deriveOperationalCapabilitiesFromMenus(role, basePerms);
+
       if (
         rawPerms.canViewGrossProfit === undefined ||
         rawPerms.canViewNetProfit === undefined ||
         (!rawPerms.allowedMenuSections && u.login !== 'admin') ||
-        (isBalconista && rawPerms.allowedSubItems?.includes('dashboard'))
+        (isBalconista && rawPerms.allowedSubItems?.includes('dashboard')) ||
+        perms.canAccessPurchases !== rawPerms.canAccessPurchases ||
+        perms.canAccessProduction !== rawPerms.canAccessProduction ||
+        perms.canAccessFinancial !== rawPerms.canAccessFinancial ||
+        perms.canAdjustStock !== rawPerms.canAdjustStock ||
+        perms.canEditProducts !== rawPerms.canEditProducts
       ) {
         updated = true;
       }
@@ -5938,10 +5945,83 @@ export class Database {
     }
   }
 
+  public static deriveOperationalCapabilitiesFromMenus(
+    role: UserRole,
+    perms: UserPermissions
+  ): UserPermissions {
+    if (role === 'admin' || role === 'gerente') {
+      return perms;
+    }
+
+    const allowedSections = Array.isArray(perms.allowedMenuSections)
+      ? perms.allowedMenuSections
+      : DEFAULT_ROLE_MENU_SECTIONS[role] || [];
+    const allowedSubs = Array.isArray(perms.allowedSubItems)
+      ? perms.allowedSubItems
+      : DEFAULT_ROLE_SUB_ITEMS[role] || [];
+    const hasExplicitSubs = Array.isArray(perms.allowedSubItems);
+
+    const hasSub = (ids: string[]) => ids.some((id) => allowedSubs.includes(id));
+    const hasSec = (id: string) => allowedSections.includes(id);
+
+    const canAccessPurchases =
+      hasSub(['purchases', 'purchases_nfe']) || (!hasExplicitSubs && hasSec('compras'));
+    const canAccessProduction =
+      hasSub(['bom_composition', 'components_catalog', 'production_orders']) ||
+      (!hasExplicitSubs && hasSec('producao'));
+    const canAccessFinancial =
+      hasSub([
+        'cash_flow',
+        'accounts_receivable',
+        'accounts_payable',
+        'customer_vouchers',
+        'chart_of_accounts',
+        'dre_gerencial',
+        'cash_register',
+        'payment_methods',
+        'financial_accounts',
+        'payment_terms',
+        'financial_reports',
+      ]) || (!hasExplicitSubs && hasSec('financeiro'));
+    const canAdjustStock =
+      hasSub(['inventory', 'stock_transfers', 'stock_locations']) ||
+      (!hasExplicitSubs && hasSec('estoque'));
+    const canEditProducts =
+      role === 'balconista' ||
+      hasSub(['products', 'pricing_calculator', 'batch_pricing']) ||
+      Boolean(perms.canEditProducts);
+    const canCloseCashRegister =
+      role !== 'vendedor_externo' ||
+      hasSub(['cash_register', 'pos']) ||
+      Boolean(perms.canCloseCashRegister);
+
+    return {
+      ...perms,
+      canAccessPurchases,
+      canAccessProduction,
+      canAccessFinancial,
+      canAdjustStock,
+      canEditProducts,
+      canCloseCashRegister,
+      canManageUsers: false,
+    };
+  }
+
   public static isMenuSectionAllowedForCurrentUser(sectionId: string): boolean {
     const user = this.getCurrentUser();
     if (this.isAdmin(user)) return true;
-    if (sectionId === 'configuracoes' && !this.isGerente(user)) return false; // Configurações apenas para Admin e Gerente Geral
+    if (sectionId === 'configuracoes' && !this.isGerente(user)) {
+      const allowedSecs = Array.isArray(user.permissions.allowedMenuSections)
+        ? user.permissions.allowedMenuSections
+        : [];
+      const allowedSubs = Array.isArray(user.permissions.allowedSubItems)
+        ? user.permissions.allowedSubItems
+        : [];
+      return (
+        allowedSecs.includes('configuracoes') &&
+        (allowedSubs.includes('settings_preferences') || allowedSubs.includes('settings_printer'))
+      );
+    }
 
     if (Array.isArray(user.permissions.allowedMenuSections)) {
       return user.permissions.allowedMenuSections.includes(sectionId);
@@ -5999,18 +6079,23 @@ export class Database {
       return { success: false, error: 'Usuário não encontrado.' };
     }
 
-    targetUser.permissions = {
+    const mergedPermissions: UserPermissions = {
       ...targetUser.permissions,
       ...newPermissions,
       ...(targetUser.role === 'gerente' ? { gerenteSettingsMigrated: true } : {}),
     };
+    targetUser.permissions = this.deriveOperationalCapabilitiesFromMenus(
+      targetUser.role || 'balconista',
+      mergedPermissions
+    );
     targetUser.updatedAt = new Date().toISOString();
 
     this.addAuditLog(
       'PERMISSOES_CONFIGURADAS',
       'USUARIOS',
       targetUser.id,
-      `Permissões de menus e números da empresa atualizadas pelo administrador para o usuário ${targetUser.name} (@${targetUser.login})`
+      `Permissões de menus e números da empresa atualizadas pelo administrador para o usuário ${targetUser.name} (@${targetUser.login})`,
+      true
     );
 
     this.persist();

@@ -356,32 +356,54 @@ service cloud.firestore {
       sameOptionalField('registeredCompanyIds');
     }
 
-    // Permissões de gravação por módulo para o perfil Balconista (PDV Balcão / Pedidos / Devoluções / Produtos)
-    // (Bloqueado de alterar usuários, empresas, compras, produção, expedição, contas a pagar e contas bancárias)
+    // Permissões de gravação por módulo para o perfil Balconista de PDV
+    // Permite gravar em todos os módulos operacionais liberados pelo Administrador nas permissões do usuário
+    // (Bloqueado rigorosamente de alterar usuários, empresas/filiais, usuários excluídos, menus globais do sistema,
+    // limpeza de auditoria e registeredCompanyIds — exclusivos do Administrador)
     function canBalconistaUpdateState() {
       return incoming().state.diff(existing().state).affectedKeys().hasOnly([
-        'orders',
-        'customers',
-        'products',
-        'stockBalances',
-        'stockMovements',
-        'cashRegisters',
-        'accountsReceivable',
-        'salesReturns',
-        'auditLogs',
         'currentCompanyId',
         'currentUserId',
+        'stockLocations',
+        'products',
+        'components',
+        'stockBalances',
+        'stockMovements',
+        'customers',
+        'suppliers',
+        'orders',
+        'cashRegisters',
+        'accountsReceivable',
+        'accountsPayable',
+        'purchaseOrders',
+        'purchaseReceipts',
+        'productionOrders',
+        'transferOrders',
+        'inventoryCounts',
+        'auditLogs',
         'printerConfig',
         'hideOverdueAlert',
-        'deletedUserIds',
+        'stockControlConfig',
+        'paymentMethods',
+        'financialAccounts',
+        'paymentTermsList',
+        'deliveryRoutes',
+        'deliveryDrivers',
+        'deliveryVehicles',
+        'deliveryManifests',
+        'marketAreas',
+        'states',
+        'cities',
+        'neighborhoods',
         'companyStockTransfers',
+        'chartOfAccounts',
+        'nfeImportHistory',
+        'supplierProductMappings',
+        'salesReturns',
         'customerVouchers',
-        'deliveryManifests'
+        'deletedUserIds'
       ]) &&
       isImmutableOrEmptyInit('deletedUserIds') &&
-      isImmutableOrEmptyInit('companyStockTransfers') &&
-      isImmutableOrEmptyInit('customerVouchers') &&
-      isImmutableOrEmptyInit('deliveryManifests') &&
       sameOptionalField('registeredCompanyIds');
     }
 

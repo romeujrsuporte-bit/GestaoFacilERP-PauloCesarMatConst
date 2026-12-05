@@ -18,7 +18,7 @@ import {
   fetchFirestoreUserProfile,
 } from './firebase';
 import { Database, DatabaseState } from './db';
-import { UserRole } from '../types';
+import { UserPermissions, UserRole } from '../types';
 
 export type SyncOperationStatus = 'pending' | 'processing' | 'confirmed' | 'failed';
 export type SyncEntityType = 'order' | 'customer' | 'product' | 'stock' | 'financial' | 'general';
@@ -207,10 +207,68 @@ const BALCONISTA_WRITABLE_KEYS = new Set<keyof DatabaseState>([
   'cashRegisters',
   'accountsReceivable',
   'salesReturns',
+  'customerVouchers',
   'auditLogs',
   'printerConfig',
   'hideOverdueAlert',
 ]);
+
+const SUB_ITEM_TO_WRITABLE_STATE_KEYS: Record<string, (keyof DatabaseState)[]> = {
+  pos: ['orders', 'customers', 'products', 'stockBalances', 'stockMovements', 'cashRegisters', 'accountsReceivable', 'customerVouchers', 'salesReturns'],
+  orders: ['orders', 'customers', 'products', 'stockBalances', 'stockMovements', 'cashRegisters', 'accountsReceivable', 'customerVouchers', 'salesReturns'],
+  orders_quotes: ['orders', 'customers', 'products', 'stockBalances', 'stockMovements', 'cashRegisters', 'accountsReceivable', 'customerVouchers', 'salesReturns'],
+  orders_history: ['orders', 'customers', 'products', 'stockBalances', 'stockMovements', 'cashRegisters', 'accountsReceivable', 'customerVouchers', 'salesReturns'],
+  external_sales: ['orders', 'customers', 'products', 'stockBalances', 'stockMovements', 'accountsReceivable', 'customerVouchers', 'salesReturns'],
+  sales_returns: ['salesReturns', 'orders', 'customers', 'products', 'stockBalances', 'stockMovements', 'accountsReceivable', 'customerVouchers', 'cashRegisters'],
+  products: ['products', 'components', 'stockBalances', 'stockMovements', 'stockLocations', 'supplierProductMappings'],
+  customers: ['customers', 'accountsReceivable', 'customerVouchers', 'deliveryRoutes', 'marketAreas', 'states', 'cities', 'neighborhoods'],
+  suppliers: ['suppliers', 'supplierProductMappings'],
+  stock_locations: ['stockLocations', 'stockBalances', 'stockMovements', 'transferOrders', 'companyStockTransfers', 'inventoryCounts'],
+  purchases: ['purchaseOrders', 'purchaseReceipts', 'suppliers', 'products', 'components', 'stockBalances', 'stockMovements', 'accountsPayable', 'nfeImportHistory', 'supplierProductMappings'],
+  purchases_nfe: ['purchaseOrders', 'purchaseReceipts', 'suppliers', 'products', 'components', 'stockBalances', 'stockMovements', 'accountsPayable', 'nfeImportHistory', 'supplierProductMappings'],
+  stock_transfers: ['transferOrders', 'companyStockTransfers', 'stockLocations', 'stockBalances', 'stockMovements', 'products'],
+  inventory: ['inventoryCounts', 'stockLocations', 'stockBalances', 'stockMovements', 'products'],
+  stock_movements: ['stockMovements', 'stockBalances', 'stockLocations'],
+  bom_composition: ['products', 'components'],
+  components_catalog: ['components', 'products'],
+  production_orders: ['productionOrders', 'products', 'components', 'stockBalances', 'stockMovements'],
+  delivery_manifests: ['deliveryManifests', 'orders', 'deliveryRoutes', 'deliveryDrivers', 'deliveryVehicles'],
+  delivery_routes: ['deliveryRoutes', 'customers', 'neighborhoods', 'cities'],
+  delivery_drivers: ['deliveryDrivers'],
+  delivery_vehicles: ['deliveryVehicles'],
+  delivery_market_areas: ['marketAreas'],
+  delivery_neighborhoods: ['neighborhoods', 'cities', 'states', 'deliveryRoutes'],
+  delivery_cities: ['cities', 'states', 'marketAreas', 'deliveryRoutes'],
+  delivery_states: ['states'],
+  pricing_calculator: ['products', 'components'],
+  batch_pricing: ['products', 'components'],
+  cash_flow: ['cashRegisters', 'accountsReceivable', 'accountsPayable', 'financialAccounts', 'chartOfAccounts'],
+  accounts_receivable: ['accountsReceivable', 'orders', 'customers', 'cashRegisters', 'financialAccounts', 'customerVouchers'],
+  accounts_payable: ['accountsPayable', 'suppliers', 'cashRegisters', 'financialAccounts', 'purchaseOrders'],
+  customer_vouchers: ['customerVouchers', 'customers', 'accountsReceivable', 'cashRegisters', 'financialAccounts'],
+  chart_of_accounts: ['chartOfAccounts'],
+  cash_register: ['cashRegisters', 'financialAccounts', 'orders', 'accountsReceivable', 'accountsPayable'],
+  payment_methods: ['paymentMethods'],
+  financial_accounts: ['financialAccounts'],
+  payment_terms: ['paymentTermsList'],
+  excel_tools: ['products', 'components', 'customers', 'suppliers', 'stockBalances', 'stockMovements', 'orders'],
+  settings_preferences: ['hideOverdueAlert', 'stockControlConfig'],
+  settings_printer: ['printerConfig'],
+  settings_labels: ['printerConfig'],
+};
+
+const MENU_SECTION_TO_WRITABLE_STATE_KEYS: Record<string, (keyof DatabaseState)[]> = {
+  vendas: ['orders', 'customers', 'products', 'stockBalances', 'stockMovements', 'cashRegisters', 'accountsReceivable', 'customerVouchers', 'salesReturns'],
+  cadastros: ['products', 'components', 'customers', 'suppliers', 'stockLocations', 'stockBalances', 'stockMovements', 'supplierProductMappings'],
+  compras: ['purchaseOrders', 'purchaseReceipts', 'suppliers', 'products', 'components', 'stockBalances', 'stockMovements', 'accountsPayable', 'nfeImportHistory', 'supplierProductMappings'],
+  estoque: ['stockLocations', 'stockBalances', 'stockMovements', 'transferOrders', 'companyStockTransfers', 'inventoryCounts', 'products'],
+  producao: ['productionOrders', 'products', 'components', 'stockBalances', 'stockMovements'],
+  expedicao: ['deliveryManifests', 'deliveryRoutes', 'deliveryDrivers', 'deliveryVehicles', 'marketAreas', 'states', 'cities', 'neighborhoods', 'orders'],
+  precificacao: ['products', 'components'],
+  financeiro: ['cashRegisters', 'accountsReceivable', 'accountsPayable', 'customerVouchers', 'chartOfAccounts', 'paymentMethods', 'financialAccounts', 'paymentTermsList'],
+  importacao: ['products', 'components', 'customers', 'suppliers', 'stockBalances', 'stockMovements', 'orders'],
+  configuracoes: ['printerConfig', 'hideOverdueAlert', 'stockControlConfig'],
+};
 
 const VENDEDOR_EXTERNO_WRITABLE_KEYS = new Set<keyof DatabaseState>([
   'orders',
@@ -224,10 +282,11 @@ const VENDEDOR_EXTERNO_WRITABLE_KEYS = new Set<keyof DatabaseState>([
   'hideOverdueAlert',
 ]);
 
-function getWritableKeysForRole(
+export function getWritableKeysForRole(
   role: UserRole | undefined,
   _actorCompanyId: string | undefined,
-  _rootCompanyId: string
+  _rootCompanyId: string,
+  actorPermissions?: Partial<UserPermissions> | null
 ): Set<keyof DatabaseState> {
   if (role === 'gerente') {
     return new Set(GERENTE_WRITABLE_KEYS);
@@ -238,7 +297,48 @@ function getWritableKeysForRole(
   if (role === 'vendedor_externo') {
     return new Set(VENDEDOR_EXTERNO_WRITABLE_KEYS);
   }
-  return new Set(BALCONISTA_WRITABLE_KEYS);
+
+  // Para Balconista de PDV, parte do conjunto padrão de PDV/Produtos e adiciona
+  // automaticamente todas as chaves operacionais correspondentes aos menus/submenus
+  // liberados pelo Administrador no cadastro do usuário — sempre restrito ao
+  // conjunto operacional (GERENTE_WRITABLE_KEYS), nunca liberando chaves de Admin
+  // (companies, users, deletedUserIds, sidebarMenuConfig, auditLogsClearedAt).
+  const keys = new Set<keyof DatabaseState>(BALCONISTA_WRITABLE_KEYS);
+  const addOperationalKeys = (list: (keyof DatabaseState)[] | undefined) => {
+    if (!list) return;
+    for (const key of list) {
+      if (GERENTE_WRITABLE_KEYS.has(key)) {
+        keys.add(key);
+      }
+    }
+  };
+
+  if (actorPermissions) {
+    if (Array.isArray(actorPermissions.allowedSubItems)) {
+      for (const subId of actorPermissions.allowedSubItems) {
+        addOperationalKeys(SUB_ITEM_TO_WRITABLE_STATE_KEYS[subId]);
+      }
+    } else if (Array.isArray(actorPermissions.allowedMenuSections)) {
+      for (const secId of actorPermissions.allowedMenuSections) {
+        addOperationalKeys(MENU_SECTION_TO_WRITABLE_STATE_KEYS[secId]);
+      }
+    }
+
+    if (actorPermissions.canAccessPurchases) {
+      addOperationalKeys(MENU_SECTION_TO_WRITABLE_STATE_KEYS.compras);
+    }
+    if (actorPermissions.canAccessProduction) {
+      addOperationalKeys(MENU_SECTION_TO_WRITABLE_STATE_KEYS.producao);
+    }
+    if (actorPermissions.canAdjustStock) {
+      addOperationalKeys(MENU_SECTION_TO_WRITABLE_STATE_KEYS.estoque);
+    }
+    if (actorPermissions.canAccessFinancial && !Array.isArray(actorPermissions.allowedSubItems)) {
+      addOperationalKeys(MENU_SECTION_TO_WRITABLE_STATE_KEYS.financeiro);
+    }
+  }
+
+  return keys;
 }
 
 /**
@@ -501,6 +601,7 @@ export function prepareErpSyncPayload(params: {
   overwriteAll?: boolean;
   actorRole?: UserRole;
   actorCompanyId?: string;
+  actorPermissions?: Partial<UserPermissions> | null;
   lastRemoteStateSnapshot?: Record<string, any> | null;
   lastRemoteUsersSnapshot: DatabaseState['users'] | null;
   lastRemoteRegisteredCompanyIds: Record<string, boolean> | null;
@@ -522,6 +623,7 @@ export function prepareErpSyncPayload(params: {
     overwriteAll = false,
     actorRole,
     actorCompanyId,
+    actorPermissions,
     lastRemoteStateSnapshot,
     lastRemoteUsersSnapshot,
     lastRemoteRegisteredCompanyIds,
@@ -614,7 +716,7 @@ export function prepareErpSyncPayload(params: {
     // preservando integralmente no servidor users, companies protegidas,
     // deletedUserIds, sidebarMenuConfig, auditLogsClearedAt e registeredCompanyIds.
     isPartialState = true;
-    const writableKeys = getWritableKeysForRole(actorRole, actorCompanyId, companyId);
+    const writableKeys = getWritableKeysForRole(actorRole, actorCompanyId, companyId, actorPermissions);
     const partialWritableState: Record<string, any> = {};
     let anyWritableDiff = false;
 
@@ -1057,6 +1159,7 @@ export class FirebaseSyncService {
     hasFirestoreProfile: boolean;
     role: UserRole;
     companyId: string;
+    permissions?: UserPermissions;
   }> {
     const fbUser = auth.currentUser;
     const fbEmail = (fbUser?.email || '').trim().toLowerCase();
@@ -1096,6 +1199,7 @@ export class FirebaseSyncService {
       hasFirestoreProfile,
       role,
       companyId,
+      permissions: matchedLocalUser?.permissions,
     };
   }
 
@@ -1713,6 +1817,7 @@ export class FirebaseSyncService {
             overwriteAll: false,
             actorRole: actorContext.role,
             actorCompanyId: actorContext.companyId,
+            actorPermissions: actorContext.permissions,
             lastRemoteStateSnapshot: this.lastRemoteStateSnapshot,
             lastRemoteUsersSnapshot: this.lastRemoteUsersSnapshot,
             lastRemoteRegisteredCompanyIds: this.lastRemoteRegisteredCompanyIds,
@@ -1941,6 +2046,15 @@ export class FirebaseSyncService {
               }
             }
 
+            const fbEmailLower = (currentUser.email || '').trim().toLowerCase();
+            const latestServerActor = (cleanServerUsers || []).find(
+              (u) =>
+                (currentUser.uid && u.firebaseUid === currentUser.uid) ||
+                (fbEmailLower && (u.email || '').trim().toLowerCase() === fbEmailLower)
+            );
+            const effectiveActorPermissions =
+              latestServerActor?.permissions || actorContext.permissions;
+
             let prepared = prepareErpSyncPayload({
               rawState: candidateState,
               companyId,
@@ -1949,6 +2063,7 @@ export class FirebaseSyncService {
               overwriteAll: false,
               actorRole: actorContext.role,
               actorCompanyId: actorContext.companyId,
+              actorPermissions: effectiveActorPermissions,
               lastRemoteStateSnapshot: cleanServerState,
               lastRemoteUsersSnapshot: cleanServerState ? cleanServerUsers : this.lastRemoteUsersSnapshot,
               lastRemoteRegisteredCompanyIds: serverRegistered,
@@ -1984,6 +2099,7 @@ export class FirebaseSyncService {
                 overwriteAll: false,
                 actorRole: actorContext.role,
                 actorCompanyId: actorContext.companyId,
+                actorPermissions: effectiveActorPermissions,
                 lastRemoteStateSnapshot: cleanServerState,
                 lastRemoteUsersSnapshot: cleanServerState ? cleanServerUsers : this.lastRemoteUsersSnapshot,
                 lastRemoteRegisteredCompanyIds: serverRegistered,

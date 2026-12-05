@@ -1110,7 +1110,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           status: effectiveStatus,
           firebaseUid: knownExistingUid || existingWithoutPass.firebaseUid,
           updatedAt: nowIso,
-          permissions: {
+          permissions: Database.deriveOperationalCapabilitiesFromMenus(effectiveRole, {
             ...permissions,
             maxDiscountPercent: maxDisc,
             canAlterPosUnitPrice: effectiveRole === 'balconista' ? userCanAlterPosUnitPrice : false,
@@ -1123,7 +1123,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
             allowedMenuSections: baseMenuSections,
             allowedSubItems: baseAllowedSubs,
             ...(effectiveRole === 'gerente' ? { gerenteSettingsMigrated: true } : {}),
-          },
+          }),
         };
 
         if (isTargetProtectedAdmin && !updatedObj.firebaseUid && auth.currentUser?.uid) {
