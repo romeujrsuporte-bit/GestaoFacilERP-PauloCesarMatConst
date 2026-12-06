@@ -867,11 +867,22 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
   const [globalAdjustmentMode, setGlobalAdjustmentMode] = useState<'desconto' | 'acrescimo'>('desconto');
   const [discountType, setDiscountType] = useState<'percent' | 'value'>('percent');
   const [discountInput, setDiscountInput] = useState<string>('');
+  const [isEditingOrderTotal, setIsEditingOrderTotal] = useState<boolean>(false);
+  const [customTotalInput, setCustomTotalInput] = useState<string>('');
+
+  const parseBrNumber = (raw: string): number => {
+    const cleaned = raw.trim().replace(/\s+/g, '');
+    if (!cleaned) return NaN;
+    if (cleaned.includes(',')) {
+      return parseFloat(cleaned.replace(/\./g, '').replace(',', '.'));
+    }
+    return parseFloat(cleaned);
+  };
 
   // Cálculos do Carrinho
-  const cartSubtotal = cart.reduce((s, i) => s + i.totalPrice, 0);
+  const cartSubtotal = Math.round(cart.reduce((s, i) => s + i.totalPrice, 0) * 100) / 100;
   const totalCartUnits = Math.round(cart.reduce((s, i) => s + i.quantity, 0) * 1000) / 1000;
-  const parsedGlobalAdjustmentNum = Math.max(0, parseFloat(discountInput.replace(',', '.')) || 0);
+  const parsedGlobalAdjustmentNum = Math.max(0, parseBrNumber(discountInput) || 0);
   const maxAllowedDiscountPercent = currentUser.permissions.maxDiscountPercent;
 
   let globalDiscountVal = 0;
@@ -880,20 +891,91 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
   if (globalAdjustmentMode === 'desconto') {
     if (discountType === 'percent') {
       const safePercent = Math.min(maxAllowedDiscountPercent, parsedGlobalAdjustmentNum);
-      globalDiscountVal = (cartSubtotal * safePercent) / 100;
+      globalDiscountVal = Math.round(((cartSubtotal * safePercent) / 100) * 100) / 100;
     } else {
-      const maxVal = (cartSubtotal * maxAllowedDiscountPercent) / 100;
-      globalDiscountVal = Math.min(cartSubtotal, Math.min(maxVal, parsedGlobalAdjustmentNum));
+      const maxVal = Math.round(((cartSubtotal * maxAllowedDiscountPercent) / 100) * 100) / 100;
+      globalDiscountVal = Math.round(Math.min(cartSubtotal, Math.min(maxVal, parsedGlobalAdjustmentNum)) * 100) / 100;
     }
   } else {
     if (discountType === 'percent') {
-      globalAdditionVal = (cartSubtotal * parsedGlobalAdjustmentNum) / 100;
+      globalAdditionVal = Math.round(((cartSubtotal * parsedGlobalAdjustmentNum) / 100) * 100) / 100;
     } else {
-      globalAdditionVal = parsedGlobalAdjustmentNum;
+      globalAdditionVal = Math.round(parsedGlobalAdjustmentNum * 100) / 100;
     }
   }
 
-  const cartTotal = Math.max(0, cartSubtotal + globalAdditionVal - globalDiscountVal);
+  const cartTotal = Math.max(0, Math.round((cartSubtotal + globalAdditionVal - globalDiscountVal) * 100) / 100);
+  const minAllowedOrderTotal = Math.max(
+    0,
+    Math.round((cartSubtotal - (cartSubtotal * maxAllowedDiscountPercent) / 100) * 100) / 100
+  );
+
+  useEffect(() => {
+    if (cart.length === 0 || isBonusMode) {
+      setIsEditingOrderTotal(false);
+      setCustomTotalInput('');
+    }
+  }, [cart.length, isBonusMode]);
+
+  const handleOpenEditOrderTotal = () => {
+    if (isBonusMode || cartSubtotal <= 0) return;
+    setCustomTotalInput(cartTotal.toFixed(2).replace('.', ','));
+    setIsEditingOrderTotal(true);
+  };
+
+  const handleApplyCustomOrderTotal = () => {
+    if (isBonusMode || cartSubtotal <= 0) return;
+    const parsedTarget = parseBrNumber(customTotalInput);
+    if (!Number.isFinite(parsedTarget) || parsedTarget < 0) {
+      toast.warning('Informe um valor total válido (maior ou igual a R$ 0,00).', 'Valor Inválido');
+      return;
+    }
+
+    const targetTotal = Math.round(parsedTarget * 100) / 100;
+
+    if (Math.abs(targetTotal - cartSubtotal) < 0.005) {
+      setDiscountInput('');
+      setIsEditingOrderTotal(false);
+      toast.info(`Total restaurado para o subtotal (${formatCurrency(cartSubtotal)}).`, 'Total Atualizado');
+      return;
+    }
+
+    if (targetTotal < cartSubtotal) {
+      const desiredDiscount = Math.round((cartSubtotal - targetTotal) * 100) / 100;
+      const maxDiscountVal = Math.round(((cartSubtotal * maxAllowedDiscountPercent) / 100) * 100) / 100;
+      const appliedDiscount = Math.min(cartSubtotal, Math.min(maxDiscountVal, desiredDiscount));
+      const finalTotal = Math.max(0, Math.round((cartSubtotal - appliedDiscount) * 100) / 100);
+
+      setGlobalAdjustmentMode('desconto');
+      setDiscountType('value');
+      setDiscountInput(appliedDiscount > 0 ? appliedDiscount.toFixed(2).replace('.', ',') : '');
+      setIsEditingOrderTotal(false);
+
+      if (desiredDiscount > maxDiscountVal + 0.005) {
+        toast.warning(
+          `Seu limite máximo de desconto é ${maxAllowedDiscountPercent}%. Total ajustado para o mínimo permitido (${formatCurrency(finalTotal)}).`,
+          'Limite de Desconto'
+        );
+      } else {
+        toast.success(
+          `Total do pedido alterado para ${formatCurrency(finalTotal)} (desconto de ${formatCurrency(appliedDiscount)}).`,
+          'Total Atualizado'
+        );
+      }
+      return;
+    }
+
+    // targetTotal > cartSubtotal -> aplica Acréscimo Geral em R$
+    const desiredAddition = Math.round((targetTotal - cartSubtotal) * 100) / 100;
+    setGlobalAdjustmentMode('acrescimo');
+    setDiscountType('value');
+    setDiscountInput(desiredAddition.toFixed(2).replace('.', ','));
+    setIsEditingOrderTotal(false);
+    toast.success(
+      `Total do pedido alterado para ${formatCurrency(targetTotal)} (acréscimo de ${formatCurrency(desiredAddition)}).`,
+      'Total Atualizado'
+    );
+  };
 
   // ----------------------------------------------------
   // MODAIS & FINALIZAÇÃO
@@ -1303,6 +1385,8 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
       setCart([]);
       setOrderKind('venda_normal');
       setDiscountInput('');
+      setIsEditingOrderTotal(false);
+      setCustomTotalInput('');
       setNotes('');
       setSelectedCustomerId('');
       setPaymentMethod('');
@@ -2423,47 +2507,68 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
                       </div>
                     )}
 
-                    {/* Desconto ou Acréscimo Geral */}
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-xs font-semibold text-slate-600">Ajuste Geral (Opcional):</span>
-                        <div className="flex gap-1 text-xs font-bold">
-                          <button
-                            type="button"
-                            onClick={() => setGlobalAdjustmentMode('desconto')}
-                            className={`px-2 py-0.5 rounded cursor-pointer ${
-                              globalAdjustmentMode === 'desconto' ? 'bg-amber-100 text-amber-900' : 'text-slate-500'
-                            }`}
-                          >
-                            Desconto
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setGlobalAdjustmentMode('acrescimo')}
-                            className={`px-2 py-0.5 rounded cursor-pointer ${
-                              globalAdjustmentMode === 'acrescimo' ? 'bg-blue-100 text-blue-900' : 'text-slate-500'
-                            }`}
-                          >
-                            Acréscimo
-                          </button>
-                        </div>
+                    {/* Desconto ou Acréscimo Geral (Ampliado para uso no celular) */}
+                    <div className="pt-1 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-sm font-extrabold text-slate-800">
+                          Ajuste Geral (Opcional):
+                        </label>
+                        {globalAdjustmentMode === 'desconto' && (
+                          <span className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-lg">
+                            Máx: {maxAllowedDiscountPercent}%
+                          </span>
+                        )}
                       </div>
 
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          value={discountInput}
-                          onChange={(e) => setDiscountInput(e.target.value.replace(/[^0-9.,]/g, ''))}
-                          placeholder={discountType === 'percent' ? '0' : '0,00'}
-                          className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold text-right"
-                        />
-                        <div className="flex bg-slate-100 rounded-xl p-0.5 border border-slate-200">
+                      {/* Botões grandes Desconto / Acréscimo */}
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setGlobalAdjustmentMode('desconto')}
+                          className={`min-h-[46px] px-3 py-2.5 rounded-xl text-base font-extrabold border-2 transition-all cursor-pointer ${
+                            globalAdjustmentMode === 'desconto'
+                              ? 'bg-amber-100 text-amber-950 border-amber-400 shadow-xs'
+                              : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          Desconto
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setGlobalAdjustmentMode('acrescimo')}
+                          className={`min-h-[46px] px-3 py-2.5 rounded-xl text-base font-extrabold border-2 transition-all cursor-pointer ${
+                            globalAdjustmentMode === 'acrescimo'
+                              ? 'bg-blue-100 text-blue-950 border-blue-400 shadow-xs'
+                              : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          Acréscimo
+                        </button>
+                      </div>
+
+                      {/* Campo de valor ampliado + Botões % e R$ ampliados */}
+                      <div className="flex items-stretch gap-2">
+                        <div className="relative flex-1 min-w-0">
+                          <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-base font-extrabold text-slate-400">
+                            {discountType === 'percent' ? '%' : 'R$'}
+                          </span>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={discountInput}
+                            onChange={(e) => setDiscountInput(e.target.value.replace(/[^0-9.,]/g, ''))}
+                            placeholder={discountType === 'percent' ? '0' : '0,00'}
+                            className="w-full min-h-[54px] bg-slate-50 border-2 border-slate-300 focus:border-blue-500 focus:bg-white rounded-xl pl-11 pr-4 py-3 text-xl font-black font-mono text-slate-900 text-right outline-hidden"
+                          />
+                        </div>
+                        <div className="flex bg-slate-100 rounded-xl p-1 border-2 border-slate-200 shrink-0 gap-1">
                           <button
                             type="button"
                             onClick={() => setDiscountType('percent')}
-                            className={`px-2.5 py-1 text-xs font-bold rounded-lg cursor-pointer ${
-                              discountType === 'percent' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'
+                            className={`min-w-[54px] min-h-[44px] px-4 py-2 text-lg font-black rounded-lg cursor-pointer transition-all ${
+                              discountType === 'percent'
+                                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200'
+                                : 'text-slate-500 hover:text-slate-700'
                             }`}
                           >
                             %
@@ -2471,14 +2576,41 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
                           <button
                             type="button"
                             onClick={() => setDiscountType('value')}
-                            className={`px-2.5 py-1 text-xs font-bold rounded-lg cursor-pointer ${
-                              discountType === 'value' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'
+                            className={`min-w-[58px] min-h-[44px] px-4 py-2 text-lg font-black rounded-lg cursor-pointer transition-all ${
+                              discountType === 'value'
+                                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200'
+                                : 'text-slate-500 hover:text-slate-700'
                             }`}
                           >
                             R$
                           </button>
                         </div>
                       </div>
+
+                      {(globalDiscountVal > 0 || globalAdditionVal > 0 || discountInput.trim() !== '') && (
+                        <div className="flex items-center justify-between gap-2 text-xs font-bold px-1">
+                          {globalAdjustmentMode === 'desconto' && globalDiscountVal > 0 ? (
+                            <span className="text-amber-800">
+                              Desconto aplicado: -{formatCurrency(globalDiscountVal)} (
+                              {cartSubtotal > 0 ? ((globalDiscountVal / cartSubtotal) * 100).toFixed(1) : '0.0'}%)
+                            </span>
+                          ) : globalAdjustmentMode === 'acrescimo' && globalAdditionVal > 0 ? (
+                            <span className="text-blue-800">
+                              Acréscimo aplicado: +{formatCurrency(globalAdditionVal)} (
+                              {cartSubtotal > 0 ? ((globalAdditionVal / cartSubtotal) * 100).toFixed(1) : '0.0'}%)
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">Sem ajuste aplicado</span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setDiscountInput('')}
+                            className="text-rose-600 hover:text-rose-800 underline cursor-pointer shrink-0"
+                          >
+                            Limpar
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </>
                 )}
@@ -2523,13 +2655,116 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
                       <span className="font-mono font-bold">+{formatCurrency(globalAdditionVal)}</span>
                     </div>
                   )}
-                  <div className="flex justify-between items-baseline pt-2 border-t border-slate-100">
-                    <span className="text-base font-bold text-slate-900">
-                      {isBonusMode ? 'Total a Cobrar:' : 'Total do Pedido:'}
-                    </span>
-                    <span className={`text-2xl font-black font-mono ${isBonusMode ? 'text-sky-700' : 'text-emerald-700'}`}>
-                      {formatCurrency(isBonusMode ? 0 : cartTotal)}
-                    </span>
+                  <div className="pt-2.5 border-t border-slate-100 space-y-2.5">
+                    <div className="flex justify-between items-center gap-2">
+                      <span className="text-base font-extrabold text-slate-900">
+                        {isBonusMode ? 'Total a Cobrar:' : 'Total do Pedido:'}
+                      </span>
+                      <span className={`text-2xl font-black font-mono ${isBonusMode ? 'text-sky-700' : 'text-emerald-700'}`}>
+                        {formatCurrency(isBonusMode ? 0 : cartTotal)}
+                      </span>
+                    </div>
+
+                    {!isBonusMode && cartSubtotal > 0 && !isEditingOrderTotal && (
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={handleOpenEditOrderTotal}
+                          className="min-h-[42px] px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-sm font-extrabold inline-flex items-center gap-1.5 cursor-pointer active:scale-98 transition-all"
+                        >
+                          <Pencil size={15} />
+                          <span>Alterar Valor Total</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {!isBonusMode && isEditingOrderTotal && (
+                      <div className="bg-emerald-50/70 border-2 border-emerald-300 rounded-xl p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-sm font-extrabold text-emerald-950">
+                            Novo Valor Total do Pedido:
+                          </label>
+                          <span className="text-xs font-bold text-slate-600 font-mono">
+                            Subtotal: {formatCurrency(cartSubtotal)}
+                          </span>
+                        </div>
+
+                        <div className="relative">
+                          <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-lg font-black text-emerald-700">
+                            R$
+                          </span>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            autoFocus
+                            value={customTotalInput}
+                            onChange={(e) => setCustomTotalInput(e.target.value.replace(/[^0-9.,]/g, ''))}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleApplyCustomOrderTotal();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setIsEditingOrderTotal(false);
+                              }
+                            }}
+                            placeholder={cartTotal.toFixed(2).replace('.', ',')}
+                            className="w-full min-h-[54px] bg-white border-2 border-emerald-400 focus:border-emerald-600 rounded-xl pl-12 pr-4 py-3 text-2xl font-black font-mono text-emerald-900 text-right outline-hidden"
+                          />
+                        </div>
+
+                        {(() => {
+                          const previewVal = parseBrNumber(customTotalInput);
+                          if (!Number.isFinite(previewVal) || previewVal < 0) return null;
+                          const roundedPreview = Math.round(previewVal * 100) / 100;
+                          const diff = Math.round((roundedPreview - cartSubtotal) * 100) / 100;
+                          if (Math.abs(diff) < 0.005) {
+                            return (
+                              <p className="text-xs font-bold text-slate-600">
+                                Igual ao subtotal (sem desconto ou acréscimo).
+                              </p>
+                            );
+                          }
+                          if (diff < 0) {
+                            const discAbs = Math.abs(diff);
+                            const discPct = cartSubtotal > 0 ? (discAbs / cartSubtotal) * 100 : 0;
+                            const exceedsLimit = roundedPreview < minAllowedOrderTotal - 0.005;
+                            return (
+                              <p className={`text-xs font-bold ${exceedsLimit ? 'text-rose-700' : 'text-amber-800'}`}>
+                                {exceedsLimit
+                                  ? `Limite de desconto (${maxAllowedDiscountPercent}%): mínimo permitido ${formatCurrency(minAllowedOrderTotal)}.`
+                                  : `Aplicará desconto de -${formatCurrency(discAbs)} (${discPct.toFixed(1)}%).`}
+                              </p>
+                            );
+                          }
+                          const addPct = cartSubtotal > 0 ? (diff / cartSubtotal) * 100 : 0;
+                          return (
+                            <p className="text-xs font-bold text-blue-800">
+                              Aplicará acréscimo de +{formatCurrency(diff)} (+{addPct.toFixed(1)}%).
+                            </p>
+                          );
+                        })()}
+
+                        <div className="grid grid-cols-2 gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setIsEditingOrderTotal(false)}
+                            className="min-h-[46px] px-3 py-2.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-sm font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <X size={16} />
+                            <span>Cancelar</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleApplyCustomOrderTotal}
+                            className="min-h-[46px] px-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Check size={16} />
+                            <span>Aplicar Total</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 
