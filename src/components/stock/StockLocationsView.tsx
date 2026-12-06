@@ -32,6 +32,23 @@ import { StockEngine } from '../../services/stockEngine';
 import { formatCurrency, formatQuantity } from '../../services/pricingEngine';
 import { getStockMovementTypeLabel } from '../../utils/orderUtils';
 import { toast } from '../../services/toast';
+import { compareSortText } from '../common/SortableHeader';
+
+const normalizeStockSearch = (value: unknown): string =>
+  String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+
+const parseIsoTimestamp = (value?: string): number => {
+  if (!value) return 0;
+  const ts = Date.parse(value);
+  return Number.isNaN(ts) ? 0 : ts;
+};
+
+const isProductActive = (p: Product): boolean =>
+  String(p.status || 'ativo').trim().toLowerCase() !== 'inativo';
 
 export const StockLocationsView: React.FC<{
   initialSubTab?: 'locais' | 'transferencias' | 'inventario' | 'movimentacoes';
@@ -91,8 +108,19 @@ export const StockLocationsView: React.FC<{
   const [inventoryCounts, setInventoryCounts] = useState<{ [productId: string]: string }>({});
   const [inventoryReasons, setInventoryReasons] = useState<{ [productId: string]: string }>({});
   const [inventorySearchTerm, setInventorySearchTerm] = useState<string>('');
+  const [inventorySortMode, setInventorySortMode] = useState<'recentes' | 'codigo_desc' | 'descricao_asc' | 'saldo_asc' | 'saldo_desc'>('recentes');
+  const [showInactiveInInventory, setShowInactiveInInventory] = useState<boolean>(false);
   const [showInventoryConfirmModal, setShowInventoryConfirmModal] = useState<boolean>(false);
   const [isApplyingInventory, setIsApplyingInventory] = useState<boolean>(false);
+
+  // Sincroniza empresa do inventário quando o usuário troca a empresa ativa no cabeçalho superior
+  useEffect(() => {
+    if (currentCompany?.id) {
+      setInventoryCompanyId(currentCompany.id);
+      setInventoryCounts({});
+      setInventoryReasons({});
+    }
+  }, [currentCompany?.id]);
 
   // Estados de Movimentações / Extrato de Estoque
   const [movCompanyFilter, setMovCompanyFilter] = useState<string>(initialCompanyFilter || 'todos');
@@ -175,6 +203,19 @@ export const StockLocationsView: React.FC<{
   const inventoryLocations = dbState.stockLocations.filter(
     (l) => l.companyId === inventoryCompanyId && l.status === 'ativo'
   );
+
+  // Produtos ordenados pelos mais recentes / maior código para aparecerem no topo dos seletores e inventário
+  const recentSortedProducts = useMemo(() => {
+    return [...dbState.products].sort((a, b) => {
+      const createdDiff = parseIsoTimestamp(b.createdAt) - parseIsoTimestamp(a.createdAt);
+      if (createdDiff !== 0) return createdDiff;
+      return (
+        compareSortText(a.code, b.code, 'desc') ||
+        compareSortText(a.description, b.description, 'asc') ||
+        compareSortText(a.id, b.id, 'desc')
+      );
+    });
+  }, [dbState.products]);
 
   // Salvar Local de Estoque
   const handleSaveLocation = (e: React.FormEvent) => {
@@ -927,7 +968,15 @@ export const StockLocationsView: React.FC<{
             <span className="font-semibold text-slate-600">Empresa:</span>
             <select
               value={selectedCompanyFilter}
-              onChange={(e) => setSelectedCompanyFilter(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setSelectedCompanyFilter(nextVal);
+                if (nextVal !== 'todos') {
+                  setInventoryCompanyId(nextVal);
+                  setInventoryCounts({});
+                  setInventoryReasons({});
+                }
+              }}
               className="bg-transparent font-bold text-slate-800 text-xs border-none focus:outline-hidden cursor-pointer"
             >
               <option value="todos">Todas as Empresas ({companies.length})</option>
@@ -1199,7 +1248,7 @@ export const StockLocationsView: React.FC<{
                 className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold"
               >
                 <option value="">Selecione o produto...</option>
-                {dbState.products.map((p) => {
+                {recentSortedProducts.map((p) => {
                   const bal = transferOriginLocId
                     ? StockEngine.getBalance(dbState.stockBalances, p.id, transferOriginLocId).quantity
                     : StockEngine.getTotalProductStock(dbState.stockBalances, p.id, transferOriginCompanyId).available;
@@ -1327,16 +1376,52 @@ export const StockLocationsView: React.FC<{
         const selectedLoc = dbState.stockLocations.find((l) => l.id === inventoryLocId) ||
           StockEngine.getCompanyDefaultLocation(dbState.stockLocations, inventoryCompanyId);
 
-        const filteredInventoryProducts = dbState.products.filter((p) => {
-          if (p.status !== 'ativo') return false;
-          if (!inventorySearchTerm.trim()) return true;
-          const term = inventorySearchTerm.toLowerCase();
-          return (
-            p.description.toLowerCase().includes(term) ||
-            p.code.toLowerCase().includes(term) ||
-            (p.barcode && p.barcode.includes(term))
-          );
-        });
+        const inactiveProductsCount = dbState.products.filter((p) => !isProductActive(p)).length;
+        const normalizedSearch = normalizeStockSearch(inventorySearchTerm);
+
+        const filteredInventoryProducts = recentSortedProducts
+          .filter((p) => {
+            if (!showInactiveInInventory && !isProductActive(p)) return false;
+            if (!normalizedSearch) return true;
+            const normDesc = normalizeStockSearch(p.description);
+            const normCode = normalizeStockSearch(p.code);
+            const normRef = normalizeStockSearch(p.referenceCode);
+            const normBarcode = normalizeStockSearch(p.barcode);
+            return (
+              normDesc.includes(normalizedSearch) ||
+              normCode.includes(normalizedSearch) ||
+              (normRef.length > 0 && normRef.includes(normalizedSearch)) ||
+              (normBarcode.length > 0 && normBarcode.includes(normalizedSearch))
+            );
+          })
+          .sort((a, b) => {
+            if (inventorySortMode === 'recentes') {
+              const createdDiff = parseIsoTimestamp(b.createdAt) - parseIsoTimestamp(a.createdAt);
+              if (createdDiff !== 0) return createdDiff;
+              return (
+                compareSortText(a.code, b.code, 'desc') ||
+                compareSortText(a.description, b.description, 'asc')
+              );
+            }
+            if (inventorySortMode === 'codigo_desc') {
+              return (
+                compareSortText(a.code, b.code, 'desc') ||
+                compareSortText(a.description, b.description, 'asc')
+              );
+            }
+            if (inventorySortMode === 'descricao_asc') {
+              return (
+                compareSortText(a.description, b.description, 'asc') ||
+                compareSortText(a.code, b.code, 'desc')
+              );
+            }
+            const balA = StockEngine.getBalance(dbState.stockBalances, a.id, inventoryLocId).quantity;
+            const balB = StockEngine.getBalance(dbState.stockBalances, b.id, inventoryLocId).quantity;
+            if (balA !== balB) {
+              return inventorySortMode === 'saldo_asc' ? balA - balB : balB - balA;
+            }
+            return compareSortText(a.code, b.code, 'desc');
+          });
 
         const divergences = getDivergencesToAdjust();
         const isMatriz = selectedComp.type === 'matriz';
@@ -1466,13 +1551,13 @@ export const StockLocationsView: React.FC<{
               </div>
             </div>
 
-            {/* Barra de Busca de Produtos no Inventário */}
+            {/* Barra de Busca, Ordenação e Filtro de Produtos no Inventário */}
             <div className="shrink-0 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
               <div className="relative flex-1">
                 <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
-                  placeholder="Filtrar produto por código, descrição ou código de barras..."
+                  placeholder="Filtrar produto por código, referência, descrição ou código de barras..."
                   value={inventorySearchTerm}
                   onChange={(e) => setInventorySearchTerm(e.target.value)}
                   className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 placeholder-slate-400 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
@@ -1488,8 +1573,35 @@ export const StockLocationsView: React.FC<{
                 )}
               </div>
 
-              <div className="text-[11px] text-slate-500 font-medium text-right whitespace-nowrap self-center">
-                Listando <strong>{filteredInventoryProducts.length}</strong> de {dbState.products.length} produtos
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={inventorySortMode}
+                  onChange={(e) => setInventorySortMode(e.target.value as any)}
+                  className="px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                  title="Ordenar lista de produtos"
+                >
+                  <option value="recentes">Ordenar: Mais Recentes / Código</option>
+                  <option value="codigo_desc">Ordenar: Código (Maior → Menor)</option>
+                  <option value="descricao_asc">Ordenar: Descrição (A → Z)</option>
+                  <option value="saldo_asc">Ordenar: Menor Saldo</option>
+                  <option value="saldo_desc">Ordenar: Maior Saldo</option>
+                </select>
+
+                {inactiveProductsCount > 0 && (
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-semibold text-slate-600 cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={showInactiveInInventory}
+                      onChange={(e) => setShowInactiveInInventory(e.target.checked)}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>Inativos ({inactiveProductsCount})</span>
+                  </label>
+                )}
+
+                <div className="text-[11px] text-slate-500 font-medium text-right whitespace-nowrap self-center">
+                  Listando <strong>{filteredInventoryProducts.length}</strong> de {dbState.products.length} produtos
+                </div>
               </div>
             </div>
 
@@ -1799,7 +1911,7 @@ export const StockLocationsView: React.FC<{
                     className="bg-transparent font-semibold text-slate-800 focus:outline-hidden w-full cursor-pointer truncate"
                   >
                     <option value="todos">Todos os Produtos do Catálogo</option>
-                    {dbState.products.map((p) => (
+                    {recentSortedProducts.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.code} - {p.description}
                       </option>
@@ -2459,7 +2571,7 @@ export const StockLocationsView: React.FC<{
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-semibold text-xs"
                   >
                     <option value="">Selecione o produto...</option>
-                    {dbState.products.map((p) => (
+                    {recentSortedProducts.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.code} - {p.description} ({p.unit})
                       </option>

@@ -1042,12 +1042,17 @@ export const ProductsView: React.FC = () => {
   const handleExportToExcel = () => {
     const productsToExport =
       isSearching && !isSearchTooShort ? sortedProducts : sortProductList(baseFilteredProducts);
-    ExcelService.exportProducts(productsToExport, locations, `Produtos_${currentCompany.tradeName || 'Catalogo'}.xlsx`);
+    ExcelService.exportProducts(
+      productsToExport,
+      locations,
+      `Produtos_${currentCompany.tradeName || 'Catalogo'}.xlsx`,
+      dbState.companies
+    );
   };
 
   const handleDownloadTemplate = () => {
     ExcelService.downloadExcel(
-      ExcelService.generateProductTemplate(locations),
+      ExcelService.generateProductTemplate(locations, dbState.companies),
       'Modelo_Oficial_Importacao_Produtos.xlsx'
     );
   };
@@ -1072,7 +1077,9 @@ export const ProductsView: React.FC = () => {
         rawData,
         dbState.products,
         locations,
-        importMode
+        importMode,
+        dbState.companies,
+        currentCompany?.id
       );
       setImportPreview(preview);
     } catch (err) {
@@ -1083,26 +1090,64 @@ export const ProductsView: React.FC = () => {
     }
   };
 
-  const handleConfirmImport = () => {
+  const handleConfirmImport = async () => {
     if (!importPreview || importPreview.validRows.length === 0) return;
 
     const state = Database.getState();
-    const validProds = importPreview.validRows;
+    const nowIso = new Date().toISOString();
+    const validProds = importPreview.validRows as (Partial<Product> & {
+      targetCompanyId?: string;
+      targetCompanyName?: string;
+      initialStock?: number;
+    })[];
+
+    const companyDefaultLocMap = new Map<string, string>();
+    (state.companies || []).forEach((comp) => {
+      const loc =
+        StockEngine.getCompanyDefaultLocation(state.stockLocations, comp.id) ||
+        Database.ensureCompanyStockLocation(comp.id);
+      if (loc?.id) {
+        companyDefaultLocMap.set(comp.id, loc.id);
+      }
+    });
 
     validProds.forEach((prodData, importIdx) => {
       const existingIdx = state.products.findIndex((p) => p.code.toUpperCase() === prodData.code?.toUpperCase());
+      const targetCompId = prodData.targetCompanyId || currentCompany?.id || state.companies?.[0]?.id || 'comp-matriz';
+      const targetLocId =
+        (prodData.defaultLocationId &&
+        state.stockLocations.some((l) => l.id === prodData.defaultLocationId)
+          ? prodData.defaultLocationId
+          : companyDefaultLocMap.get(targetCompId)) ||
+        locations[0]?.id ||
+        'loc-comercial';
 
-      if (existingIdx >= 0 && importMode === 'insert_update') {
-        state.products[existingIdx] = {
-          ...state.products[existingIdx],
+      let targetProduct: Product | null = null;
+
+      if (existingIdx >= 0 && (importMode === 'insert_update' || (prodData.targetCompanyId && prodData.targetCompanyId !== 'comp-matriz'))) {
+        const currentProd = state.products[existingIdx];
+        const mergedCompanyPrices = {
+          ...(currentProd.companyPrices || {}),
+          ...(prodData.companyPrices || {}),
+        };
+        const isFilialSpecificRow = !!prodData.targetCompanyId && prodData.targetCompanyId !== 'comp-matriz';
+        targetProduct = {
+          ...currentProd,
           ...prodData,
+          costPrice: isFilialSpecificRow ? currentProd.costPrice : (prodData.costPrice ?? currentProd.costPrice),
+          salePrice: isFilialSpecificRow ? currentProd.salePrice : (prodData.salePrice ?? currentProd.salePrice),
+          minStock: isFilialSpecificRow ? currentProd.minStock : (prodData.minStock ?? currentProd.minStock),
+          status: prodData.status || currentProd.status || 'ativo',
+          companyPrices: mergedCompanyPrices,
           isMasterPack: !!prodData.isMasterPack,
-          masterPackAssociatedProductId: prodData.masterPackAssociatedProductId,
-          masterPackAssociatedProductCode: prodData.masterPackAssociatedProductCode,
-          masterPackAssociatedProductDescription: prodData.masterPackAssociatedProductDescription,
-          masterPackUnits: prodData.masterPackUnits,
-          masterPackPackagingType: prodData.masterPackPackagingType,
+          masterPackAssociatedProductId: prodData.masterPackAssociatedProductId || currentProd.masterPackAssociatedProductId,
+          masterPackAssociatedProductCode: prodData.masterPackAssociatedProductCode || currentProd.masterPackAssociatedProductCode,
+          masterPackAssociatedProductDescription: prodData.masterPackAssociatedProductDescription || currentProd.masterPackAssociatedProductDescription,
+          masterPackUnits: prodData.masterPackUnits || currentProd.masterPackUnits,
+          masterPackPackagingType: prodData.masterPackPackagingType || currentProd.masterPackPackagingType,
+          updatedAt: nowIso,
         } as Product;
+        state.products[existingIdx] = targetProduct;
       } else if (existingIdx < 0) {
         const newProd: Product = {
           id: 'PROD-' + Date.now() + '-' + importIdx + '-' + Math.random().toString(36).substring(2, 10),
@@ -1118,7 +1163,7 @@ export const ProductsView: React.FC = () => {
           minStock: prodData.minStock || 0,
           productType: prodData.productType || 'revenda',
           hasComposition: !!prodData.hasComposition,
-          defaultLocationId: prodData.defaultLocationId || locations[0]?.id || 'loc-comercial',
+          defaultLocationId: targetLocId,
           status: prodData.status || 'ativo',
           taxPercent: prodData.taxPercent || 0,
           operatingExpensesPercent: prodData.operatingExpensesPercent || 0,
@@ -1132,16 +1177,57 @@ export const ProductsView: React.FC = () => {
           masterPackAssociatedProductDescription: prodData.masterPackAssociatedProductDescription,
           masterPackUnits: prodData.masterPackUnits,
           masterPackPackagingType: prodData.masterPackPackagingType,
+          companyPrices: prodData.companyPrices || {},
+          createdAt: nowIso,
+          updatedAt: nowIso,
         };
         state.products.unshift(newProd);
+        targetProduct = newProd;
 
-        state.stockBalances.push({
-          productId: newProd.id,
-          locationId: newProd.defaultLocationId,
-          quantity: 0,
-          reserved: 0,
-          minStock: newProd.minStock,
+        (state.companies || []).forEach((comp) => {
+          const compLocId = companyDefaultLocMap.get(comp.id) || targetLocId;
+          const exists = state.stockBalances.some(
+            (b) => b.productId === newProd.id && b.locationId === compLocId
+          );
+          if (!exists) {
+            state.stockBalances.push({
+              productId: newProd.id,
+              locationId: compLocId,
+              companyId: comp.id,
+              quantity: 0,
+              reserved: 0,
+              minStock: newProd.minStock,
+              updatedAt: nowIso,
+            });
+          }
         });
+      }
+
+      if (
+        targetProduct &&
+        typeof prodData.initialStock === 'number' &&
+        Number.isFinite(prodData.initialStock) &&
+        prodData.initialStock >= 0
+      ) {
+        const locForStock = companyDefaultLocMap.get(targetCompId) || targetLocId;
+        const existingBal = state.stockBalances.find(
+          (b) => b.productId === targetProduct!.id && b.locationId === locForStock
+        );
+        if (existingBal) {
+          existingBal.quantity = prodData.initialStock;
+          existingBal.companyId = existingBal.companyId || targetCompId;
+          existingBal.updatedAt = nowIso;
+        } else {
+          state.stockBalances.push({
+            productId: targetProduct.id,
+            locationId: locForStock,
+            companyId: targetCompId,
+            quantity: prodData.initialStock,
+            reserved: 0,
+            minStock: targetProduct.minStock,
+            updatedAt: nowIso,
+          });
+        }
       }
     });
 
@@ -1164,12 +1250,13 @@ export const ProductsView: React.FC = () => {
       'IMPORTACAO_PLANILHA_PRODUTOS',
       'IMPORTACAO',
       'PRODUTOS',
-      `Importação de ${validProds.length} produtos via tela de Produtos por ${currentUser.name} (Modo: ${importMode})`
+      `Importação de ${validProds.length} produtos via tela de Produtos por ${currentUser.name} (Modo: ${importMode})`,
+      true
     );
 
     Database.persist();
-    FirebaseSyncService.syncToFirebase().catch(console.error);
     setDbState({ ...Database.getState() });
+    await FirebaseSyncService.syncToFirebase(Database.getState()).catch(console.error);
 
     setImportSuccessMsg(
       `Importação concluída com êxito! ${importPreview.summary.validCount} produtos processados (${importPreview.summary.toInsertCount} inseridos, ${importPreview.summary.toUpdateCount} atualizados).`

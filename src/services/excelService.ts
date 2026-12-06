@@ -619,6 +619,198 @@ export class ExcelService {
   }
 
   // ==========================================
+  // AUXILIARES DE NORMALIZAÇÃO E PARSING
+  // ==========================================
+
+  private static normalizeText(value: unknown): string {
+    return String(value ?? '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+  }
+
+  private static normalizeHeaderKey(key: string): string {
+    return this.normalizeText(key).replace(/[^a-z0-9]/g, '');
+  }
+
+  private static buildNormalizedRow(row: Record<string, any>): Map<string, any> {
+    const map = new Map<string, any>();
+    if (!row || typeof row !== 'object') return map;
+    for (const [k, v] of Object.entries(row)) {
+      const norm = this.normalizeHeaderKey(k);
+      if (norm && !map.has(norm)) {
+        map.set(norm, v);
+      }
+    }
+    return map;
+  }
+
+  private static getRowCell(
+    row: Record<string, any>,
+    normalizedRow: Map<string, any>,
+    aliases: string[]
+  ): any {
+    for (const alias of aliases) {
+      if (alias in row && row[alias] !== undefined && row[alias] !== null && String(row[alias]).trim() !== '') {
+        return row[alias];
+      }
+    }
+    for (const alias of aliases) {
+      const norm = this.normalizeHeaderKey(alias);
+      if (normalizedRow.has(norm)) {
+        const val = normalizedRow.get(norm);
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+          return val;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private static parsePtBrNumber(raw: unknown, defaultValue: number = 0): number {
+    if (raw === undefined || raw === null) return defaultValue;
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) ? raw : NaN;
+    }
+    let str = String(raw)
+      .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
+      .replace(/R\$/gi, '')
+      .replace(/%/g, '')
+      .trim();
+    if (!str) return defaultValue;
+
+    // Remove espaços internos
+    str = str.replace(/\s+/g, '');
+
+    if (str.includes(',') && str.includes('.')) {
+      // Decide formato pela última ocorrência de separador
+      if (str.lastIndexOf(',') > str.lastIndexOf('.')) {
+        // Formato pt-BR: 1.234,56
+        str = str.replace(/\./g, '').replace(',', '.');
+      } else {
+        // Formato en-US: 1,234.56
+        str = str.replace(/,/g, '');
+      }
+    } else if (str.includes(',')) {
+      str = str.replace(',', '.');
+    }
+
+    const parsed = Number(str);
+    return Number.isFinite(parsed) ? parsed : NaN;
+  }
+
+  private static normalizeUnitOfMeasure(raw: unknown): UnitOfMeasure | '' {
+    const cleaned = String(raw ?? '')
+      .trim()
+      .toUpperCase()
+      .replace(/\./g, '');
+    if (!cleaned) return 'UN';
+
+    const directValid: UnitOfMeasure[] = ['UN', 'KG', 'G', 'L', 'ML', 'M', 'M²', 'M³', 'CX', 'PCT'];
+    if (directValid.includes(cleaned as UnitOfMeasure)) {
+      return cleaned as UnitOfMeasure;
+    }
+
+    const aliasMap: Record<string, UnitOfMeasure> = {
+      UND: 'UN',
+      UNID: 'UN',
+      UNIDADE: 'UN',
+      UNIDADES: 'UN',
+      PC: 'UN',
+      'PÇ': 'UN',
+      PCA: 'UN',
+      'PÇA': 'UN',
+      PECA: 'UN',
+      'PEÇA': 'UN',
+      PAR: 'UN',
+      JG: 'UN',
+      JOGO: 'UN',
+      KIT: 'UN',
+      FD: 'CX',
+      FARDO: 'CX',
+      CAIXA: 'CX',
+      CXS: 'CX',
+      PACOTE: 'PCT',
+      PCTS: 'PCT',
+      SC: 'PCT',
+      SACO: 'PCT',
+      MT: 'M',
+      MTS: 'M',
+      METRO: 'M',
+      METROS: 'M',
+      M2: 'M²',
+      M3: 'M³',
+      LT: 'L',
+      LTS: 'L',
+      LITRO: 'L',
+      LITROS: 'L',
+      GL: 'L',
+      KGS: 'KG',
+      KILO: 'KG',
+      QUILO: 'KG',
+      QUILOS: 'KG',
+      GR: 'G',
+      GRAMA: 'G',
+      GRAMAS: 'G',
+      MLS: 'ML',
+    };
+
+    return aliasMap[cleaned] || (cleaned as UnitOfMeasure);
+  }
+
+  private static resolveCompanyFromCell(
+    companyRaw: string,
+    companies?: Company[],
+    fallbackCompanyId?: string
+  ): Company | undefined {
+    if (!companies || companies.length === 0) return undefined;
+    const normRaw = this.normalizeText(companyRaw);
+
+    if (normRaw && normRaw !== 'todas' && normRaw !== 'geral') {
+      // 1) Correspondência exata por ID, nome fantasia ou razão social
+      const exact = companies.find((c) => {
+        const normId = this.normalizeText(c.id);
+        const normTrade = this.normalizeText(c.tradeName);
+        const normName = this.normalizeText(c.name);
+        return (
+          normId === normRaw ||
+          (normTrade.length > 0 && normTrade === normRaw) ||
+          (normName.length > 0 && normName === normRaw)
+        );
+      });
+      if (exact) return exact;
+
+      // 2) Correspondência parcial (ex: "PC Representações (Filial)" contém "PC Representações")
+      const partial = companies.find((c) => {
+        const normTrade = this.normalizeText(c.tradeName);
+        const normName = this.normalizeText(c.name);
+        return (
+          (normTrade.length >= 3 && (normRaw.includes(normTrade) || normTrade.includes(normRaw))) ||
+          (normName.length >= 3 && (normRaw.includes(normName) || normName.includes(normRaw)))
+        );
+      });
+      if (partial) return partial;
+
+      // 3) Palavras-chave explícitas de tipo ("matriz" / "filial")
+      if (normRaw.includes('matriz')) {
+        const matriz = companies.find((c) => c.type === 'matriz');
+        if (matriz) return matriz;
+      }
+      if (normRaw.includes('filial')) {
+        const filial = companies.find((c) => c.type === 'filial');
+        if (filial) return filial;
+      }
+    }
+
+    if (fallbackCompanyId) {
+      return companies.find((c) => c.id === fallbackCompanyId);
+    }
+
+    return undefined;
+  }
+
+  // ==========================================
   // VALIDAÇÕES DE IMPORTAÇÃO
   // ==========================================
 
@@ -627,9 +819,10 @@ export class ExcelService {
     existingProducts: Product[],
     locations: StockLocation[],
     mode: 'insert_only' | 'insert_update',
-    companies?: Company[]
-  ): ImportPreview<Partial<Product> & { targetCompanyId?: string; targetCompanyName?: string }> {
-    const validRows: (Partial<Product> & { targetCompanyId?: string; targetCompanyName?: string })[] = [];
+    companies?: Company[],
+    defaultCompanyId?: string
+  ): ImportPreview<Partial<Product> & { targetCompanyId?: string; targetCompanyName?: string; initialStock?: number }> {
+    const validRows: (Partial<Product> & { targetCompanyId?: string; targetCompanyName?: string; initialStock?: number })[] = [];
     const invalidRows: { rowNumber: number; data: any; issues: ValidationIssue[] }[] = [];
 
     const existingCodes = new Set(existingProducts.map((p) => p.code.toUpperCase()));
@@ -642,24 +835,65 @@ export class ExcelService {
     rows.forEach((row, index) => {
       const rowNumber = index + 2; // +1 cabeçalho, 1-based
       const issues: ValidationIssue[] = [];
+      const normRow = this.buildNormalizedRow(row);
 
-      const companyRaw = String(row['Empresa'] || row['Filial'] || row['Unidade'] || '').trim();
-      const code = String(row['Codigo'] || row['Código'] || '').trim();
-      const referenceCode = String(
-        row['CodigoReferencia'] || row['Código Referência'] || row['Codigo Referencia'] || row['Referencia'] || ''
+      // Ignora linhas totalmente em branco na planilha
+      const hasAnyValue = Object.values(row || {}).some(
+        (v) => v !== undefined && v !== null && String(v).trim() !== ''
+      );
+      if (!hasAnyValue) return;
+
+      const companyRaw = String(
+        this.getRowCell(row, normRow, ['Empresa', 'Filial', 'EmpresaFilial', 'Loja']) ?? ''
       ).trim();
-      const description = String(row['Descricao'] || row['Descrição'] || '').trim();
-      const unit = String(row['Unidade'] || '').trim().toUpperCase() as UnitOfMeasure;
-      const cost = Number(row['Custo'] ?? row['Custo Unitário'] ?? 0);
-      const salePrice = Number(row['PrecoVenda'] ?? row['Preço de Venda'] ?? 0);
+      const code = String(
+        this.getRowCell(row, normRow, ['Codigo', 'Código', 'Cod', 'SKU', 'CodigoProduto', 'Código Produto']) ?? ''
+      ).trim();
+      const referenceCode = String(
+        this.getRowCell(row, normRow, ['CodigoReferencia', 'Código Referência', 'Codigo Referencia', 'Referencia', 'Referência', 'Ref']) ?? ''
+      ).trim();
+      const description = String(
+        this.getRowCell(row, normRow, ['Descricao', 'Descrição', 'Produto', 'Nome', 'NomeProduto', 'DescricaoProduto']) ?? ''
+      ).trim();
+      const rawUnitCell = this.getRowCell(row, normRow, ['Unidade', 'UN', 'Unid', 'UnidadeMedida', 'Unidade de Medida']);
+      const unit = this.normalizeUnitOfMeasure(rawUnitCell) as UnitOfMeasure;
+
+      const rawCostCell = this.getRowCell(row, normRow, ['Custo', 'Custo Unitário', 'CustoUnitario', 'PrecoCusto', 'Preço de Custo', 'ValorCusto']);
+      const cost = this.parsePtBrNumber(rawCostCell, 0);
+
+      const rawSalePriceCell = this.getRowCell(row, normRow, ['PrecoVenda', 'Preço de Venda', 'Preco Venda', 'Preço Venda', 'ValorVenda', 'Venda', 'Preco', 'Preço']);
+      const salePrice = this.parsePtBrNumber(rawSalePriceCell, 0);
+
+      const rawInitialStockCell = this.getRowCell(row, normRow, [
+        'EstoqueInicial',
+        'Estoque Inicial',
+        'EstoqueAtual',
+        'Estoque Atual',
+        'Estoque',
+        'SaldoInicial',
+        'Saldo Inicial',
+        'Saldo',
+        'QuantidadeInicial',
+        'Quantidade Inicial',
+        'Quantidade',
+        'Qtd',
+      ]);
+      const hasInitialStockCell =
+        rawInitialStockCell !== undefined &&
+        rawInitialStockCell !== null &&
+        String(rawInitialStockCell).trim() !== '';
+      const initialStockParsed = hasInitialStockCell ? this.parsePtBrNumber(rawInitialStockCell, 0) : undefined;
+
       const rawBarcodeCell =
-        row['CodigoBarras'] ??
-        row['Código de Barras'] ??
-        row['Codigo de Barras'] ??
-        row['Código de Barras (EAN)'] ??
-        row['EAN'] ??
-        row['GTIN'] ??
-        '';
+        this.getRowCell(row, normRow, [
+          'CodigoBarras',
+          'Código de Barras',
+          'Codigo de Barras',
+          'Código de Barras (EAN)',
+          'EAN',
+          'GTIN',
+          'CodBarras',
+        ]) ?? '';
       const barcode = (() => {
         if (typeof rawBarcodeCell === 'number' && Number.isFinite(rawBarcodeCell)) {
           return Math.trunc(rawBarcodeCell).toString();
@@ -673,60 +907,55 @@ export class ExcelService {
         }
         return cleaned;
       })();
-      const locCode = String(row['CodigoLocalPadrao'] || row['Local Padrão'] || row['LocalPadrao'] || '').trim().toUpperCase();
-      const typeStr = String(row['Tipo'] || '').trim().toLowerCase();
+      const locCode = String(
+        this.getRowCell(row, normRow, ['CodigoLocalPadrao', 'Local Padrão', 'LocalPadrao', 'CodigoLocal', 'Deposito', 'Depósito']) ?? ''
+      ).trim().toUpperCase();
+      const typeStr = this.normalizeText(this.getRowCell(row, normRow, ['Tipo', 'TipoProduto']));
 
-      // Identificar Empresa / Filial alvo (se especificada na planilha)
-      let matchedCompany: Company | undefined;
-      if (companyRaw && companies && companies.length > 0) {
-        matchedCompany = companies.find((c) =>
-          c.id.toLowerCase() === companyRaw.toLowerCase() ||
-          c.tradeName.toLowerCase() === companyRaw.toLowerCase() ||
-          c.name.toLowerCase() === companyRaw.toLowerCase() ||
-          (c.type === 'matriz' && companyRaw.toLowerCase().includes('matriz')) ||
-          (c.type === 'filial' && (
-            companyRaw.toLowerCase().includes(c.tradeName.toLowerCase()) ||
-            companyRaw.toLowerCase().includes('filial')
-          ))
-        );
-      }
+      // Identificar Empresa / Filial alvo (se especificada na planilha ou pela empresa ativa)
+      const matchedCompany = this.resolveCompanyFromCell(companyRaw, companies, defaultCompanyId);
 
       // Reconhecimento flexível de colunas de Embalagem Master
-      const isMasterRaw = String(
-        row['EmbalagemMaster'] ??
-        row['Embalagem Master'] ??
-        row['É Embalagem Master?'] ??
-        row['IsMasterPack'] ??
-        ''
-      ).trim().toLowerCase();
+      const isMasterRaw = this.normalizeText(
+        this.getRowCell(row, normRow, [
+          'EmbalagemMaster',
+          'Embalagem Master',
+          'É Embalagem Master?',
+          'IsMasterPack',
+        ]) ?? ''
+      );
       const isMasterPack = isMasterRaw.includes('s') || isMasterRaw === 'true' || isMasterRaw === '1';
 
       const assocCode = String(
-        row['CodigoProdutoAssociado'] ??
-        row['Código Produto Associado'] ??
-        row['CodigoProdutoUnitario'] ??
-        row['Código Produto Unitário Associado'] ??
-        row['ProdutoAssociado'] ??
-        ''
+        this.getRowCell(row, normRow, [
+          'CodigoProdutoAssociado',
+          'Código Produto Associado',
+          'CodigoProdutoUnitario',
+          'Código Produto Unitário Associado',
+          'ProdutoAssociado',
+        ]) ?? ''
       ).trim();
 
-      const unitsRaw = Number(
-        row['UnidadesPorEmbalagem'] ??
-        row['Unidades por Embalagem Master'] ??
-        row['QuantidadePorEmbalagem'] ??
-        row['UnidadesEmbalagemMaster'] ??
-        row['masterPackUnits'] ??
+      const unitsRaw = this.parsePtBrNumber(
+        this.getRowCell(row, normRow, [
+          'UnidadesPorEmbalagem',
+          'Unidades por Embalagem Master',
+          'QuantidadePorEmbalagem',
+          'UnidadesEmbalagemMaster',
+          'masterPackUnits',
+        ]),
         10
       );
       const masterPackUnits = (!isNaN(unitsRaw) && unitsRaw > 0) ? unitsRaw : 10;
 
-      const pkgTypeRaw = String(
-        row['TipoEmbalagem'] ??
-        row['Tipo de Embalagem Master'] ??
-        row['TipoEmbalagemMaster'] ??
-        row['masterPackPackagingType'] ??
-        'caixa'
-      ).trim().toLowerCase();
+      const pkgTypeRaw = this.normalizeText(
+        this.getRowCell(row, normRow, [
+          'TipoEmbalagem',
+          'Tipo de Embalagem Master',
+          'TipoEmbalagemMaster',
+          'masterPackPackagingType',
+        ]) ?? 'caixa'
+      );
 
       const validPkgTypes: ('caixa' | 'pacote' | 'fardo' | 'display' | 'kit' | 'outro')[] = [
         'caixa', 'pacote', 'fardo', 'display', 'kit', 'outro'
@@ -744,7 +973,7 @@ export class ExcelService {
 
       const validUnits: UnitOfMeasure[] = ['UN', 'KG', 'G', 'L', 'ML', 'M', 'M²', 'M³', 'CX', 'PCT'];
       if (!unit || !validUnits.includes(unit)) {
-        issues.push({ rowNumber, field: 'Unidade', message: `Unidade inválida (${unit}). Aceitas: ${validUnits.join(', ')}`, severity: 'error' });
+        issues.push({ rowNumber, field: 'Unidade', message: `Unidade inválida (${rawUnitCell || unit}). Aceitas: ${validUnits.join(', ')}`, severity: 'error' });
       }
 
       if (isNaN(cost) || cost < 0) {
@@ -753,6 +982,10 @@ export class ExcelService {
 
       if (isNaN(salePrice) || salePrice < 0) {
         issues.push({ rowNumber, field: 'PrecoVenda', message: 'Preço de venda inválido.', severity: 'error' });
+      }
+
+      if (hasInitialStockCell && (initialStockParsed === undefined || isNaN(initialStockParsed) || initialStockParsed < 0)) {
+        issues.push({ rowNumber, field: 'Estoque', message: 'Quantidade de estoque inicial inválida.', severity: 'error' });
       }
 
       if (isMasterPack) {
@@ -778,14 +1011,19 @@ export class ExcelService {
         (p) => p.code.toUpperCase() === assocCode.toUpperCase()
       );
       if (!assocProd && assocCode) {
-        const foundInBatch = rows.find(
-          (r) => String(r['Codigo'] || r['Código'] || '').trim().toUpperCase() === assocCode.toUpperCase()
-        );
+        const foundInBatch = rows.find((r) => {
+          const rNorm = this.buildNormalizedRow(r);
+          const rCode = String(this.getRowCell(r, rNorm, ['Codigo', 'Código', 'Cod', 'SKU']) ?? '').trim();
+          return rCode.toUpperCase() === assocCode.toUpperCase();
+        });
         if (foundInBatch) {
+          const fNorm = this.buildNormalizedRow(foundInBatch);
           assocProd = {
             id: 'pending-' + assocCode,
             code: assocCode,
-            description: String(foundInBatch['Descricao'] || foundInBatch['Descrição'] || assocCode).trim(),
+            description: String(
+              this.getRowCell(foundInBatch, fNorm, ['Descricao', 'Descrição', 'Produto', 'Nome']) ?? assocCode
+            ).trim(),
           } as Product;
         }
       }
@@ -809,9 +1047,15 @@ export class ExcelService {
       if (locCode && locationCodes.has(locCode)) {
         matchedLocId = locationCodes.get(locCode)!;
       } else if (locCode) {
-        issues.push({ rowNumber, field: 'CodigoLocalPadrao', message: `Local de estoque "${locCode}" não encontrado. Usando padrão.`, severity: 'warning' });
+        if (matchedCompany) {
+          const compLoc = locations.find((l) => l.companyId === matchedCompany.id && l.status === 'ativo') ||
+            locations.find((l) => l.companyId === matchedCompany.id);
+          if (compLoc) matchedLocId = compLoc.id;
+        }
+        issues.push({ rowNumber, field: 'CodigoLocalPadrao', message: `Local de estoque "${locCode}" não encontrado. Usando padrão da empresa.`, severity: 'warning' });
       } else if (matchedCompany) {
-        const compLoc = locations.find((l) => l.companyId === matchedCompany!.id);
+        const compLoc = locations.find((l) => l.companyId === matchedCompany.id && l.status === 'ativo') ||
+          locations.find((l) => l.companyId === matchedCompany.id);
         if (compLoc) matchedLocId = compLoc.id;
       }
 
@@ -825,7 +1069,11 @@ export class ExcelService {
         if (isUpdate) toUpdateCount++;
         else toInsertCount++;
 
-        const minStockNum = Number(row['EstoqueMinimo'] || row['Estoque Mínimo'] || 0);
+        const minStockRaw = this.parsePtBrNumber(
+          this.getRowCell(row, normRow, ['EstoqueMinimo', 'Estoque Mínimo', 'MinStock']),
+          0
+        );
+        const minStockNum = isNaN(minStockRaw) || minStockRaw < 0 ? 0 : minStockRaw;
 
         // Preço e estoque específico para filial se for empresa do tipo filial
         let companyPrices: Record<string, CompanyPriceOverride> | undefined;
@@ -841,27 +1089,32 @@ export class ExcelService {
           };
         }
 
-        const product: Partial<Product> & { targetCompanyId?: string; targetCompanyName?: string } = {
+        const safePct = (val: unknown) => {
+          const n = this.parsePtBrNumber(val, 0);
+          return isNaN(n) || n < 0 ? 0 : n;
+        };
+
+        const product: Partial<Product> & { targetCompanyId?: string; targetCompanyName?: string; initialStock?: number } = {
           code,
           referenceCode,
           description,
           unit,
           costPrice: cost,
           salePrice,
-          family: String(row['Familia'] || row['Família'] || 'Geral').trim(),
-          group: String(row['Grupo'] || (isMasterPack ? 'Embalagens Master' : 'Geral')).trim(),
+          family: String(this.getRowCell(row, normRow, ['Familia', 'Família', 'Categoria']) ?? 'Geral').trim() || 'Geral',
+          group: String(this.getRowCell(row, normRow, ['Grupo', 'Subgrupo']) ?? (isMasterPack ? 'Embalagens Master' : 'Geral')).trim() || 'Geral',
           barcode,
           minStock: minStockNum,
           productType: typeStr === 'componente' ? 'componente' : 'revenda',
-          hasComposition: String(row['PossuiComposicao'] || row['Possui Composição'] || '').toLowerCase().includes('s'),
+          hasComposition: this.normalizeText(this.getRowCell(row, normRow, ['PossuiComposicao', 'Possui Composição'])).includes('s'),
           defaultLocationId: matchedLocId,
-          status: String(row['Status'] || '').toLowerCase().includes('inativ') ? 'inativo' : 'ativo',
-          taxPercent: Number(row['ImpostosPercent'] || row['Impostos %'] || 0),
-          operatingExpensesPercent: Number(row['DespesasOperacionaisPercent'] || row['Despesas Operacionais %'] || 0),
-          salesCommissionPercent: Number(row['ComissaoPercent'] || row['Comissão %'] || 0),
-          otherCostsPercent: Number(row['OutrosCustosPercent'] || 0),
-          profitMarginPercent: Number(row['MargemLucroDesejadaPercent'] || row['Margem Lucro %'] || 0),
-          notes: String(row['Observacoes'] || row['Observações'] || '').trim(),
+          status: this.normalizeText(this.getRowCell(row, normRow, ['Status', 'Situacao', 'Situação'])).includes('inativ') ? 'inativo' : 'ativo',
+          taxPercent: safePct(this.getRowCell(row, normRow, ['ImpostosPercent', 'Impostos %', 'Impostos'])),
+          operatingExpensesPercent: safePct(this.getRowCell(row, normRow, ['DespesasOperacionaisPercent', 'Despesas Operacionais %'])),
+          salesCommissionPercent: safePct(this.getRowCell(row, normRow, ['ComissaoPercent', 'Comissão %', 'Comissao'])),
+          otherCostsPercent: safePct(this.getRowCell(row, normRow, ['OutrosCustosPercent', 'Outros Custos %'])),
+          profitMarginPercent: safePct(this.getRowCell(row, normRow, ['MargemLucroDesejadaPercent', 'Margem Lucro %', 'Margem'])),
+          notes: String(this.getRowCell(row, normRow, ['Observacoes', 'Observações', 'Obs']) ?? '').trim(),
           isMasterPack,
           masterPackAssociatedProductCode: isMasterPack ? assocCode : undefined,
           masterPackAssociatedProductDescription: isMasterPack ? (assocProd?.description || assocCode) : undefined,
@@ -870,7 +1123,8 @@ export class ExcelService {
           masterPackPackagingType: isMasterPack ? masterPackPackagingType : undefined,
           companyPrices,
           targetCompanyId: matchedCompany?.id,
-          targetCompanyName: matchedCompany?.tradeName || matchedCompany?.name || companyRaw,
+          targetCompanyName: matchedCompany?.tradeName || matchedCompany?.name || companyRaw || undefined,
+          ...(hasInitialStockCell && initialStockParsed !== undefined ? { initialStock: initialStockParsed } : {}),
         };
 
         validRows.push(product);
@@ -881,7 +1135,7 @@ export class ExcelService {
       validRows,
       invalidRows,
       summary: {
-        totalRows: rows.length,
+        totalRows: validRows.length + invalidRows.length,
         validCount: validRows.length,
         invalidCount: invalidRows.length,
         toInsertCount,
@@ -897,7 +1151,8 @@ export class ExcelService {
     rows: any[],
     products: Product[],
     locations: StockLocation[],
-    companies?: Company[]
+    companies?: Company[],
+    defaultCompanyId?: string
   ): ImportPreview<StockImportRow> {
     const validRows: StockImportRow[] = [];
     const invalidRows: { rowNumber: number; data: any; issues: ValidationIssue[] }[] = [];
@@ -909,14 +1164,30 @@ export class ExcelService {
     rows.forEach((row, index) => {
       const rowNumber = index + 2;
       const issues: ValidationIssue[] = [];
+      const normRow = this.buildNormalizedRow(row);
 
-      const companyRaw = String(row['Empresa'] || row['Filial'] || '').trim();
-      const productCode = String(row['CodigoProduto'] || row['Código Produto'] || row['Codigo'] || '').trim().toUpperCase();
-      const locCode = String(row['CodigoLocal'] || row['Local'] || '').trim().toUpperCase();
-      const qty = Number(row['QuantidadeInicial'] ?? row['Quantidade'] ?? 0);
-      const minStock = Number(row['EstoqueMinimo'] ?? row['Estoque Mínimo'] ?? 0);
-      const referenceDate = String(row['DataReferencia'] || row['Data'] || '').trim();
-      const notes = String(row['Observacoes'] || row['Observações'] || '').trim();
+      const hasAnyValue = Object.values(row || {}).some(
+        (v) => v !== undefined && v !== null && String(v).trim() !== ''
+      );
+      if (!hasAnyValue) return;
+
+      const companyRaw = String(this.getRowCell(row, normRow, ['Empresa', 'Filial', 'Loja']) ?? '').trim();
+      const productCode = String(
+        this.getRowCell(row, normRow, ['CodigoProduto', 'Código Produto', 'Codigo', 'Código', 'SKU']) ?? ''
+      ).trim().toUpperCase();
+      const locCode = String(
+        this.getRowCell(row, normRow, ['CodigoLocal', 'Local', 'CodigoLocalPadrao', 'Deposito', 'Depósito']) ?? ''
+      ).trim().toUpperCase();
+      const qty = this.parsePtBrNumber(
+        this.getRowCell(row, normRow, ['QuantidadeInicial', 'Quantidade', 'EstoqueInicial', 'Estoque', 'Saldo', 'Qtd']),
+        0
+      );
+      const minStock = this.parsePtBrNumber(
+        this.getRowCell(row, normRow, ['EstoqueMinimo', 'Estoque Mínimo', 'MinStock']),
+        0
+      );
+      const referenceDate = String(this.getRowCell(row, normRow, ['DataReferencia', 'Data']) ?? '').trim();
+      const notes = String(this.getRowCell(row, normRow, ['Observacoes', 'Observações', 'Obs']) ?? '').trim();
 
       if (!productCode) {
         issues.push({ rowNumber, field: 'CodigoProduto', message: 'Código do produto é obrigatório.', severity: 'error' });
@@ -932,23 +1203,8 @@ export class ExcelService {
       }
 
       // Identificar Empresa
-      let matchedComp: Company | undefined;
-      if (companyRaw && companies && companies.length > 0) {
-        matchedComp = companies.find(
-          (c) =>
-            c.id.toLowerCase() === companyRaw.toLowerCase() ||
-            c.tradeName.toLowerCase() === companyRaw.toLowerCase() ||
-            c.name.toLowerCase() === companyRaw.toLowerCase() ||
-            (c.type === 'matriz' && companyRaw.toLowerCase().includes('matriz')) ||
-            (c.type === 'filial' && (
-              companyRaw.toLowerCase().includes(c.tradeName.toLowerCase()) ||
-              companyRaw.toLowerCase().includes('filial')
-            ))
-        );
-      }
-      if (!matchedComp) {
-        matchedComp = matrizCompany;
-      }
+      const matchedComp =
+        this.resolveCompanyFromCell(companyRaw, companies, defaultCompanyId) || matrizCompany;
 
       // Identificar Local de Estoque
       let matchedLoc: StockLocation | undefined;
@@ -956,7 +1212,7 @@ export class ExcelService {
         matchedLoc = locationCodeMap.get(locCode);
       } else if (matchedComp) {
         // Encontra o depósito comercial da empresa selecionada
-        matchedLoc = locations.find((l) => l.companyId === matchedComp!.id && l.status === 'ativo') || locations[0];
+        matchedLoc = locations.find((l) => l.companyId === matchedComp.id && l.status === 'ativo') || locations[0];
       } else {
         matchedLoc = locations[0];
       }

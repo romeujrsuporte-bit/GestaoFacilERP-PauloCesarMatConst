@@ -5082,13 +5082,20 @@ export class Database {
         }
       });
 
-      localList.forEach((lItem) => {
+      const firstRemoteIdxInLocal = localList.findIndex((lItem) => Boolean(lItem?.id) && seenIds.has(lItem.id));
+      const prependedLocal: T[] = [];
+      const appendedLocal: T[] = [];
+
+      localList.forEach((lItem, localIdx) => {
         if (!lItem || !lItem.id) return;
         if (!seenIds.has(lItem.id)) {
           const baseItem = baseMap.get(lItem.id);
           const wasKnownRemotely = Boolean(baseItem) || remoteKnownSet.has(lItem.id);
           const lUpdated = (lItem as any).updatedAt || (lItem as any).createdAt || '';
           const isLocallyDirty = Boolean(colLocalDirty[lItem.id]);
+
+          const targetBucket =
+            firstRemoteIdxInLocal >= 0 && localIdx < firstRemoteIdxInLocal ? prependedLocal : appendedLocal;
 
           if (wasKnownRemotely) {
             // O item já existia no servidor em sincronização anterior e foi excluído por outro computador.
@@ -5103,18 +5110,20 @@ export class Database {
               (!bUpdated || lUpdated > bUpdated) &&
               (!remoteSyncTime || lUpdated > remoteSyncTime);
             if (editedAfterRemoteDelete) {
-              merged.push(lItem);
+              targetBucket.push(lItem);
               if (markUnsynced) hasLocalUnsynced = true;
             }
           } else {
-            // Registro novo criado localmente neste dispositivo e ainda nunca enviado à nuvem -> preserva!
-            merged.push(lItem);
+            // Registro novo criado localmente neste dispositivo e ainda nunca enviado à nuvem -> preserva na posição original!
+            targetBucket.push(lItem);
             if (markUnsynced) hasLocalUnsynced = true;
           }
         }
       });
 
-      return merged;
+      return prependedLocal.length > 0 || appendedLocal.length > 0
+        ? [...prependedLocal, ...merged, ...appendedLocal]
+        : merged;
     };
 
     const mergedDeletedUserIds = Array.from(
