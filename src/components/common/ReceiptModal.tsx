@@ -21,13 +21,16 @@ import {
   Plus,
   Minus,
   Palette,
-  Contrast
+  Contrast,
+  Loader2,
 } from 'lucide-react';
 import { Order, Company } from '../../types';
 import { formatCurrency, formatQuantity } from '../../services/pricingEngine';
 import { Database } from '../../services/db';
 import { GestaoFacilLogo } from './AppLogo';
 import { isBonusOrder, getOrderReferenceSubtotal, getOrderReferenceTotal } from '../../utils/orderUtils';
+import { shareOrderPdfViaWhatsApp } from '../../services/orderPdfService';
+import { toast } from '../../services/toast';
 
 interface ReceiptModalProps {
   order: Order;
@@ -45,6 +48,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   initialFormat,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [isSharingPdf, setIsSharingPdf] = useState(false);
   const printerConfig = Database.getPrinterConfig();
 
   // Quantidade de vias a imprimir (padrão vindo da configuração de impressão)
@@ -285,11 +289,25 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     return encodeURIComponent(text);
   };
 
-  const handleWhatsAppShare = () => {
-    const text = getWhatsAppText();
-    const phone = (order.customerPhone || customerDetails?.phone || customerDetails?.whatsapp || '').replace(/\D/g, '');
-    const url = phone ? `https://wa.me/55${phone}?text=${text}` : `https://wa.me/?text=${text}`;
-    window.open(url, '_blank');
+  const handleWhatsAppShare = async () => {
+    if (isSharingPdf) return;
+    setIsSharingPdf(true);
+    try {
+      const result = await shareOrderPdfViaWhatsApp(order, activeCompany);
+      if (result.method === 'native_share') {
+        toast.success(`PDF "${result.fileName}" compartilhado com sucesso!`, 'PDF Enviado');
+      } else if (result.method === 'download_and_whatsapp') {
+        toast.success(
+          `PDF "${result.fileName}" baixado! Anexe o arquivo na conversa do WhatsApp do cliente.`,
+          'PDF Gerado para WhatsApp'
+        );
+      }
+    } catch (err) {
+      console.error('Erro ao gerar/compartilhar PDF no WhatsApp:', err);
+      toast.error('Não foi possível gerar o PDF do pedido. Tente novamente.', 'Erro ao Gerar PDF');
+    } finally {
+      setIsSharingPdf(false);
+    }
   };
 
   const handleCopyText = () => {
@@ -1168,11 +1186,12 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
             <button
               type="button"
               onClick={handleWhatsAppShare}
-              className="flex items-center gap-1.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 rounded-xl font-bold shadow-xs transition-colors cursor-pointer"
-              title="Compartilhar resumo comercial via WhatsApp"
+              disabled={isSharingPdf}
+              className="flex items-center gap-1.5 text-xs bg-emerald-600 hover:bg-emerald-700 disabled:opacity-70 text-white px-4 py-2.5 rounded-xl font-bold shadow-xs transition-colors cursor-pointer"
+              title="Gerar e enviar o PDF do pedido via WhatsApp"
             >
-              <Share2 size={15} />
-              <span>Enviar WhatsApp</span>
+              {isSharingPdf ? <Loader2 size={15} className="animate-spin" /> : <Share2 size={15} />}
+              <span>{isSharingPdf ? 'Gerando PDF...' : 'Enviar WhatsApp (PDF)'}</span>
             </button>
 
             <button

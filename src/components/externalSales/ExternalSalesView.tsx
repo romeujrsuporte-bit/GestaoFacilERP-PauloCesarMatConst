@@ -49,6 +49,7 @@ import { FullCustomerModal } from '../common/FullCustomerModal';
 import { PriceLookupModal } from '../common/PriceLookupModal';
 import { CustomerSearchCombobox } from '../orders/CustomerSearchCombobox';
 import { toast } from '../../services/toast';
+import { shareOrderPdfViaWhatsApp } from '../../services/orderPdfService';
 import {
   isBonusOrder,
   isBillableSaleOrder,
@@ -1457,21 +1458,27 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
     .filter((o) => isBillableSaleOrder(o))
     .reduce((s, o) => s + o.total, 0);
 
-  const handleSendOrderWhatsApp = (order: Order) => {
-    const cleanPhone = (order.customerPhone || '').replace(/\D/g, '');
-    const greeting = `Olá ${order.customerName}, tudo bem?`;
-    const ordIsBonus = isBonusOrder(order);
-    const itemsList = order.items
-      .map(
-        (i) =>
-          `• ${formatQuantity(i.quantity)} ${i.unit} - ${i.description} (${formatCurrency(i.unitPrice)} = ${formatCurrency(i.totalPrice)}${ordIsBonus ? ' Ref.' : ''})`
-      )
-      .join('\n');
-    const msg = ordIsBonus
-      ? `${greeting}\n\nAqui é da *${currentCompany.tradeName || currentCompany.name}*.\nConfirmamos seu 🎁 *PEDIDO DE BONIFICAÇÃO ${order.number}*:\n\n${itemsList}\n\nValor de Referência: ${formatCurrency(getOrderReferenceTotal(order))}\n*TOTAL A COBRAR: ${formatCurrency(0)}*\n_Operação de Bonificação — Sem Cobrança Financeira_\n\nObrigado pela parceria!`
-      : `${greeting}\n\nAqui é da *${currentCompany.tradeName || currentCompany.name}*.\nConfirmamos seu pedido *${order.number}* (${order.type === 'orcamento' ? 'Orçamento' : 'Venda'}):\n\n${itemsList}\n\n*Total: ${formatCurrency(order.total)}*\nForma de Pagto: ${order.paymentMethod.toUpperCase()}${order.installmentsCount > 1 ? ` (${order.installmentsCount}x)` : ''}\n\nObrigado pela preferência!`;
-    const url = cleanPhone ? `https://wa.me/55${cleanPhone}?text=${encodeURIComponent(msg)}` : `https://wa.me/?text=${encodeURIComponent(msg)}`;
-    window.open(url, '_blank');
+  const [sharingPdfOrderId, setSharingPdfOrderId] = useState<string | null>(null);
+
+  const handleSendOrderWhatsApp = async (order: Order) => {
+    if (sharingPdfOrderId) return;
+    setSharingPdfOrderId(order.id);
+    try {
+      const result = await shareOrderPdfViaWhatsApp(order, currentCompany);
+      if (result.method === 'native_share') {
+        toast.success(`PDF "${result.fileName}" compartilhado com sucesso!`, 'PDF Enviado');
+      } else if (result.method === 'download_and_whatsapp') {
+        toast.success(
+          `PDF "${result.fileName}" baixado! Anexe o arquivo na conversa do WhatsApp do cliente.`,
+          'PDF Gerado para WhatsApp'
+        );
+      }
+    } catch (err) {
+      console.error('Erro ao gerar/compartilhar PDF do pedido no WhatsApp:', err);
+      toast.error('Não foi possível gerar o PDF do pedido. Tente novamente.', 'Erro ao Gerar PDF');
+    } finally {
+      setSharingPdfOrderId(null);
+    }
   };
 
   // Verificação de inadimplência (quiet notice, sem poluição visual)
@@ -3046,11 +3053,17 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
                     <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
                       <button
                         type="button"
+                        disabled={sharingPdfOrderId === ord.id}
                         onClick={() => handleSendOrderWhatsApp(ord)}
-                        className="flex-1 min-h-[40px] bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        className="flex-1 min-h-[40px] bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 text-emerald-800 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        title="Gerar e enviar PDF do pedido pelo WhatsApp"
                       >
-                        <MessageCircle size={15} className="text-emerald-600" />
-                        <span>WhatsApp</span>
+                        {sharingPdfOrderId === ord.id ? (
+                          <Loader2 size={15} className="animate-spin text-emerald-600" />
+                        ) : (
+                          <MessageCircle size={15} className="text-emerald-600" />
+                        )}
+                        <span>{sharingPdfOrderId === ord.id ? 'Gerando PDF...' : 'WhatsApp PDF'}</span>
                       </button>
                       <button
                         type="button"
