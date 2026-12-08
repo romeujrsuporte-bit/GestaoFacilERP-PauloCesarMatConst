@@ -88,6 +88,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
   const [sessionHistory, setSessionHistory] = useState<SessionSavedRecord[]>([]);
 
   // Refs para foco ergonômico e captura de leitor Bluetooth / USB (keyboard wedge)
+  const searchSectionRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const externalInputRef = useRef<HTMLInputElement | null>(null);
   const manualInputRef = useRef<HTMLInputElement | null>(null);
@@ -297,6 +298,18 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
     }
   };
 
+  const focusProductSearchField = useCallback(() => {
+    window.setTimeout(() => {
+      if (searchSectionRef.current) {
+        searchSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      if (searchInputRef.current) {
+        searchInputRef.current.focus();
+        searchInputRef.current.select();
+      }
+    }, 80);
+  }, []);
+
   const handleNextProductContinuous = () => {
     setSelectedProductId(null);
     setCapturedBarcode('');
@@ -308,9 +321,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
       setCameraActive(false);
     }
     setSearchQuery('');
-    window.setTimeout(() => {
-      searchInputRef.current?.focus();
-    }, 60);
+    focusProductSearchField();
   };
 
   const handleSaveBarcode = async () => {
@@ -367,7 +378,9 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
           toast.warning(result.message, 'Salvo Offline');
         }
 
-        // Limpa código capturado atual e prepara para próximo item sem sair do módulo
+        // Limpa seleção e redireciona imediatamente o operador para o campo de busca de produtos
+        setSelectedProductId(null);
+        setSearchQuery('');
         setCapturedBarcode('');
         setDetectedFormatHint('');
         setExternalBufferInput('');
@@ -376,6 +389,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
         if (!keepCameraInContinuousMode) {
           setCameraActive(false);
         }
+        focusProductSearchField();
       } else {
         setLastSaveFeedback({
           type: 'error',
@@ -508,7 +522,10 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
       {/* Grade principal responsiva: 1 coluna empilhada no celular Android, 2 colunas balanceadas no desktop */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
         {/* COLUNA 1: LOCALIZAÇÃO DO PRODUTO */}
-        <section className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
+        <section
+          ref={searchSectionRef}
+          className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3 scroll-mt-4"
+        >
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-bold text-slate-900">1. Localizar Produto</h2>
@@ -521,21 +538,21 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
             </span>
           </div>
 
-          {/* Campo de busca amplo para toque no celular + leitor rápido para consulta */}
+          {/* Campo de busca ampliado para visualização confortável no celular + leitor rápido */}
           <div className="flex items-center gap-2">
             <div className="relative flex-1 min-w-0">
               <Search
-                size={18}
-                className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400"
+                size={22}
+                className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-slate-500"
               />
               <input
                 ref={searchInputRef}
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Ex.: PROD-438, mangueira 15mt, EAN..."
+                placeholder="Digite código, nome ou EAN..."
                 autoComplete="off"
-                className="min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 pl-10 pr-10 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:bg-white focus:outline-hidden"
+                className="min-h-[56px] sm:min-h-[60px] w-full rounded-xl border-2 border-slate-300 bg-slate-50 pl-12 pr-12 text-lg sm:text-xl font-bold text-slate-900 placeholder:text-base placeholder:font-medium placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-hidden shadow-2xs"
               />
               {searchQuery && (
                 <button
@@ -545,9 +562,9 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                     searchInputRef.current?.focus();
                   }}
                   aria-label="Limpar busca"
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 flex h-10 w-10 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 cursor-pointer"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 flex h-11 w-11 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/80 hover:text-slate-800 cursor-pointer"
                 >
-                  <X size={16} />
+                  <X size={20} />
                 </button>
               )}
             </div>
@@ -560,13 +577,13 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
               }}
               aria-label="Ler código de barras para buscar produto"
               title="Ler código de barras pela câmera para localizar produto"
-              className={`inline-flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+              className={`inline-flex h-[56px] w-[56px] sm:h-[60px] sm:w-[60px] shrink-0 items-center justify-center rounded-xl border-2 transition-colors cursor-pointer ${
                 searchScannerActive
                   ? 'border-emerald-600 bg-emerald-600 text-white'
                   : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
               }`}
             >
-              <Camera size={20} />
+              <Camera size={22} />
             </button>
           </div>
 
@@ -642,27 +659,33 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                     key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`}
                     type="button"
                     onClick={() => handleSelectProduct(prod)}
-                    className={`w-full px-3.5 py-3 text-left transition-colors cursor-pointer min-h-[68px] ${
+                    className={`w-full px-3.5 py-3.5 text-left transition-colors cursor-pointer min-h-[72px] ${
                       isSelected
-                        ? 'bg-emerald-50/90'
+                        ? 'bg-slate-900 text-white border-l-4 border-emerald-400 shadow-xs'
                         : 'bg-white hover:bg-slate-50 active:bg-slate-100'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <p
                         className={`text-sm font-bold leading-snug ${
-                          isSelected ? 'text-emerald-950' : 'text-slate-900'
+                          isSelected ? 'text-white' : 'text-slate-900'
                         }`}
                       >
                         {prod.description}
                       </p>
                       {isSelected && (
-                        <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-emerald-600" />
+                        <CheckCircle2 size={20} className="mt-0.5 shrink-0 text-emerald-400" />
                       )}
                     </div>
 
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 font-mono tabular-nums">
-                      <span className="font-bold text-slate-700">{prod.code}</span>
+                    <div
+                      className={`mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono tabular-nums ${
+                        isSelected ? 'text-slate-300' : 'text-slate-500'
+                      }`}
+                    >
+                      <span className={`font-bold ${isSelected ? 'text-emerald-300' : 'text-slate-700'}`}>
+                        {prod.code}
+                      </span>
                       {prod.referenceCode && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -672,9 +695,11 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                       <span aria-hidden="true">·</span>
                       <span>{prod.unit}</span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-sans text-slate-600">{prod.family}</span>
+                      <span className={`font-sans ${isSelected ? 'text-slate-200' : 'text-slate-600'}`}>
+                        {prod.family}
+                      </span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-semibold text-slate-700">
+                      <span className={`font-semibold ${isSelected ? 'text-white' : 'text-slate-700'}`}>
                         {formatCurrency(prod.companySalePrice)}
                       </span>
                       <span aria-hidden="true">·</span>
@@ -683,11 +708,11 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
 
                     <div className="mt-1 text-xs font-mono tabular-nums">
                       {prod.barcode ? (
-                        <span className="text-emerald-700 font-semibold">
+                        <span className={`font-semibold ${isSelected ? 'text-emerald-300' : 'text-emerald-700'}`}>
                           Barras atual: {prod.barcode}
                         </span>
                       ) : (
-                        <span className="text-amber-700 font-medium font-sans">
+                        <span className={`font-medium font-sans ${isSelected ? 'text-amber-300' : 'text-amber-700'}`}>
                           Sem código de barras cadastrado
                         </span>
                       )}
@@ -723,41 +748,46 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
             </div>
           ) : (
             <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-5">
-              {/* Produto selecionado em destaque */}
-              <div className="flex flex-col gap-2 border-b border-slate-100 pb-4 sm:flex-row sm:items-start sm:justify-between">
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-emerald-700">
-                    Produto selecionado
-                  </p>
-                  <h2 className="mt-0.5 text-base sm:text-lg font-bold text-slate-900 leading-snug">
+              {/* Produto selecionado em destaque escuro de alto contraste */}
+              <div className="rounded-2xl bg-slate-900 text-white p-4 sm:p-5 border border-slate-800 shadow-md flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-400 shrink-0" />
+                    <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-400">
+                      Produto selecionado
+                    </p>
+                  </div>
+                  <h2 className="mt-1.5 text-lg sm:text-xl font-extrabold text-white leading-snug">
                     {selectedProduct.description}
                   </h2>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 font-mono tabular-nums">
-                    <span className="font-bold text-slate-900">Cód: {selectedProduct.code}</span>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs sm:text-sm text-slate-300 font-mono tabular-nums">
+                    <span className="rounded-md bg-emerald-500/20 border border-emerald-400/30 px-2 py-0.5 font-bold text-emerald-300">
+                      Cód: {selectedProduct.code}
+                    </span>
                     {selectedProduct.referenceCode && (
                       <>
-                        <span aria-hidden="true">·</span>
+                        <span aria-hidden="true" className="text-slate-600">·</span>
                         <span>Ref: {selectedProduct.referenceCode}</span>
                       </>
                     )}
-                    <span aria-hidden="true">·</span>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
                     <span>{selectedProduct.unit}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-sans">{selectedProduct.family} / {selectedProduct.group}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-bold text-slate-800">
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                    <span className="font-sans text-slate-200">{selectedProduct.family} / {selectedProduct.group}</span>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                    <span className="font-bold text-white">
                       {formatCurrency(selectedProduct.companySalePrice)}
                     </span>
-                    <span aria-hidden="true">·</span>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
                     <span>Estoque: {formatQuantity(selectedProduct.companyAvailableStock)}</span>
                   </div>
-                  <div className="mt-2 text-xs">
+                  <div className="mt-2.5 pt-2.5 border-t border-slate-800 text-xs sm:text-sm">
                     {selectedProduct.barcode ? (
-                      <span className="font-mono font-bold text-amber-800">
+                      <span className="font-mono font-bold text-amber-300">
                         Código atual cadastrado: {selectedProduct.barcode}
                       </span>
                     ) : (
-                      <span className="text-slate-500">
+                      <span className="text-slate-300">
                         Este produto ainda não possui código de barras cadastrado.
                       </span>
                     )}
@@ -767,7 +797,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                 <button
                   type="button"
                   onClick={handleNextProductContinuous}
-                  className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 transition-colors hover:bg-slate-50 cursor-pointer"
+                  className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-bold text-white transition-colors hover:bg-slate-700 cursor-pointer"
                 >
                   <ArrowLeft size={15} />
                   Trocar produto
