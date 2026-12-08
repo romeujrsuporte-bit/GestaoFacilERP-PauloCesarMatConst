@@ -22,6 +22,9 @@ import {
   NormalizedScannerFormat,
 } from '../../services/barcodeDecoderEngine';
 import { normalizeBarcodeInput } from '../../services/barcodeScanService';
+import { releaseCameraStream } from './cameraStreamCleanup';
+
+export { releaseCameraStream };
 
 export interface CameraScanResult {
   rawValue: string;
@@ -32,6 +35,7 @@ export interface CameraScanResult {
 interface CameraBarcodeScannerProps {
   active: boolean;
   paused?: boolean;
+  stopOnDetect?: boolean;
   onActiveChange: (active: boolean) => void;
   onDetected: (result: CameraScanResult) => void;
   cooldownMs?: number;
@@ -314,6 +318,7 @@ function computeScanCropRect(
 export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   active,
   paused = false,
+  stopOnDetect = true,
   onActiveChange,
   onDetected,
   cooldownMs = 2500,
@@ -328,7 +333,11 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   const hintTimerRef = useRef<number | null>(null);
   const mountedRef = useRef<boolean>(true);
   const pausedRef = useRef<boolean>(paused);
+  const stopOnDetectRef = useRef<boolean>(stopOnDetect);
+  const sessionCancelledRef = useRef<boolean>(false);
+  const captureLockedRef = useRef<boolean>(false);
   const onDetectedRef = useRef(onDetected);
+  const onActiveChangeRef = useRef(onActiveChange);
   const lastReadRef = useRef<{ value: string; timestamp: number }>({ value: '', timestamp: 0 });
   const soundEnabledRef = useRef<boolean>(true);
   // Armazena o deviceId ativo em ref para NUNCA disparar reinicialização duplicada da câmera
@@ -360,14 +369,24 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   }, [paused]);
 
   useEffect(() => {
+    stopOnDetectRef.current = stopOnDetect;
+  }, [stopOnDetect]);
+
+  useEffect(() => {
     onDetectedRef.current = onDetected;
   }, [onDetected]);
+
+  useEffect(() => {
+    onActiveChangeRef.current = onActiveChange;
+  }, [onActiveChange]);
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
 
   const stopCameraResources = useCallback(() => {
+    sessionCancelledRef.current = true;
+
     if (scanTimerRef.current !== null) {
       window.clearTimeout(scanTimerRef.current);
       scanTimerRef.current = null;
@@ -378,25 +397,8 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
       hintTimerRef.current = null;
     }
 
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => {
-        try {
-          track.stop();
-        } catch {
-          // Ignora falha ao parar track
-        }
-      });
-      streamRef.current = null;
-    }
-
-    if (videoRef.current) {
-      try {
-        videoRef.current.pause();
-        videoRef.current.srcObject = null;
-      } catch {
-        // Ignora erro ao limpar vídeo
-      }
-    }
+    releaseCameraStream(streamRef.current, videoRef.current);
+    streamRef.current = null;
 
     zoomCapsRef.current = null;
     setTorchOn(false);
@@ -409,19 +411,26 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   }, []);
 
   const handleRawDetection = useCallback(
-    (rawValue: string, format: NormalizedScannerFormat, engine: DecoderEngineId) => {
-      if (pausedRef.current) return;
+    (rawValue: string, format: NormalizedScannerFormat, engine: DecoderEngineId): boolean => {
+      if (pausedRef.current || captureLockedRef.current) return false;
       const cleaned = normalizeBarcodeInput(rawValue);
-      if (!cleaned) return;
+      if (!cleaned) return false;
 
       const now = Date.now();
       const last = lastReadRef.current;
-      // Evita leituras duplicadas consecutivas do mesmo código
+      // Evita leituras duplicadas consecutivas da mesma etiqueta
       if (last.value === cleaned && now - last.timestamp < cooldownMs) {
-        return;
+        return false;
       }
 
       lastReadRef.current = { value: cleaned, timestamp: now };
+
+      if (stopOnDetectRef.current) {
+        // Trava imediatamente novas leituras e libera TODAS as tracks da câmera ANTES de avançar a tela
+        captureLockedRef.current = true;
+        sessionCancelledRef.current = true;
+        stopCameraResources();
+      }
 
       if (soundEnabledRef.current) {
         playConfirmationBeep();
@@ -444,9 +453,14 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
         if (mountedRef.current) setLastRecognizedBadge(null);
       }, 2200);
 
+      if (stopOnDetectRef.current) {
+        onActiveChangeRef.current(false);
+      }
+
       onDetectedRef.current({ rawValue: cleaned, format, engine });
+      return true;
     },
-    [cooldownMs]
+    [cooldownMs, stopCameraResources]
   );
 
   const toggleTorch = async () => {
@@ -550,6 +564,10 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
 
     const startScanner = async () => {
       stopCameraResources();
+      sessionCancelledRef.current = false;
+      captureLockedRef.current = false;
+      // Limpa histórico de cooldown ao abrir nova sessão (permite "Ler Novamente" imediato na mesma etiqueta)
+      lastReadRef.current = { value: '', timestamp: 0 };
       setCameraError(null);
       setIsInitializing(true);
 
@@ -577,8 +595,8 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
 
         const stream = await acquireCameraStream(requestedDeviceId);
 
-        if (cancelled || !mountedRef.current) {
-          stream.getTracks().forEach((t) => t.stop());
+        if (cancelled || sessionCancelledRef.current || !mountedRef.current) {
+          releaseCameraStream(stream);
           return;
         }
 
@@ -654,10 +672,13 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
         }
 
         const hasVideoDimensions = await waitForVideoReady(videoEl, 4500);
-        if (cancelled || !mountedRef.current) return;
+        if (cancelled || sessionCancelledRef.current || !mountedRef.current) {
+          stopCameraResources();
+          return;
+        }
 
         if (!hasVideoDimensions) {
-          setIsInitializing(false);
+          stopCameraResources();
           setCameraError(
             'A câmera abriu, mas não enviou imagem de vídeo. Toque em "Alternar câmera" ou feche outros aplicativos usando a câmera.'
           );
@@ -671,7 +692,10 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
           nativeDetectorPromise,
         ]);
 
-        if (cancelled || !mountedRef.current) return;
+        if (cancelled || sessionCancelledRef.current || !mountedRef.current) {
+          stopCameraResources();
+          return;
+        }
 
         if (wasmReady && nativeDetector) {
           setEngineLabel('ZXing-C++ WASM + Nativo (EAN-13, EAN-8, UPC, Code 128, Code 39, ITF)');
@@ -710,7 +734,9 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
         let nativeDetectorInstance: NativeBarcodeDetectorInstance | null = nativeDetector;
 
         const runScanTick = async () => {
-          if (cancelled || !mountedRef.current) return;
+          if (cancelled || sessionCancelledRef.current || captureLockedRef.current || !mountedRef.current) {
+            return;
+          }
 
           if (
             pausedRef.current ||
@@ -752,12 +778,20 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
                 : Promise.resolve(null),
             ]);
 
-            if (cancelled || !mountedRef.current) return;
+            if (cancelled || sessionCancelledRef.current || captureLockedRef.current || !mountedRef.current) {
+              return;
+            }
 
             const chosen = wasmResult || nativeResult;
             if (chosen) {
-              scheduleHint();
-              handleRawDetection(chosen.rawValue, chosen.format, chosen.engine);
+              const accepted = handleRawDetection(chosen.rawValue, chosen.format, chosen.engine);
+              if (accepted && stopOnDetectRef.current) {
+                cancelled = true;
+                return;
+              }
+              if (accepted) {
+                scheduleHint();
+              }
             }
           } catch {
             // Desativa detector nativo apenas se ocorrer falha inesperada persistente; WASM continua ativo
@@ -766,7 +800,7 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
             inFlight = false;
           }
 
-          if (!cancelled && mountedRef.current) {
+          if (!cancelled && !sessionCancelledRef.current && !captureLockedRef.current && mountedRef.current) {
             const elapsed = performance.now() - startedAt;
             // Mantém cadência fluida (~8–10 quadros/s) sem travar a UI do celular
             const nextDelay = Math.max(70, 120 - elapsed);

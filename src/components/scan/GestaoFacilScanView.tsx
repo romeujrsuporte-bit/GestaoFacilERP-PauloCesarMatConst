@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Barcode,
   Camera,
+  CameraOff,
   CheckCircle2,
   CloudCheck,
   CloudOff,
@@ -69,7 +70,6 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
   // Modo de captura de código de barras
   const [captureTab, setCaptureTab] = useState<CaptureTab>('camera');
   const [cameraActive, setCameraActive] = useState<boolean>(false);
-  const [keepCameraInContinuousMode, setKeepCameraInContinuousMode] = useState<boolean>(true);
   const [manualInputMode, setManualInputMode] = useState<'numeric' | 'text'>('numeric');
 
   // Código capturado / digitado para conferência
@@ -80,7 +80,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
   const [confirmOverwrite, setConfirmOverwrite] = useState<boolean>(false);
   const [allowCustomCode128, setAllowCustomCode128] = useState<boolean>(false);
 
-  // Estado de gravação e cadastro contínuo
+  // Estado de gravação e feedback pós-salvamento
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [lastSaveFeedback, setLastSaveFeedback] = useState<{
     type: 'success_cloud' | 'success_offline' | 'error';
@@ -91,12 +91,14 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
   } | null>(null);
   const [sessionHistory, setSessionHistory] = useState<SessionSavedRecord[]>([]);
 
-  // Refs para foco ergonômico e captura de leitor Bluetooth / USB (keyboard wedge)
+  // Refs para foco ergonômico, bloqueio síncrono de duplo clique e captura Bluetooth / USB (keyboard wedge)
   const searchSectionRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const externalInputRef = useRef<HTMLInputElement | null>(null);
   const manualInputRef = useRef<HTMLInputElement | null>(null);
   const capturePanelRef = useRef<HTMLDivElement | null>(null);
+  const confirmationSectionRef = useRef<HTMLDivElement | null>(null);
+  const savingLockRef = useRef<boolean>(false);
   const wedgeBufferRef = useRef<string>('');
   const wedgeLastKeyAtRef = useRef<number>(0);
 
@@ -223,6 +225,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
 
   const handleSelectProduct = (prod: ScanProductSummary) => {
     setSearchScannerActive(false);
+    setCameraActive(false);
     setSelectedProductId(prod.id);
     setCapturedBarcode('');
     setDetectedFormatHint('');
@@ -243,8 +246,17 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
     (res: CameraScanResult) => {
       const normalized = normalizeBarcodeInput(res.rawValue);
       if (normalized.length < 3) return;
+      // Garante desligamento imediato da câmera e transição automática para a etapa de confirmação
+      setCameraActive(false);
+      setSearchScannerActive(false);
       applyCapturedCode(normalized, 'camera', res.format);
-      toast.info(`Código lido pela câmera: ${normalized}`, 'Leitura Realizada');
+      toast.info(`Código identificado: ${normalized}`, 'Código de Barras Identificado');
+
+      window.setTimeout(() => {
+        if (confirmationSectionRef.current) {
+          confirmationSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+      }, 60);
     },
     [applyCapturedCode]
   );
@@ -258,6 +270,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
       setFilterMode('all');
       setSearchQuery(normalized);
       setSearchScannerActive(false);
+      setCameraActive(false);
 
       const matches = repository.searchProducts(normalized, currentCompany.id, {
         filterMode: 'all',
@@ -315,16 +328,23 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
     setExternalBufferInput('');
   };
 
-  const handleClearCaptured = () => {
+  const handleRescan = () => {
     setCapturedBarcode('');
     setDetectedFormatHint('');
     setExternalBufferInput('');
     setConfirmOverwrite(false);
     setAllowCustomCode128(false);
     setLastSaveFeedback(null);
-    if (captureTab === 'leitor_externo') {
+
+    if (captureTab === 'camera') {
+      // Descarta leitura não confirmada e reativa a câmera imediatamente para nova leitura
+      setSearchScannerActive(false);
+      setCameraActive(true);
+    } else if (captureTab === 'leitor_externo') {
+      setCameraActive(false);
       window.setTimeout(() => externalInputRef.current?.focus(), 40);
     } else if (captureTab === 'manual') {
+      setCameraActive(false);
       window.setTimeout(() => manualInputRef.current?.focus(), 40);
     }
   };
@@ -341,25 +361,28 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
     }, 80);
   }, []);
 
-  const handleNextProductContinuous = () => {
+  const handleSearchAnotherProduct = () => {
     setSelectedProductId(null);
     setCapturedBarcode('');
     setDetectedFormatHint('');
     setExternalBufferInput('');
     setConfirmOverwrite(false);
     setAllowCustomCode128(false);
-    if (!keepCameraInContinuousMode) {
-      setCameraActive(false);
-    }
+    setLastSaveFeedback(null);
+    setCameraActive(false);
+    setSearchScannerActive(false);
     setSearchQuery('');
     focusProductSearchField();
   };
 
   const handleSaveBarcode = async () => {
     if (!selectedProduct || !assignmentCheck) return;
-    if (isSaving) return;
+    if (savingLockRef.current || isSaving) return;
 
+    savingLockRef.current = true;
     setIsSaving(true);
+    setCameraActive(false);
+    setSearchScannerActive(false);
     setLastSaveFeedback(null);
 
     try {
@@ -397,40 +420,47 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
           type: result.syncState === 'confirmed' ? 'success_cloud' : 'success_offline',
           title:
             result.syncState === 'confirmed'
-              ? 'Código de barras salvo e confirmado na nuvem'
-              : 'Código salvo localmente (pendente de sincronização)',
+              ? 'Código cadastrado com sucesso'
+              : 'Código cadastrado localmente (pendente de sincronização)',
           detail: result.message,
           barcode: result.savedBarcode,
           productLabel: `[${selectedProduct.code}] ${selectedProduct.description}`,
         });
 
         if (result.syncState === 'confirmed') {
-          toast.success(result.message, 'Gestão Fácil Scan');
+          toast.success('Código cadastrado com sucesso.', 'Gestão Fácil Scan');
         } else {
           toast.warning(result.message, 'Salvo Offline');
         }
 
-        // Limpa seleção e redireciona imediatamente o operador para o campo de busca de produtos
-        setSelectedProductId(null);
-        setSearchQuery('');
+        // Limpa o código pendente sem reativar a câmera automaticamente e mantém o produto atualizado visível na tela
         setCapturedBarcode('');
         setDetectedFormatHint('');
         setExternalBufferInput('');
         setConfirmOverwrite(false);
         setAllowCustomCode128(false);
-        if (!keepCameraInContinuousMode) {
-          setCameraActive(false);
-        }
-        focusProductSearchField();
+        setCameraActive(false);
+        setSearchScannerActive(false);
       } else {
+        // Mantém o código capturado preservado na tela para nova tentativa ou releitura
         setLastSaveFeedback({
           type: 'error',
-          title: 'Não foi possível concluir a gravação',
+          title: 'Não foi possível salvar o código de barras',
           detail: result.message,
         });
         toast.error(result.message, 'Falha ao Salvar');
       }
+    } catch (err: any) {
+      const fallbackMsg =
+        err?.message || 'Erro inesperado ao salvar o código de barras. Tente novamente.';
+      setLastSaveFeedback({
+        type: 'error',
+        title: 'Erro ao salvar o código de barras',
+        detail: fallbackMsg,
+      });
+      toast.error(fallbackMsg, 'Falha ao Salvar');
     } finally {
+      savingLockRef.current = false;
       setIsSaving(false);
     }
   };
@@ -443,8 +473,14 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
     (assignmentCheck?.status === 'ready_to_save' ||
       (assignmentCheck?.status === 'will_replace_existing' && confirmOverwrite));
 
-  // Pausa a decodificação automática enquanto há um código aguardando conferência
-  const isCameraPausedForReview = Boolean(capturedBarcode.trim()) || isSaving || !selectedProduct;
+  const hasPendingCapture = Boolean(capturedBarcode.trim() && assignmentCheck);
+  const hasPostSaveSuccess = Boolean(
+    selectedProduct && !hasPendingCapture && lastSaveFeedback && lastSaveFeedback.type !== 'error'
+  );
+  const isCameraConfirmationStage = Boolean(
+    selectedProduct && captureTab === 'camera' && hasPendingCapture
+  );
+  const isCameraPausedForReview = hasPendingCapture || isSaving || !selectedProduct;
 
   if (!canEditBarcodes) {
     return (
@@ -503,8 +539,8 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
         </div>
       </section>
 
-      {/* Banner de confirmação do último cadastro contínuo */}
-      {lastSaveFeedback && (
+      {/* Banner de confirmação exibido no topo apenas quando nenhum produto está selecionado */}
+      {!selectedProduct && lastSaveFeedback && (
         <section
           role="status"
           className={`rounded-2xl border p-4 shadow-xs ${
@@ -539,11 +575,11 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={handleNextProductContinuous}
+                  onClick={handleSearchAnotherProduct}
                   className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-700 cursor-pointer"
                 >
                   <Search size={15} />
-                  Localizar Próximo Produto
+                  Pesquisar Outro Produto
                 </button>
               </div>
             )}
@@ -623,6 +659,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
             <div className="pt-1">
               <CameraBarcodeScanner
                 active={searchScannerActive}
+                stopOnDetect={true}
                 onActiveChange={(next) => {
                   if (next) setCameraActive(false);
                   setSearchScannerActive(next);
@@ -781,11 +818,6 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
               <p className="mx-auto mt-1 max-w-md text-xs text-slate-500 leading-relaxed">
                 Localize o produto por código interno ou descrição e toque sobre ele para ler o código de barras pela câmera, coletor Bluetooth/USB ou digitação manual.
               </p>
-              {cameraActive && (
-                <p className="mt-3 text-xs font-semibold text-emerald-700">
-                  A câmera permanece preparada no modo contínuo assim que você selecionar o próximo produto.
-                </p>
-              )}
             </div>
           ) : (
             <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-5">
@@ -845,7 +877,11 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                     {selectedProduct.isMasterPack ? (
                       <>
                         {selectedProduct.masterPackDun14 ? (
-                          <span className="font-mono font-bold text-amber-300">
+                          <span
+                            className={`font-mono font-bold ${
+                              hasPostSaveSuccess ? 'text-emerald-300' : 'text-amber-300'
+                            }`}
+                          >
                             DUN-14 atual: {selectedProduct.masterPackDun14}
                           </span>
                         ) : (
@@ -860,7 +896,11 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                         )}
                       </>
                     ) : selectedProduct.barcode ? (
-                      <span className="font-mono font-bold text-amber-300">
+                      <span
+                        className={`font-mono font-bold ${
+                          hasPostSaveSuccess ? 'text-emerald-300' : 'text-amber-300'
+                        }`}
+                      >
                         Código atual cadastrado: {selectedProduct.barcode}
                       </span>
                     ) : (
@@ -873,7 +913,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={handleNextProductContinuous}
+                  onClick={handleSearchAnotherProduct}
                   className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-bold text-white transition-colors hover:bg-slate-700 cursor-pointer"
                 >
                   <ArrowLeft size={15} />
@@ -881,231 +921,348 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                 </button>
               </div>
 
-              {/* Passo 2: Escolher modo de leitura */}
-              <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-bold text-slate-900">
-                    2. Capturar Código de Barras
-                  </h3>
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={keepCameraInContinuousMode}
-                      onChange={(e) => setKeepCameraInContinuousMode(e.target.checked)}
-                      className="h-4 w-4 rounded border-slate-300 accent-emerald-600 cursor-pointer"
-                    />
-                    <span>Manter câmera ativa no modo contínuo</span>
-                  </label>
-                </div>
-
-                {/* Abas grandes de captura */}
-                <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1">
-                  <button
-                    type="button"
-                    onClick={() => setCaptureTab('camera')}
-                    className={`flex min-h-[46px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
-                      captureTab === 'camera'
-                        ? 'bg-white text-emerald-700 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <Camera size={16} />
-                    <span>Câmera</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCaptureTab('leitor_externo');
-                      setCameraActive(false);
-                    }}
-                    className={`flex min-h-[46px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
-                      captureTab === 'leitor_externo'
-                        ? 'bg-white text-emerald-700 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <Usb size={16} />
-                    <span>Leitor BT/USB</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCaptureTab('manual');
-                      setCameraActive(false);
-                    }}
-                    className={`flex min-h-[46px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
-                      captureTab === 'manual'
-                        ? 'bg-white text-emerald-700 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <Keyboard size={16} />
-                    <span>Manual</span>
-                  </button>
-                </div>
-
-                {/* A) Câmera do celular */}
-                {captureTab === 'camera' && (
-                  <CameraBarcodeScanner
-                    active={cameraActive}
-                    paused={isCameraPausedForReview}
-                    onActiveChange={(next) => {
-                      if (next) setSearchScannerActive(false);
-                      setCameraActive(next);
-                    }}
-                    onDetected={handleCameraDetected}
-                  />
-                )}
-
-                {/* B) Leitor externo (Bluetooth HID / USB) */}
-                {captureTab === 'leitor_externo' && (
-                  <form
-                    onSubmit={handleExternalSubmit}
-                    className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3"
-                  >
-                    <div className="flex items-start gap-2.5">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
-                        <Usb size={18} />
-                      </div>
-                      <div className="text-xs text-slate-600">
-                        <p className="font-bold text-slate-900">
-                          Pronto para coletor Bluetooth ou leitor USB
-                        </p>
-                        <p className="mt-0.5">
-                          Aponte o leitor para a etiqueta e pressione o gatilho. O código será capturado automaticamente ao receber Enter/Tab, preservando zeros à esquerda.
-                        </p>
-                      </div>
+              {/* Etapa pós-gravação: exibe sucesso claro com produto atualizado e opção para cadastrar outro produto sem reativar a câmera */}
+              {hasPostSaveSuccess && lastSaveFeedback && (
+                <div
+                  role="status"
+                  className={`rounded-2xl border-2 p-4 sm:p-5 space-y-4 ${
+                    lastSaveFeedback.type === 'success_cloud'
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                      : 'border-amber-300 bg-amber-50 text-amber-950'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
+                        lastSaveFeedback.type === 'success_cloud'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-amber-600 text-white'
+                      }`}
+                    >
+                      {lastSaveFeedback.type === 'success_cloud' ? (
+                        <CheckCircle2 size={24} />
+                      ) : (
+                        <CloudOff size={22} />
+                      )}
                     </div>
-
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        ref={externalInputRef}
-                        type="text"
-                        inputMode="text"
-                        autoComplete="off"
-                        spellCheck={false}
-                        value={externalBufferInput}
-                        onChange={(e) => setExternalBufferInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Tab' && externalBufferInput.trim().length >= 3) {
-                            e.preventDefault();
-                            handleExternalSubmit();
-                          }
-                        }}
-                        placeholder="Aguardando leitura do coletor Bluetooth / USB..."
-                        className="min-h-[52px] flex-1 rounded-xl border border-slate-300 bg-white px-4 font-mono text-base font-bold tracking-wide text-slate-900 placeholder:font-sans placeholder:text-sm placeholder:font-normal placeholder:text-slate-400 focus:border-emerald-500 focus:outline-hidden tabular-nums"
-                      />
-                      <button
-                        type="submit"
-                        disabled={!externalBufferInput.trim()}
-                        className="min-h-[52px] rounded-xl bg-slate-900 px-5 text-xs font-bold text-white transition-colors hover:bg-slate-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                      >
-                        Capturar
-                      </button>
-                    </div>
-                  </form>
-                )}
-
-                {/* C) Digitação manual (preservando zeros à esquerda) */}
-                {captureTab === 'manual' && (
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <p className="text-xs font-semibold text-slate-700">
-                        Digite o código exatamente como impresso (zeros à esquerda são preservados)
+                    <div className="min-w-0 flex-1">
+                      <h3 className="text-base sm:text-lg font-extrabold tracking-tight">
+                        {lastSaveFeedback.title}
+                      </h3>
+                      <p className="mt-0.5 text-xs sm:text-sm opacity-90">
+                        {lastSaveFeedback.detail}
                       </p>
-                      <div className="flex items-center gap-1 rounded-lg bg-slate-200/80 p-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setManualInputMode('numeric')}
-                          className={`min-h-[34px] rounded-md px-2.5 text-xs font-bold transition-colors cursor-pointer ${
-                            manualInputMode === 'numeric'
-                              ? 'bg-white text-slate-900 shadow-2xs'
-                              : 'text-slate-600'
-                          }`}
-                        >
-                          123 Numérico
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setManualInputMode('text')}
-                          className={`min-h-[34px] rounded-md px-2.5 text-xs font-bold transition-colors cursor-pointer ${
-                            manualInputMode === 'text'
-                              ? 'bg-white text-slate-900 shadow-2xs'
-                              : 'text-slate-600'
-                          }`}
-                        >
-                          ABC Code 128
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="relative">
-                      <input
-                        ref={manualInputRef}
-                        type="text"
-                        inputMode={manualInputMode}
-                        autoComplete="off"
-                        spellCheck={false}
-                        value={capturedBarcode}
-                        onChange={(e) => {
-                          setCapturedBarcode(e.target.value);
-                          setCaptureSource('manual');
-                          setDetectedFormatHint('');
-                          setConfirmOverwrite(false);
-                          setAllowCustomCode128(false);
-                          setLastSaveFeedback(null);
-                        }}
-                        placeholder="Ex.: 0789123456789 ou 7891000100103"
-                        className="min-h-[54px] w-full rounded-xl border border-slate-300 bg-white px-4 pr-20 font-mono text-lg font-bold tracking-wider text-slate-900 placeholder:font-sans placeholder:text-sm placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:border-emerald-500 focus:outline-hidden tabular-nums"
-                      />
-                      <span className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 font-mono text-xs font-semibold text-slate-400 tabular-nums">
-                        {normalizeBarcodeInput(capturedBarcode).length} car.
-                      </span>
+                      {lastSaveFeedback.barcode && (
+                        <div className="mt-2.5 rounded-xl border border-emerald-200/80 bg-white px-3.5 py-2.5">
+                          <span className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                            {selectedProduct.isMasterPack ? 'DUN-14 associado' : 'Código de barras associado'}
+                          </span>
+                          <span className="mt-0.5 block font-mono text-xl sm:text-2xl font-extrabold tracking-wider text-slate-950 break-all tabular-nums">
+                            {lastSaveFeedback.barcode}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
-                )}
-              </div>
 
-              {/* Passo 3: Conferência obrigatória antes da gravação */}
-              {capturedBarcode.trim() && assignmentCheck && (
-                <div className="space-y-4 border-t border-slate-200 pt-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-bold text-slate-900">
-                      3. Conferência Antes da Gravação
-                    </h3>
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
                     <button
                       type="button"
-                      onClick={handleClearCaptured}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                      onClick={handleSearchAnotherProduct}
+                      className="inline-flex min-h-[52px] w-full sm:flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 text-sm sm:text-base font-extrabold text-white shadow-xs transition-colors hover:bg-emerald-700 cursor-pointer"
                     >
-                      <RefreshCw size={14} />
-                      Ler / digitar outro
+                      <Search size={18} />
+                      Pesquisar / Cadastrar Outro Produto
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLastSaveFeedback(null);
+                        setCameraActive(false);
+                      }}
+                      className="inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 text-xs sm:text-sm font-bold text-slate-700 transition-colors hover:bg-slate-50 cursor-pointer"
+                    >
+                      <RefreshCw size={15} />
+                      Alterar código deste produto
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Passo 2: Escolher modo de leitura (ocultado na confirmação via câmera para eliminar rolagem e manter câmera desligada) */}
+              {!hasPostSaveSuccess && !isCameraConfirmationStage && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      2. Capturar Código de Barras
+                    </h3>
+                    <span className="text-xs text-slate-500">
+                      {captureTab === 'camera'
+                        ? 'A câmera desliga automaticamente após ler o código'
+                        : captureTab === 'leitor_externo'
+                        ? 'Compatível com coletor Bluetooth HID e leitor USB'
+                        : 'Zeros à esquerda são preservados'}
+                    </span>
+                  </div>
+
+                  {/* Abas grandes de captura */}
+                  <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setCaptureTab('camera')}
+                      className={`flex min-h-[46px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                        captureTab === 'camera'
+                          ? 'bg-white text-emerald-700 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Camera size={16} />
+                      <span>Câmera</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCaptureTab('leitor_externo');
+                        setCameraActive(false);
+                      }}
+                      className={`flex min-h-[46px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                        captureTab === 'leitor_externo'
+                          ? 'bg-white text-emerald-700 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Usb size={16} />
+                      <span>Leitor BT/USB</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCaptureTab('manual');
+                        setCameraActive(false);
+                      }}
+                      className={`flex min-h-[46px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                        captureTab === 'manual'
+                          ? 'bg-white text-emerald-700 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Keyboard size={16} />
+                      <span>Manual</span>
                     </button>
                   </div>
 
-                  {/* Resumo limpo da associação a ser gravada */}
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5">
+                  {/* A) Câmera do celular */}
+                  {captureTab === 'camera' && (
+                    <CameraBarcodeScanner
+                      active={cameraActive}
+                      stopOnDetect={true}
+                      paused={isCameraPausedForReview}
+                      onActiveChange={(next) => {
+                        if (next) setSearchScannerActive(false);
+                        setCameraActive(next);
+                      }}
+                      onDetected={handleCameraDetected}
+                    />
+                  )}
+
+                  {/* B) Leitor externo (Bluetooth HID / USB) */}
+                  {captureTab === 'leitor_externo' && (
+                    <form
+                      onSubmit={handleExternalSubmit}
+                      className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
+                          <Usb size={18} />
+                        </div>
+                        <div className="text-xs text-slate-600">
+                          <p className="font-bold text-slate-900">
+                            Pronto para coletor Bluetooth ou leitor USB
+                          </p>
+                          <p className="mt-0.5">
+                            Aponte o leitor para a etiqueta e pressione o gatilho. O código será capturado automaticamente ao receber Enter/Tab, preservando zeros à esquerda.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          ref={externalInputRef}
+                          type="text"
+                          inputMode="text"
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={externalBufferInput}
+                          onChange={(e) => setExternalBufferInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Tab' && externalBufferInput.trim().length >= 3) {
+                              e.preventDefault();
+                              handleExternalSubmit();
+                            }
+                          }}
+                          placeholder="Aguardando leitura do coletor Bluetooth / USB..."
+                          className="min-h-[52px] flex-1 rounded-xl border border-slate-300 bg-white px-4 font-mono text-base font-bold tracking-wide text-slate-900 placeholder:font-sans placeholder:text-sm placeholder:font-normal placeholder:text-slate-400 focus:border-emerald-500 focus:outline-hidden tabular-nums"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!externalBufferInput.trim()}
+                          className="min-h-[52px] rounded-xl bg-slate-900 px-5 text-xs font-bold text-white transition-colors hover:bg-slate-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                        >
+                          Capturar
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {/* C) Digitação manual (preservando zeros à esquerda) */}
+                  {captureTab === 'manual' && (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-slate-700">
+                          Digite o código exatamente como impresso (zeros à esquerda são preservados)
+                        </p>
+                        <div className="flex items-center gap-1 rounded-lg bg-slate-200/80 p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setManualInputMode('numeric')}
+                            className={`min-h-[34px] rounded-md px-2.5 text-xs font-bold transition-colors cursor-pointer ${
+                              manualInputMode === 'numeric'
+                                ? 'bg-white text-slate-900 shadow-2xs'
+                                : 'text-slate-600'
+                            }`}
+                          >
+                            123 Numérico
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setManualInputMode('text')}
+                            className={`min-h-[34px] rounded-md px-2.5 text-xs font-bold transition-colors cursor-pointer ${
+                              manualInputMode === 'text'
+                                ? 'bg-white text-slate-900 shadow-2xs'
+                                : 'text-slate-600'
+                            }`}
+                          >
+                            ABC Code 128
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="relative">
+                        <input
+                          ref={manualInputRef}
+                          type="text"
+                          inputMode={manualInputMode}
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={capturedBarcode}
+                          onChange={(e) => {
+                            setCapturedBarcode(e.target.value);
+                            setCaptureSource('manual');
+                            setDetectedFormatHint('');
+                            setConfirmOverwrite(false);
+                            setAllowCustomCode128(false);
+                            setLastSaveFeedback(null);
+                          }}
+                          placeholder="Ex.: 0789123456789 ou 7891000100103"
+                          className="min-h-[54px] w-full rounded-xl border border-slate-300 bg-white px-4 pr-20 font-mono text-lg font-bold tracking-wider text-slate-900 placeholder:font-sans placeholder:text-sm placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:border-emerald-500 focus:outline-hidden tabular-nums"
+                        />
+                        <span className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 font-mono text-xs font-semibold text-slate-400 tabular-nums">
+                          {normalizeBarcodeInput(capturedBarcode).length} car.
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Passo 3: Tela de Confirmação — CÓDIGO DE BARRAS IDENTIFICADO (câmera desligada) */}
+              {hasPendingCapture && assignmentCheck && (
+                <div
+                  ref={confirmationSectionRef}
+                  className={`scroll-mt-4 space-y-4 ${
+                    isCameraConfirmationStage ? '' : 'border-t border-slate-200 pt-4'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 size={20} className="shrink-0 text-emerald-600" />
+                      <h3 className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900">
+                        CÓDIGO DE BARRAS IDENTIFICADO
+                      </h3>
+                    </div>
+
+                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700">
+                      {captureSource === 'camera' ? (
+                        <>
+                          <CameraOff size={14} className="text-slate-600" />
+                          Câmera desligada
+                        </>
+                      ) : captureSource === 'leitor_externo' ? (
+                        <>
+                          <Usb size={14} className="text-emerald-700" />
+                          Leitor BT/USB
+                        </>
+                      ) : (
+                        <>
+                          <Keyboard size={14} className="text-slate-600" />
+                          Digitação manual
+                        </>
+                      )}
+                    </span>
+                  </div>
+
+                  {/* Card destacado com produto e código completo em fonte grande para conferência rápida no celular */}
+                  <div className="rounded-2xl border-2 border-emerald-200 bg-emerald-50/50 p-4 sm:p-5 space-y-3">
                     <div className="flex flex-col gap-0.5">
-                      <span className="text-xs text-slate-500">Produto</span>
-                      <span className="text-sm font-bold text-slate-900">
+                      <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                        Produto selecionado
+                      </span>
+                      <span className="text-sm sm:text-base font-bold text-slate-900">
                         [{selectedProduct.code}] {selectedProduct.description}
                       </span>
                     </div>
 
-                    <div className="flex flex-col gap-0.5 border-t border-slate-200/80 pt-2.5">
-                      <span className="text-xs text-slate-500">
-                        Código de barras identificado · {assignmentCheck.validation.format} ·{' '}
-                        {captureSource === 'camera'
-                          ? 'Câmera'
-                          : captureSource === 'leitor_externo'
-                          ? 'Leitor Externo'
-                          : 'Manual'}
-                      </span>
-                      <span className="font-mono text-xl sm:text-2xl font-extrabold tracking-wider text-slate-950 break-all tabular-nums">
+                    <div className="rounded-xl border border-emerald-200 bg-white p-3.5 sm:p-4 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                        <span className="font-semibold uppercase tracking-wide">
+                          {selectedProduct.isMasterPack
+                            ? 'Código DUN-14 capturado'
+                            : 'Código capturado'}
+                        </span>
+                        <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                          {effectiveTargetField === 'masterPackDun14'
+                            ? 'DUN-14'
+                            : assignmentCheck.validation.format !== 'INVALIDO'
+                            ? assignmentCheck.validation.format
+                            : detectedFormatHint
+                            ? detectedFormatHint.replace(/_/g, '-')
+                            : assignmentCheck.validation.format}
+                          {' · '}
+                          {(assignmentCheck.validation.normalized || capturedBarcode).length} dígitos/car.
+                        </span>
+                      </div>
+                      <p className="font-mono text-2xl sm:text-3xl font-extrabold tracking-wider text-slate-950 break-all tabular-nums select-all">
                         {assignmentCheck.validation.normalized || capturedBarcode}
-                      </span>
+                      </p>
                     </div>
                   </div>
+
+                  {/* Erro de salvamento (preserva o código capturado para nova tentativa) */}
+                  {lastSaveFeedback?.type === 'error' && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 rounded-xl border border-rose-300 bg-rose-50 p-4 text-rose-950"
+                    >
+                      <AlertTriangle size={20} className="mt-0.5 shrink-0 text-rose-600" />
+                      <div className="text-xs leading-relaxed">
+                        <p className="font-bold text-sm text-rose-800">{lastSaveFeedback.title}</p>
+                        <p className="mt-0.5">{lastSaveFeedback.detail}</p>
+                        <p className="mt-1 font-semibold text-rose-700">
+                          O código capturado foi mantido acima para você tentar salvar novamente.
+                        </p>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Avisos e bloqueios de validação / duplicidade */}
                   {assignmentCheck.status === 'invalid' && (
@@ -1217,7 +1374,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                     <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-emerald-900">
                       <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-emerald-600" />
                       <div className="text-xs leading-relaxed">
-                        <p className="font-bold">Pronto para gravar</p>
+                        <p className="font-bold">Confira o código acima e confirme para salvar</p>
                         <p className="mt-0.5">
                           {assignmentCheck.validation.warning || assignmentCheck.message}
                         </p>
@@ -1225,22 +1382,13 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                     </div>
                   )}
 
-                  {/* Botões de ação ergonômicos (>= 48px) */}
-                  <div className="flex flex-col-reverse gap-2.5 sm:flex-row sm:items-center sm:justify-end">
-                    <button
-                      type="button"
-                      onClick={handleClearCaptured}
-                      disabled={isSaving}
-                      className="min-h-[48px] rounded-xl border border-slate-300 bg-white px-5 text-sm font-bold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
-                    >
-                      Cancelar / Corrigir
-                    </button>
-
+                  {/* Botões de confirmação imediatos (botão principal primeiro no celular, acessível sem rolagem) */}
+                  <div className="flex flex-col gap-2.5 sm:flex-row-reverse sm:items-center sm:justify-between">
                     <button
                       type="button"
                       onClick={handleSaveBarcode}
                       disabled={!canConfirmSave}
-                      className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-xl bg-emerald-600 px-6 text-sm font-bold text-white shadow-xs transition-colors hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
+                      className="inline-flex min-h-[54px] w-full sm:flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-6 text-sm sm:text-base font-extrabold text-white shadow-sm transition-colors hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
                     >
                       {isSaving ? (
                         <>
@@ -1251,10 +1399,20 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                         <>
                           <CheckCircle2 size={18} />
                           {assignmentCheck.status === 'will_replace_existing'
-                            ? 'Confirmar Substituição'
-                            : 'Salvar Código de Barras'}
+                            ? 'CONFIRMAR SUBSTITUIÇÃO'
+                            : 'CONFIRMAR E SALVAR CÓDIGO'}
                         </>
                       )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleRescan}
+                      disabled={isSaving}
+                      className="inline-flex min-h-[50px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 text-sm font-bold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw size={16} />
+                      LER NOVAMENTE
                     </button>
                   </div>
                 </div>
