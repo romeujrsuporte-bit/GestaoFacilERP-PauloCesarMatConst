@@ -33,6 +33,7 @@ import { formatCurrency, formatQuantity } from '../../services/pricingEngine';
 import { getStockMovementTypeLabel } from '../../utils/orderUtils';
 import { toast } from '../../services/toast';
 import { compareSortText } from '../common/SortableHeader';
+import { matchesDun14Query } from '../../services/masterPackDunService';
 
 const normalizeStockSearch = (value: unknown): string =>
   String(value ?? '')
@@ -899,7 +900,8 @@ export const StockLocationsView: React.FC<{
           const matchesDesc = p.description?.toLowerCase().includes(query);
           const matchesCode = p.code?.toLowerCase().includes(query);
           const matchesBarcode = p.barcode?.toLowerCase().includes(query);
-          if (!matchesDesc && !matchesCode && !matchesBarcode) return false;
+          const matchesDun14 = matchesDun14Query(p, movSearchProd.trim());
+          if (!matchesDesc && !matchesCode && !matchesBarcode && !matchesDun14) return false;
         }
 
         const effectiveMinStock = isSpecificCompany
@@ -1391,7 +1393,8 @@ export const StockLocationsView: React.FC<{
               normDesc.includes(normalizedSearch) ||
               normCode.includes(normalizedSearch) ||
               (normRef.length > 0 && normRef.includes(normalizedSearch)) ||
-              (normBarcode.length > 0 && normBarcode.includes(normalizedSearch))
+              (normBarcode.length > 0 && normBarcode.includes(normalizedSearch)) ||
+              matchesDun14Query(p, inventorySearchTerm.trim())
             );
           })
           .sort((a, b) => {

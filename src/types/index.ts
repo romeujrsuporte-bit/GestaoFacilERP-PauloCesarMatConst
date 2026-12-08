@@ -142,6 +142,7 @@ export interface Product {
   masterPackAssociatedProductDescription?: string;
   masterPackUnits?: number;
   masterPackPackagingType?: 'caixa' | 'pacote' | 'fardo' | 'display' | 'kit' | 'outro';
+  masterPackDun14?: string; // Código de barras DUN-14 / GTIN-14 exclusivo da embalagem fechada (armazenado como STRING preservando zeros à esquerda)
 
   // CONTROLE DE DESCONTO MÁXIMO PERMITIDO POR PRODUTO
   maxDiscountEnabled?: boolean; // Ativa ou desativa o limite individual de desconto para este produto

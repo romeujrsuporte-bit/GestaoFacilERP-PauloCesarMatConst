@@ -17,6 +17,11 @@ import {
   MarketAreaItem,
   DeliveryRoute,
 } from '../types';
+import {
+  findDun14Conflict,
+  normalizeDun14Input,
+  validateDun14,
+} from './masterPackDunService';
 
 export interface ValidationIssue {
   rowNumber: number;
@@ -964,6 +969,38 @@ export class ExcelService {
         ? (pkgTypeRaw as 'caixa' | 'pacote' | 'fardo' | 'display' | 'kit' | 'outro')
         : 'caixa';
 
+      const rawDun14Cell = this.getRowCell(row, normRow, [
+        'CodigoDUN14',
+        'Código DUN-14',
+        'CodigoDUN',
+        'DUN14',
+        'DUN-14',
+        'masterPackDun14',
+      ]);
+      const masterPackDun14 = isMasterPack ? normalizeDun14Input(rawDun14Cell) : '';
+      if (isMasterPack && masterPackDun14) {
+        const dunCheck = validateDun14(masterPackDun14);
+        if (!dunCheck.valid) {
+          issues.push({
+            rowNumber,
+            field: 'CodigoDUN14',
+            message: dunCheck.error || 'Código DUN-14 inválido.',
+            severity: 'error',
+          });
+        } else {
+          const existingCodeProd = existingProducts.find((p) => p.code.toUpperCase() === code.toUpperCase());
+          const conflict = findDun14Conflict(masterPackDun14, existingProducts, existingCodeProd?.id);
+          if (conflict) {
+            issues.push({
+              rowNumber,
+              field: 'CodigoDUN14',
+              message: `Código DUN-14 "${masterPackDun14}" já cadastrado na Embalagem Master [${conflict.code}] ${conflict.description}.`,
+              severity: 'error',
+            });
+          }
+        }
+      }
+
       if (!code) {
         issues.push({ rowNumber, field: 'Codigo', message: 'Código interno é obrigatório.', severity: 'error' });
       }
@@ -1121,6 +1158,7 @@ export class ExcelService {
           masterPackAssociatedProductId: isMasterPack && assocProd && !assocProd.id.startsWith('pending-') ? assocProd.id : undefined,
           masterPackUnits: isMasterPack ? masterPackUnits : undefined,
           masterPackPackagingType: isMasterPack ? masterPackPackagingType : undefined,
+          masterPackDun14: isMasterPack && masterPackDun14 ? masterPackDun14 : undefined,
           companyPrices,
           targetCompanyId: matchedCompany?.id,
           targetCompanyName: matchedCompany?.tradeName || matchedCompany?.name || companyRaw || undefined,
@@ -1578,6 +1616,7 @@ export class ExcelService {
         'DescricaoProdutoAssociado': p.masterPackAssociatedProductDescription || '',
         'UnidadesPorEmbalagem': p.isMasterPack ? (p.masterPackUnits || 10) : '',
         'TipoEmbalagem': p.isMasterPack ? (p.masterPackPackagingType || 'caixa') : '',
+        'CodigoDUN14': p.isMasterPack ? (p.masterPackDun14 || '') : '',
         'ImpostosPercent': p.taxPercent || 0,
         'DespesasOperacionaisPercent': p.operatingExpensesPercent || 0,
         'ComissaoPercent': p.salesCommissionPercent || 0,
@@ -1612,6 +1651,7 @@ export class ExcelService {
               'DescricaoProdutoAssociado': p.masterPackAssociatedProductDescription || '',
               'UnidadesPorEmbalagem': p.isMasterPack ? (p.masterPackUnits || 10) : '',
               'TipoEmbalagem': p.isMasterPack ? (p.masterPackPackagingType || 'caixa') : '',
+              'CodigoDUN14': p.isMasterPack ? (p.masterPackDun14 || '') : '',
               'ImpostosPercent': p.taxPercent || 0,
               'DespesasOperacionaisPercent': p.operatingExpensesPercent || 0,
               'ComissaoPercent': p.salesCommissionPercent || 0,

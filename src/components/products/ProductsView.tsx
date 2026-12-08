@@ -34,6 +34,15 @@ import { ExcelService, ImportPreview } from '../../services/excelService';
 import { FirebaseSyncService } from '../../services/firebaseSync';
 import { toast } from '../../services/toast';
 import { formatProductMaxDiscountLabel } from '../../services/discountControl';
+import {
+  validateDun14,
+  findDun14Conflict,
+  normalizeDun14Input,
+  isExactDun14Match,
+  matchesDun14Query,
+  resolveProductByBarcodeOrDun,
+  getMasterPackPackagingLabel,
+} from '../../services/masterPackDunService';
 import { SortableTh, SortConfig, toggleSortConfig, compareSortValues, compareSortText } from '../common/SortableHeader';
 
 type ProductSortKey =
@@ -266,6 +275,7 @@ export const ProductsView: React.FC = () => {
     masterPackAssociatedProductDescription: '',
     masterPackUnits: 10,
     masterPackPackagingType: 'caixa',
+    masterPackDun14: '',
     maxDiscountEnabled: false,
     maxDiscountType: 'percent',
     maxDiscountValue: 0,
@@ -323,6 +333,7 @@ export const ProductsView: React.FC = () => {
 
     if (
       matchesBarcodeQuery(p.barcode, query) ||
+      matchesDun14Query(p, query) ||
       matchesBarcodeQuery(p.code, query) ||
       matchesBarcodeQuery(p.referenceCode, query) ||
       matchesBarcodeQuery(p.supplierCode, query)
@@ -338,12 +349,19 @@ export const ProductsView: React.FC = () => {
     return false;
   };
 
+  // Resolução hierárquica de códigos de barras: 1) EAN unitário / existente -> 2) DUN-14 de Embalagem Master
+  const barcodeOrDunResolution = useMemo(() => {
+    if (!isSearching) return null;
+    return resolveProductByBarcodeOrDun(trimmedSearch, dbState.products, { includeInactive: true });
+  }, [isSearching, trimmedSearch, dbState.products]);
+
   const hasExactShortMatch = useMemo(() => {
     if (!isSearching || trimmedSearch.length >= 3) return false;
     const normalizedQuery = normalizeSearchText(trimmedSearch);
     return dbState.products.some(
       (p) =>
         isExactBarcodeMatch(p.barcode, trimmedSearch) ||
+        isExactDun14Match(p, trimmedSearch) ||
         normalizeSearchText(p.code) === normalizedQuery
     );
   }, [dbState.products, isSearching, trimmedSearch]);
@@ -367,11 +385,20 @@ export const ProductsView: React.FC = () => {
     if (isSearchTooShort) return [];
 
     if (isSearching) {
+      // Se o código digitado/bipado corresponde exatamente a um DUN-14 (sem colisão com EAN unitário),
+      // prioriza a Embalagem Master correspondente preservando zeros à esquerda.
+      if (barcodeOrDunResolution?.matchKind === 'DUN-14') {
+        const masterMatch = barcodeOrDunResolution.product;
+        const inActiveFilters = baseFilteredProducts.some((p) => p.id === masterMatch.id);
+        return inActiveFilters ? [masterMatch] : [masterMatch];
+      }
+
       if (trimmedSearch.length < 3) {
         const normalizedQuery = normalizeSearchText(trimmedSearch);
         return baseFilteredProducts.filter(
           (p) =>
             isExactBarcodeMatch(p.barcode, trimmedSearch) ||
+            isExactDun14Match(p, trimmedSearch) ||
             normalizeSearchText(p.code) === normalizedQuery
         );
       }
@@ -384,14 +411,16 @@ export const ProductsView: React.FC = () => {
         return matchesInActiveFilters;
       }
 
-      // Se houver um código de barras bipado/digitado e os filtros de Família/Tipo/Embalagem
+      // Se houver um código de barras bipado/digitado (EAN ou DUN-14) e os filtros de Família/Tipo/Embalagem
       // estiverem ocultando o produto, localiza diretamente em todo o catálogo
       const queryDigits = extractDigits(trimmedSearch);
       if (queryDigits.length >= 6) {
         const globalBarcodeMatches = dbState.products.filter(
           (p) =>
             isExactBarcodeMatch(p.barcode, trimmedSearch) ||
+            isExactDun14Match(p, trimmedSearch) ||
             matchesBarcodeQuery(p.barcode, trimmedSearch) ||
+            matchesDun14Query(p, trimmedSearch) ||
             isExactBarcodeMatch(p.referenceCode, trimmedSearch)
         );
         if (globalBarcodeMatches.length > 0) {
@@ -415,7 +444,7 @@ export const ProductsView: React.FC = () => {
           compareSortText(a.id, b.id, 'desc')
       )
       .slice(0, 20);
-  }, [baseFilteredProducts, dbState.products, isSearching, isSearchTooShort, trimmedSearch, showAllProducts, supplierCodesByProductId]);
+  }, [baseFilteredProducts, dbState.products, isSearching, isSearchTooShort, trimmedSearch, showAllProducts, supplierCodesByProductId, barcodeOrDunResolution]);
 
   const applyScannedBarcode = (rawScanned: string) => {
     const cleaned = normalizeBarcodeRaw(rawScanned);
@@ -596,6 +625,7 @@ export const ProductsView: React.FC = () => {
       masterPackAssociatedProductDescription: '',
       masterPackUnits: 10,
       masterPackPackagingType: 'caixa',
+      masterPackDun14: '',
       maxDiscountEnabled: false,
       maxDiscountType: 'percent',
       maxDiscountValue: 0,
@@ -639,6 +669,7 @@ export const ProductsView: React.FC = () => {
       masterPackAssociatedProductDescription: defaultAssoc?.description || '',
       masterPackUnits: 10,
       masterPackPackagingType: 'caixa',
+      masterPackDun14: '',
       maxDiscountEnabled: false,
       maxDiscountType: 'percent',
       maxDiscountValue: 0,
@@ -680,6 +711,7 @@ export const ProductsView: React.FC = () => {
       masterPackAssociatedProductDescription: product.description,
       masterPackUnits: units,
       masterPackPackagingType: 'caixa',
+      masterPackDun14: '',
       maxDiscountEnabled: false,
       maxDiscountType: 'percent',
       maxDiscountValue: 0,
@@ -707,6 +739,7 @@ export const ProductsView: React.FC = () => {
       masterPackAssociatedProductDescription: product.masterPackAssociatedProductDescription || '',
       masterPackUnits: product.masterPackUnits || 10,
       masterPackPackagingType: product.masterPackPackagingType || 'caixa',
+      masterPackDun14: normalizeDun14Input(product.masterPackDun14),
       maxDiscountEnabled: !!product.maxDiscountEnabled,
       maxDiscountType: product.maxDiscountType === 'value' ? 'value' : 'percent',
       maxDiscountValue: Number.isFinite(savedMaxDiscVal) && savedMaxDiscVal >= 0 ? savedMaxDiscVal : 0,
@@ -760,6 +793,7 @@ export const ProductsView: React.FC = () => {
       code: nextCode,
       description: duplicatedDescription,
       barcode: '',
+      masterPackDun14: '',
       companyPrices: clonedCompanyPrices,
     });
 
@@ -784,7 +818,11 @@ export const ProductsView: React.FC = () => {
       return;
     }
 
-    // Validações do recurso Embalagem Master
+    // Validações do recurso Embalagem Master (incluindo código DUN-14 independente do EAN)
+    const normalizedMasterPackDun14 = formData.isMasterPack
+      ? normalizeDun14Input(formData.masterPackDun14)
+      : '';
+
     if (formData.isMasterPack) {
       if (!formData.masterPackAssociatedProductId) {
         toast.warning('Por favor, selecione o Produto Unitário Associado que será vendido nesta Embalagem Master.', 'Embalagem Master');
@@ -797,6 +835,22 @@ export const ProductsView: React.FC = () => {
       if (formData.masterPackAssociatedProductId === editingProduct?.id) {
         toast.warning('A Embalagem Master não pode ser associada a ela mesma.', 'Embalagem Master');
         return;
+      }
+
+      if (normalizedMasterPackDun14) {
+        const dunCheck = validateDun14(normalizedMasterPackDun14);
+        if (!dunCheck.valid) {
+          toast.warning(dunCheck.error || 'Código DUN-14 inválido para o padrão GS1.', 'Código DUN-14 Inválido');
+          return;
+        }
+        const dunConflict = findDun14Conflict(normalizedMasterPackDun14, dbState.products, editingProduct?.id);
+        if (dunConflict) {
+          toast.warning(
+            `O código DUN-14 "${normalizedMasterPackDun14}" já está cadastrado na Embalagem Master [${dunConflict.code}] ${dunConflict.description}. Cada Embalagem Master deve possuir um código DUN-14 exclusivo.`,
+            'DUN-14 Duplicado'
+          );
+          return;
+        }
       }
     }
 
@@ -850,6 +904,7 @@ export const ProductsView: React.FC = () => {
         masterPackAssociatedProductDescription: formData.isMasterPack ? (assocProd?.description || formData.masterPackAssociatedProductDescription) : undefined,
         masterPackUnits: formData.isMasterPack ? Number(formData.masterPackUnits || 10) : undefined,
         masterPackPackagingType: formData.isMasterPack ? (formData.masterPackPackagingType || 'caixa') : undefined,
+        masterPackDun14: formData.isMasterPack && normalizedMasterPackDun14 ? normalizedMasterPackDun14 : undefined,
       };
 
       const isEditing = !!editingProduct;
@@ -1145,6 +1200,9 @@ export const ProductsView: React.FC = () => {
           masterPackAssociatedProductDescription: prodData.masterPackAssociatedProductDescription || currentProd.masterPackAssociatedProductDescription,
           masterPackUnits: prodData.masterPackUnits || currentProd.masterPackUnits,
           masterPackPackagingType: prodData.masterPackPackagingType || currentProd.masterPackPackagingType,
+          masterPackDun14: prodData.isMasterPack
+            ? (normalizeDun14Input(prodData.masterPackDun14) || normalizeDun14Input(currentProd.masterPackDun14) || undefined)
+            : undefined,
           updatedAt: nowIso,
         } as Product;
         state.products[existingIdx] = targetProduct;
@@ -1177,6 +1235,7 @@ export const ProductsView: React.FC = () => {
           masterPackAssociatedProductDescription: prodData.masterPackAssociatedProductDescription,
           masterPackUnits: prodData.masterPackUnits,
           masterPackPackagingType: prodData.masterPackPackagingType,
+          masterPackDun14: prodData.isMasterPack ? (normalizeDun14Input(prodData.masterPackDun14) || undefined) : undefined,
           companyPrices: prodData.companyPrices || {},
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -1548,6 +1607,48 @@ export const ProductsView: React.FC = () => {
         </div>
       </div>
 
+      {/* Banner de identificação quando a busca/leitura localizar uma Embalagem Master pelo código DUN-14 */}
+      {barcodeOrDunResolution?.matchKind === 'DUN-14' && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-start gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-amber-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+              <Boxes size={17} />
+            </div>
+            <div className="text-xs space-y-0.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-extrabold text-amber-950">Embalagem Master identificada</span>
+                <span className="font-mono text-[11px] font-bold bg-amber-200/80 text-amber-950 px-2 py-0.5 rounded border border-amber-300">
+                  Código identificado: DUN-14 ({barcodeOrDunResolution.matchedCode})
+                </span>
+              </div>
+              <div className="text-amber-900 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                <span>
+                  Produto:{' '}
+                  <strong className="text-slate-900">
+                    {barcodeOrDunResolution.associatedUnitCode ? `[${barcodeOrDunResolution.associatedUnitCode}] ` : ''}
+                    {barcodeOrDunResolution.associatedUnitDescription}
+                  </strong>
+                </span>
+                <span>•</span>
+                <span>
+                  Embalagem: <strong className="text-slate-900">{barcodeOrDunResolution.packagingTypeLabel}</strong>
+                </span>
+                <span>•</span>
+                <span>
+                  Quantidade por embalagem:{' '}
+                  <strong className="text-slate-900">{barcodeOrDunResolution.unitsPerPack} unidades</strong>
+                </span>
+              </div>
+            </div>
+          </div>
+          {barcodeOrDunResolution.associatedUnitProduct?.barcode && (
+            <div className="text-[11px] font-mono text-slate-600 bg-white px-2.5 py-1.5 rounded-lg border border-amber-200 shrink-0">
+              EAN unitário associado: <strong className="text-slate-900">{barcodeOrDunResolution.associatedUnitProduct.barcode}</strong>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Tabela de Produtos */}
       <div className="flex-1 min-h-0 flex flex-col bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
         <div ref={tableScrollRef} className="flex-1 min-h-[300px] overflow-auto">
@@ -1661,6 +1762,11 @@ export const ProductsView: React.FC = () => {
                             </span>
                           )}
                           {p.barcode && <span>• EAN: {p.barcode}</span>}
+                          {p.isMasterPack && p.masterPackDun14 && (
+                            <span className="font-mono text-amber-900 bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200 font-semibold">
+                              • DUN-14: {p.masterPackDun14}
+                            </span>
+                          )}
                           {p.hasComposition && (
                             <span className="text-[10px] bg-blue-50 text-blue-700 px-1.5 py-0.2 rounded-sm border border-blue-200 font-semibold">
                               Fabricação Própria
@@ -2420,6 +2526,7 @@ export const ProductsView: React.FC = () => {
                           masterPackAssociatedProductDescription: isChecked
                             ? formData.masterPackAssociatedProductDescription || defaultAssoc?.description || ''
                             : '',
+                          masterPackDun14: isChecked ? (formData.masterPackDun14 || '') : '',
                           description: isChecked && (!formData.description || formData.description.trim() === '') && defaultAssoc
                             ? `Caixa ${defaultAssoc.description} c/ 10 UN`
                             : formData.description,
@@ -2559,6 +2666,104 @@ export const ProductsView: React.FC = () => {
                           ))}
                         </div>
                       </div>
+
+                      {/* 4. Código de Barras DUN-14 (Embalagem Fechada) */}
+                      {(() => {
+                        const rawDun = formData.masterPackDun14 || '';
+                        const normalizedDun = normalizeDun14Input(rawDun);
+                        const dunValidation = validateDun14(rawDun);
+                        const dunConflict =
+                          normalizedDun && dunValidation.valid
+                            ? findDun14Conflict(normalizedDun, dbState.products, editingProduct?.id)
+                            : null;
+                        const hasDunError = Boolean(normalizedDun && (!dunValidation.valid || dunConflict));
+                        const isDunValid = Boolean(normalizedDun && dunValidation.valid && !dunConflict);
+
+                        return (
+                          <div className="sm:col-span-4 bg-white/85 border border-amber-300/90 rounded-xl p-3 space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="font-bold text-amber-950 text-xs flex items-center gap-1.5">
+                                <Barcode size={14} className="text-amber-700" />
+                                <span>Código de Barras DUN-14 (Embalagem Fechada)</span>
+                              </label>
+                              <span className="text-[10px] font-mono font-semibold text-slate-500">
+                                {normalizedDun.length}/14 dígitos (opcional)
+                              </span>
+                            </div>
+
+                            <div className="relative flex items-center">
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={14}
+                                value={rawDun}
+                                onChange={(e) => {
+                                  // Mantém estritamente como STRING preservando zeros à esquerda
+                                  setFormData({ ...formData, masterPackDun14: e.target.value });
+                                }}
+                                onBlur={() => {
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    masterPackDun14: normalizeDun14Input(prev.masterPackDun14),
+                                  }));
+                                }}
+                                onKeyDown={(e) => {
+                                  // Evita envio prematuro do formulário ao bipar com leitor USB HID
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    setFormData((prev) => ({
+                                      ...prev,
+                                      masterPackDun14: normalizeDun14Input(prev.masterPackDun14),
+                                    }));
+                                  }
+                                }}
+                                placeholder="Ex: 17891234567897 (14 dígitos padrão GS1 / GTIN-14)"
+                                className={`w-full pl-3 pr-9 py-2 bg-white border rounded-lg text-xs font-mono font-bold text-slate-900 focus:outline-hidden focus:ring-2 transition-colors ${
+                                  hasDunError
+                                    ? 'border-rose-400 focus:ring-rose-500 bg-rose-50/40'
+                                    : isDunValid
+                                    ? 'border-emerald-400 focus:ring-emerald-500 bg-emerald-50/30'
+                                    : 'border-amber-300 focus:ring-amber-500'
+                                }`}
+                              />
+                              {rawDun && (
+                                <button
+                                  type="button"
+                                  onClick={() => setFormData({ ...formData, masterPackDun14: '' })}
+                                  title="Remover código DUN-14"
+                                  className="absolute right-2 p-1 text-slate-400 hover:text-rose-600 rounded transition-colors cursor-pointer"
+                                >
+                                  <X size={14} />
+                                </button>
+                              )}
+                            </div>
+
+                            <p className="text-[11px] text-amber-900/90 leading-snug">
+                              Informe o código de barras da caixa ou pacote fechado. O código EAN do produto unitário permanece no cadastro principal.
+                            </p>
+
+                            {hasDunError && (
+                              <div className="flex items-start gap-1.5 text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                                <AlertTriangle size={13} className="shrink-0 mt-0.5 text-rose-600" />
+                                <span>
+                                  {dunConflict
+                                    ? `Este DUN-14 já está vinculado à Embalagem Master [${dunConflict.code}] ${dunConflict.description}.`
+                                    : dunValidation.error}
+                                </span>
+                              </div>
+                            )}
+
+                            {isDunValid && (
+                              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                                <CheckCircle2 size={13} className="shrink-0 text-emerald-600" />
+                                <span>
+                                  Código DUN-14 válido no padrão GS1 ({normalizedDun}) — independente do EAN unitário.
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {/* Resumo Dinâmico com Estoque do Associado e Sugestões de Preço */}
@@ -2570,6 +2775,8 @@ export const ProductsView: React.FC = () => {
                       const calculatedSale = Number((assoc.salePrice * units).toFixed(2));
                       const assocStock = StockEngine.getTotalProductStock(dbState.stockBalances, assoc.id);
                       const availablePacks = Math.floor(assocStock.available / units);
+                      const packLabel = getMasterPackPackagingLabel(formData.masterPackPackagingType);
+                      const currentDun = normalizeDun14Input(formData.masterPackDun14);
 
                       return (
                         <div className="bg-white/95 border border-amber-300 rounded-xl p-3 text-xs space-y-2 shadow-2xs">
@@ -2579,9 +2786,20 @@ export const ProductsView: React.FC = () => {
                               Produto associado: <span className="text-blue-700 font-mono font-extrabold">{assoc.code}</span> - {assoc.description}
                             </span>
                             <span className="text-[11px] font-black bg-emerald-100 text-emerald-900 px-2.5 py-0.5 rounded-full border border-emerald-300">
-                              Estoque Disponível da Caixa: {availablePacks} {formData.unit || 'CX'} ({assocStock.available} {assoc.unit} no unitário)
+                              Estoque Disponível da {packLabel}: {availablePacks} {formData.unit || 'CX'} ({assocStock.available} {assoc.unit} no unitário)
                             </span>
                           </div>
+
+                          {(assoc.barcode || currentDun) && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] pt-1 border-t border-slate-100">
+                              <span className="font-mono bg-slate-100 text-slate-700 px-2 py-0.5 rounded border border-slate-200">
+                                EAN Unitário: <strong>{assoc.barcode || 'Não informado'}</strong>
+                              </span>
+                              <span className="font-mono bg-amber-50 text-amber-900 px-2 py-0.5 rounded border border-amber-200">
+                                DUN-14 {packLabel} ({units} un): <strong>{currentDun || 'Não informado'}</strong>
+                              </span>
+                            </div>
+                          )}
 
                           <div className={`grid grid-cols-1 ${canViewCosts ? 'sm:grid-cols-2' : ''} gap-2 pt-1 border-t border-slate-100 text-[11px]`}>
                             {canViewCosts && (
@@ -2744,8 +2962,15 @@ export const ProductsView: React.FC = () => {
                 <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 text-xs text-amber-950 flex items-start gap-2.5 shadow-2xs">
                   <Boxes size={18} className="text-amber-700 shrink-0 mt-0.5" />
                   <div className="space-y-0.5">
-                    <div className="font-extrabold text-amber-900">
-                      Embalagem Master ({viewStockProduct.masterPackUnits} unidades por {viewStockProduct.unit})
+                    <div className="font-extrabold text-amber-900 flex items-center gap-2 flex-wrap">
+                      <span>
+                        Embalagem Master ({getMasterPackPackagingLabel(viewStockProduct.masterPackPackagingType)} • {viewStockProduct.masterPackUnits} unidades por {viewStockProduct.unit})
+                      </span>
+                      {viewStockProduct.masterPackDun14 && (
+                        <span className="font-mono text-[11px] bg-white px-2 py-0.5 rounded border border-amber-300 text-amber-950">
+                          DUN-14: {viewStockProduct.masterPackDun14}
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11px] text-amber-800 leading-relaxed">
                       O estoque desta embalagem é controlado e sincronizado diretamente através do produto unitário <strong className="font-mono text-amber-950">[{viewStockProduct.masterPackAssociatedProductCode}]</strong> ({viewStockProduct.masterPackAssociatedProductDescription}). Cada venda baixa {viewStockProduct.masterPackUnits} unidades no estoque da respectiva empresa da operação.

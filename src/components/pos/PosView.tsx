@@ -56,6 +56,12 @@ import { CustomerSearchCombobox } from '../orders/CustomerSearchCombobox';
 import { PosQuickCustomerModal } from './PosQuickCustomerModal';
 import { isBillableSaleOrder } from '../../utils/orderUtils';
 import {
+  formatDun14RecognitionSummary,
+  isExactDun14Match,
+  matchesDun14Query,
+  resolveProductByBarcodeOrDun,
+} from '../../services/masterPackDunService';
+import {
   SaleObservationAlerts,
   SaleObservationAlertItem,
   getProductSaleAlert,
@@ -761,7 +767,8 @@ export const PosView: React.FC<PosViewProps> = ({
             StockEngine.getProductPriceForCompany(p, currentCompany.id) > 0 &&
             (p.description.toLowerCase().includes(barcodeInput.toLowerCase().trim()) ||
               p.code.toLowerCase().includes(barcodeInput.toLowerCase().trim()) ||
-              (p.barcode && p.barcode.includes(barcodeInput.trim())))
+              (p.barcode && p.barcode.includes(barcodeInput.trim())) ||
+              matchesDun14Query(p, barcodeInput.trim()))
         )
       : [];
 
@@ -773,7 +780,8 @@ export const PosView: React.FC<PosViewProps> = ({
       (productLookupSearch === '' ||
         p.description.toLowerCase().includes(productLookupSearch.toLowerCase()) ||
         p.code.toLowerCase().includes(productLookupSearch.toLowerCase()) ||
-        p.barcode.includes(productLookupSearch))
+        p.barcode.includes(productLookupSearch) ||
+        matchesDun14Query(p, productLookupSearch))
   );
 
   // Métricas do Dashboard Informativo (Faturamento Vendas, Canais de Venda, Previsões Financeiras, Estoque Crítico)
@@ -818,12 +826,16 @@ export const PosView: React.FC<PosViewProps> = ({
     // Permite buscar todos os produtos ativos do catálogo
     const activeProducts = dbState.products.filter((p) => p.status === 'ativo');
 
-    // 1. Código de barras exato (EAN-13, EAN-8, UPC-A, UPC-E, Code 128)
-    let found = activeProducts.find((p) => p.barcode && p.barcode.trim().toLowerCase() === clean.toLowerCase());
-    if (found) return found;
+    // 1. Resolução hierárquica de códigos de barras: EAN unitário/existente primeiro -> DUN-14 de Embalagem Master depois (preservando zeros à esquerda)
+    const barcodeOrDun = resolveProductByBarcodeOrDun(clean, activeProducts);
+    if (barcodeOrDun) return barcodeOrDun.product;
 
-    // 2. Código de barras numérico (sem formatação ou espaços)
+    // 2. Código de barras numérico (sem formatação ou espaços) nos produtos unitários / existentes
     if (cleanDigits.length >= 4) {
+      let found = activeProducts.find(
+        (p) => !p.isMasterPack && p.barcode && p.barcode.replace(/\D/g, '') === cleanDigits
+      );
+      if (found) return found;
       found = activeProducts.find(
         (p) => p.barcode && p.barcode.replace(/\D/g, '') === cleanDigits
       );
@@ -831,7 +843,7 @@ export const PosView: React.FC<PosViewProps> = ({
     }
 
     // 3. Código interno do produto exato (case-insensitive) - ex: "PA-301" ou "pa-301"
-    found = activeProducts.find((p) => p.code && p.code.trim().toUpperCase() === cleanUpper);
+    let found = activeProducts.find((p) => p.code && p.code.trim().toUpperCase() === cleanUpper);
     if (found) return found;
 
     // 4. Código interno alfanumérico (sem hífens, pontos, espaços) - ex: "PA301" para "PA-301"
@@ -864,7 +876,8 @@ export const PosView: React.FC<PosViewProps> = ({
       (p) =>
         p.description.toLowerCase().includes(clean.toLowerCase()) ||
         p.code.toLowerCase().includes(clean.toLowerCase()) ||
-        (p.barcode && p.barcode.toLowerCase().includes(clean.toLowerCase()))
+        (p.barcode && p.barcode.toLowerCase().includes(clean.toLowerCase())) ||
+        matchesDun14Query(p, clean)
     );
 
     if (matches.length > 0) {
@@ -1065,9 +1078,18 @@ export const PosView: React.FC<PosViewProps> = ({
     const matched = findProductByCodeOrBarcode(cleanCode);
 
     if (matched) {
-      const isExactBarcodeScan = Boolean(matched.barcode && matched.barcode.trim() === cleanCode);
+      const dunResolution = resolveProductByBarcodeOrDun(cleanCode, dbState.products);
+      const isExactDunScan = isExactDun14Match(matched, cleanCode);
+      const isExactBarcodeScan =
+        Boolean(matched.barcode && matched.barcode.trim() === cleanCode) || isExactDunScan;
       if (isExactBarcodeScan || hasMultiplier) {
         handleAddToCart(matched, qty);
+        if (isExactDunScan && dunResolution?.matchKind === 'DUN-14') {
+          setFeedbackMessage({
+            type: 'success',
+            text: formatDun14RecognitionSummary(dunResolution),
+          });
+        }
       } else {
         handleSelectStagedPosProduct(matched);
       }
@@ -2375,6 +2397,7 @@ export const PosView: React.FC<PosViewProps> = ({
                               <div className="font-bold text-xs text-slate-900 truncate">{prod.description}</div>
                               <div className="text-[10px] text-slate-400">
                                 {prod.barcode ? `EAN: ${prod.barcode} • ` : ''}
+                                {prod.isMasterPack && prod.masterPackDun14 ? `DUN-14: ${prod.masterPackDun14} • ` : ''}
                                 Estoque no local: <strong className={stock.quantity <= 0 ? 'text-rose-600' : 'text-emerald-600'}>{formatQuantity(stock.quantity)} {prod.unit}</strong>
                               </div>
                             </div>
@@ -3427,6 +3450,9 @@ export const PosView: React.FC<PosViewProps> = ({
                         </div>
                         <div className="text-[11px] text-slate-400 mt-1 flex items-center gap-2">
                           {p.barcode && <span>EAN: {p.barcode} • </span>}
+                          {p.isMasterPack && p.masterPackDun14 && (
+                            <span className="text-amber-700 font-mono font-semibold">DUN-14: {p.masterPackDun14} • </span>
+                          )}
                           <span>Família: {p.family} • </span>
                           <span className={stock.quantity <= 0 ? 'text-rose-600 font-bold' : 'text-emerald-700 font-semibold'}>
                             Estoque Local: {formatQuantity(stock.quantity)} {p.unit} (Total: {formatQuantity(totalStock.physical)})

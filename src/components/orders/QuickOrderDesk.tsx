@@ -38,6 +38,7 @@ import { FullCustomerModal } from '../common/FullCustomerModal';
 import { CustomerSearchCombobox } from './CustomerSearchCombobox';
 import { toast } from '../../services/toast';
 import { formatBonusStockExitNote } from '../../utils/orderUtils';
+import { matchesDun14Query } from '../../services/masterPackDunService';
 
 interface QuickOrderDeskProps {
   onOrderFinished?: (order: Order) => void;
@@ -180,7 +181,8 @@ export const QuickOrderDesk: React.FC<QuickOrderDeskProps> = ({
     return (
       p.description.toLowerCase().includes(cleanQuery) ||
       p.code.toLowerCase().includes(cleanQuery) ||
-      (p.barcode && p.barcode.includes(cleanQuery))
+      (p.barcode && p.barcode.includes(cleanQuery)) ||
+      matchesDun14Query(p, searchQuery.trim())
     );
   });
 

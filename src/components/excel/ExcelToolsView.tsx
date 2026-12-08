@@ -288,6 +288,9 @@ export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNa
               masterPackAssociatedProductDescription: prodData.masterPackAssociatedProductDescription || currentProd.masterPackAssociatedProductDescription,
               masterPackUnits: prodData.masterPackUnits || currentProd.masterPackUnits,
               masterPackPackagingType: prodData.masterPackPackagingType || currentProd.masterPackPackagingType,
+              masterPackDun14: prodData.isMasterPack
+                ? (prodData.masterPackDun14 || currentProd.masterPackDun14 || undefined)
+                : undefined,
               updatedAt: nowIso,
             };
             state.products[existingIdx] = targetProduct;
@@ -321,6 +324,7 @@ export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNa
               masterPackAssociatedProductDescription: prodData.masterPackAssociatedProductDescription,
               masterPackUnits: prodData.masterPackUnits,
               masterPackPackagingType: prodData.masterPackPackagingType,
+              masterPackDun14: prodData.isMasterPack ? (prodData.masterPackDun14 || undefined) : undefined,
               companyPrices: prodData.companyPrices || {},
               createdAt: nowIso,
               updatedAt: nowIso,

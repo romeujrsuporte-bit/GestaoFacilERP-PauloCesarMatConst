@@ -14,6 +14,11 @@ import {
 import { Database } from '../../services/db';
 import { StockEngine } from '../../services/stockEngine';
 import { formatCurrency, formatQuantity } from '../../services/pricingEngine';
+import {
+  getMasterPackPackagingLabel,
+  isExactDun14Match,
+  matchesDun14Query,
+} from '../../services/masterPackDunService';
 import { Product } from '../../types';
 
 export interface PriceLookupModalProps {
@@ -167,15 +172,16 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
     if (!trimmedQuery) {
       return {
         mode: 'empty' as const,
-        results: [] as Array<{ product: Product; matchType: 'barcode' | 'code' | 'description' }>,
+        results: [] as Array<{ product: Product; matchType: 'barcode' | 'dun14' | 'code' | 'description' }>,
       };
     }
 
-    const exactMatches: Array<{ product: Product; matchType: 'barcode' | 'code' }> = [];
+    const exactMatches: Array<{ product: Product; matchType: 'barcode' | 'dun14' | 'code' }> = [];
     const exactSeenIds = new Set<string>();
 
-    // A) Correspondência exata por código de barras (imediata, independente da quantidade de caracteres)
+    // A1) Correspondência exata por código de barras (EAN) dos produtos unitários (prioridade máxima)
     for (const p of searchableProducts) {
+      if (p.isMasterPack) continue;
       const barcodeRaw = (p.barcode || '').trim();
       if (!barcodeRaw) continue;
       const barcodeNorm = normalizeSearchText(barcodeRaw);
@@ -188,6 +194,35 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
       if (isExactBarcode && !exactSeenIds.has(p.id)) {
         exactSeenIds.add(p.id);
         exactMatches.push({ product: p, matchType: 'barcode' });
+      }
+    }
+
+    // A2) Correspondência exata por código de barras (barcode) em registros existentes de Embalagem Master
+    for (const p of searchableProducts) {
+      if (!p.isMasterPack || exactSeenIds.has(p.id)) continue;
+      const barcodeRaw = (p.barcode || '').trim();
+      if (!barcodeRaw) continue;
+      const barcodeNorm = normalizeSearchText(barcodeRaw);
+      const barcodeDigits = barcodeRaw.replace(/\D/g, '');
+
+      const isExactBarcode =
+        barcodeNorm === normalizedQuery ||
+        (isPureNumericDigits && queryDigits.length >= 4 && barcodeDigits === queryDigits);
+
+      if (isExactBarcode) {
+        exactSeenIds.add(p.id);
+        exactMatches.push({ product: p, matchType: 'barcode' });
+      }
+    }
+
+    // A3) Caso não encontre no EAN unitário, pesquisa pelos códigos DUN-14 das Embalagens Master (preservando zeros à esquerda)
+    if (exactMatches.length === 0) {
+      for (const p of searchableProducts) {
+        if (exactSeenIds.has(p.id)) continue;
+        if (isExactDun14Match(p, trimmedQuery)) {
+          exactSeenIds.add(p.id);
+          exactMatches.push({ product: p, matchType: 'dun14' });
+        }
       }
     }
 
@@ -211,13 +246,13 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
       }
       return {
         mode: 'need_more_chars' as const,
-        results: [] as Array<{ product: Product; matchType: 'barcode' | 'code' | 'description' }>,
+        results: [] as Array<{ product: Product; matchType: 'barcode' | 'dun14' | 'code' | 'description' }>,
       };
     }
 
-    // C) A partir de 3 caracteres: inclui correspondências parciais em descrição, código ou barras
-    const partialStartsWith: Array<{ product: Product; matchType: 'description' | 'code' | 'barcode' }> = [];
-    const partialContains: Array<{ product: Product; matchType: 'description' | 'code' | 'barcode' }> = [];
+    // C) A partir de 3 caracteres: inclui correspondências parciais em descrição, código, EAN ou DUN-14
+    const partialStartsWith: Array<{ product: Product; matchType: 'description' | 'code' | 'barcode' | 'dun14' }> = [];
+    const partialContains: Array<{ product: Product; matchType: 'description' | 'code' | 'barcode' | 'dun14' }> = [];
 
     for (const p of searchableProducts) {
       if (exactSeenIds.has(p.id)) continue;
@@ -229,11 +264,14 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
       const matchesDesc = descNorm.includes(normalizedQuery);
       const matchesCode = codeNorm.includes(normalizedQuery);
       const matchesBarcode = barcodeNorm.includes(normalizedQuery);
+      const matchesDun = matchesDun14Query(p, trimmedQuery);
 
-      if (!matchesDesc && !matchesCode && !matchesBarcode) continue;
+      if (!matchesDesc && !matchesCode && !matchesBarcode && !matchesDun) continue;
 
-      const matchType: 'description' | 'code' | 'barcode' = matchesBarcode
+      const matchType: 'description' | 'code' | 'barcode' | 'dun14' = matchesBarcode
         ? 'barcode'
+        : matchesDun
+        ? 'dun14'
         : matchesCode
         ? 'code'
         : 'description';
@@ -476,14 +514,24 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
                         Unidade: {product.unit}
                       </span>
                       {matchType !== 'description' && (
-                        <span className="text-[10px] font-extrabold uppercase text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-200">
-                          {matchType === 'barcode' ? 'Código de Barras Exato' : 'Código Interno Exato'}
+                        <span
+                          className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md border ${
+                            matchType === 'dun14'
+                              ? 'text-amber-900 bg-amber-100 border-amber-300'
+                              : 'text-indigo-700 bg-indigo-50 border-indigo-200'
+                          }`}
+                        >
+                          {matchType === 'dun14'
+                            ? 'Código identificado: DUN-14'
+                            : matchType === 'barcode'
+                            ? 'Código de Barras Exato'
+                            : 'Código Interno Exato'}
                         </span>
                       )}
                       {product.isMasterPack && (
                         <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-900 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
                           <Boxes size={12} />
-                          Embalagem Master ({product.masterPackUnits} un)
+                          {getMasterPackPackagingLabel(product.masterPackPackagingType)} ({product.masterPackUnits} un)
                         </span>
                       )}
                     </div>
@@ -492,14 +540,40 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
                       {product.description}
                     </h3>
 
+                    {product.isMasterPack && (product.masterPackAssociatedProductDescription || product.masterPackAssociatedProductCode) && (
+                      <div className="text-xs text-amber-900 bg-amber-50/80 border border-amber-200 rounded-lg px-2.5 py-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                        <span>
+                          Produto unitário:{' '}
+                          <strong className="text-slate-900">
+                            {product.masterPackAssociatedProductCode ? `[${product.masterPackAssociatedProductCode}] ` : ''}
+                            {product.masterPackAssociatedProductDescription || product.description}
+                          </strong>
+                        </span>
+                        <span>•</span>
+                        <span>
+                          Embalagem: <strong>{getMasterPackPackagingLabel(product.masterPackPackagingType)}</strong>
+                        </span>
+                        <span>•</span>
+                        <span>
+                          Qtd./embalagem: <strong>{product.masterPackUnits || 1} unidades</strong>
+                        </span>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
                       {product.barcode ? (
                         <span className="inline-flex items-center gap-1 font-mono">
                           <Barcode size={13} className="text-slate-400" />
                           EAN/GTIN: <strong className="text-slate-700">{product.barcode}</strong>
                         </span>
-                      ) : (
+                      ) : !product.masterPackDun14 ? (
                         <span className="text-slate-400 italic">Sem código de barras cadastrado</span>
+                      ) : null}
+                      {product.isMasterPack && product.masterPackDun14 && (
+                        <span className="inline-flex items-center gap-1 font-mono text-amber-900 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                          <Barcode size={13} className="text-amber-700" />
+                          DUN-14: <strong>{product.masterPackDun14}</strong>
+                        </span>
                       )}
                       {product.family && (
                         <span>

@@ -64,6 +64,12 @@ import { EditOrderModal } from './EditOrderModal';
 import { CustomerSearchCombobox } from './CustomerSearchCombobox';
 import { toast } from '../../services/toast';
 import {
+  formatDun14RecognitionSummary,
+  isExactDun14Match,
+  matchesDun14Query,
+  resolveProductByBarcodeOrDun,
+} from '../../services/masterPackDunService';
+import {
   isBonusOrder,
   isBillableSaleOrder,
   getOrderReferenceTotal,
@@ -359,7 +365,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       productSearch === '' ||
       p.description.toLowerCase().includes(productSearch.toLowerCase()) ||
       p.code.toLowerCase().includes(productSearch.toLowerCase()) ||
-      (p.barcode && p.barcode.includes(productSearch));
+      (p.barcode && p.barcode.includes(productSearch)) ||
+      matchesDun14Query(p, productSearch);
     const matchesCategory = selectedCategory === 'todos' || p.family === selectedCategory;
     return matchesSearch && matchesCategory;
   });
@@ -373,7 +380,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             StockEngine.getProductPriceForCompany(p, currentCompany.id) > 0 &&
             (p.description.toLowerCase().includes(fastProductSearchTerm.toLowerCase().trim()) ||
               p.code.toLowerCase().includes(fastProductSearchTerm.toLowerCase().trim()) ||
-              (p.barcode && p.barcode.includes(fastProductSearchTerm.trim())))
+              (p.barcode && p.barcode.includes(fastProductSearchTerm.trim())) ||
+              matchesDun14Query(p, fastProductSearchTerm.trim()))
         )
       : [];
 
@@ -386,6 +394,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         p.description.toLowerCase().includes(productLookupSearch.toLowerCase()) ||
         p.code.toLowerCase().includes(productLookupSearch.toLowerCase()) ||
         (p.barcode && p.barcode.includes(productLookupSearch)) ||
+        matchesDun14Query(p, productLookupSearch) ||
         (p.family && p.family.toLowerCase().includes(productLookupSearch.toLowerCase())))
   );
 
@@ -405,15 +414,17 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       (p) => p.status === 'ativo' && StockEngine.getProductPriceForCompany(p, currentCompany.id) > 0
     );
 
-    let found = activeProducts.find((p) => p.barcode && p.barcode.trim().toLowerCase() === clean.toLowerCase());
-    if (found) return found;
+    const barcodeOrDun = resolveProductByBarcodeOrDun(clean, activeProducts);
+    if (barcodeOrDun) return barcodeOrDun.product;
 
     if (cleanDigits.length >= 4) {
+      let found = activeProducts.find((p) => !p.isMasterPack && p.barcode && p.barcode.replace(/\D/g, '') === cleanDigits);
+      if (found) return found;
       found = activeProducts.find((p) => p.barcode && p.barcode.replace(/\D/g, '') === cleanDigits);
       if (found) return found;
     }
 
-    found = activeProducts.find((p) => p.code && p.code.trim().toUpperCase() === cleanUpper);
+    let found = activeProducts.find((p) => p.code && p.code.trim().toUpperCase() === cleanUpper);
     if (found) return found;
 
     found = activeProducts.find(
@@ -441,7 +452,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       (p) =>
         p.description.toLowerCase().includes(clean.toLowerCase()) ||
         p.code.toLowerCase().includes(clean.toLowerCase()) ||
-        (p.barcode && p.barcode.toLowerCase().includes(clean.toLowerCase()))
+        (p.barcode && p.barcode.toLowerCase().includes(clean.toLowerCase())) ||
+        matchesDun14Query(p, clean)
     );
 
     if (matches.length > 0) {
@@ -960,16 +972,19 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       }
     }
 
-    // Se for leitura exata de código de barras (EAN), inclui direto como no leitor de balcão
-    const exactBarcode = dbState.products.find(
-      (p) =>
-        p.status === 'ativo' &&
-        StockEngine.getProductPriceForCompany(p, currentCompany.id) > 0 &&
-        p.barcode &&
-        p.barcode.trim() === query
+    // Se for leitura exata de código de barras (EAN primeiro, DUN-14 da Embalagem Master em seguida), inclui direto
+    const sellableActiveProducts = dbState.products.filter(
+      (p) => p.status === 'ativo' && StockEngine.getProductPriceForCompany(p, currentCompany.id) > 0
     );
-    if (exactBarcode) {
-      handleAddFastItem(exactBarcode, fastItemQty > 0 ? fastItemQty : 1);
+    const exactResolution = resolveProductByBarcodeOrDun(query, sellableActiveProducts);
+    if (exactResolution) {
+      handleAddFastItem(exactResolution.product, fastItemQty > 0 ? fastItemQty : 1);
+      if (exactResolution.matchKind === 'DUN-14' || isExactDun14Match(exactResolution.product, query)) {
+        setProductFeedback({
+          type: 'success',
+          text: formatDun14RecognitionSummary(exactResolution),
+        });
+      }
       return;
     }
 

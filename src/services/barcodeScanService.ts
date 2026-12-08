@@ -14,6 +14,12 @@ import { Product } from '../types';
 import { Database } from './db';
 import { FirebaseSyncService, SyncErrorCode } from './firebaseSync';
 import { StockEngine } from './stockEngine';
+import {
+  findDun14Conflict,
+  getMasterPackPackagingLabel,
+  normalizeDun14Input,
+  validateDun14,
+} from './masterPackDunService';
 
 export type SupportedBarcodeFormat =
   | 'EAN-13'
@@ -47,6 +53,11 @@ export interface ScanProductSummary {
   family: string;
   group: string;
   barcode: string;
+  masterPackDun14?: string;
+  masterPackUnits?: number;
+  masterPackPackagingType?: Product['masterPackPackagingType'];
+  masterPackAssociatedProductCode?: string;
+  masterPackAssociatedProductDescription?: string;
   status: 'ativo' | 'inativo';
   productType: Product['productType'];
   isMasterPack: boolean;
@@ -79,6 +90,7 @@ export interface SaveProductBarcodeParams {
   confirmOverwrite?: boolean;
   allowCustomCode128?: boolean;
   detectedFormatHint?: string;
+  targetField?: 'barcode' | 'masterPackDun14';
 }
 
 export interface SaveProductBarcodeResult {
@@ -89,6 +101,7 @@ export interface SaveProductBarcodeResult {
   product?: ScanProductSummary;
   previousBarcode?: string;
   savedBarcode?: string;
+  savedField?: 'barcode' | 'masterPackDun14';
   conflictProduct?: ScanProductSummary | null;
 }
 
@@ -115,7 +128,11 @@ export interface ProductBarcodeRepository {
     productId: string,
     rawBarcode: string,
     companyId: string,
-    options?: { allowCustomCode128?: boolean; detectedFormatHint?: string }
+    options?: {
+      allowCustomCode128?: boolean;
+      detectedFormatHint?: string;
+      targetField?: 'barcode' | 'masterPackDun14';
+    }
   ): BarcodeAssignmentCheck;
   saveBarcode(params: SaveProductBarcodeParams): Promise<SaveProductBarcodeResult>;
   canCurrentUserEditBarcodes(): boolean;
@@ -516,6 +533,11 @@ function toScanProductSummary(product: Product, companyId: string, allProducts: 
     family: product.family || 'Geral',
     group: product.group || 'Geral',
     barcode: normalizeBarcodeInput(product.barcode),
+    masterPackDun14: product.isMasterPack ? normalizeDun14Input(product.masterPackDun14) || undefined : undefined,
+    masterPackUnits: product.isMasterPack ? product.masterPackUnits : undefined,
+    masterPackPackagingType: product.isMasterPack ? product.masterPackPackagingType : undefined,
+    masterPackAssociatedProductCode: product.isMasterPack ? product.masterPackAssociatedProductCode : undefined,
+    masterPackAssociatedProductDescription: product.isMasterPack ? product.masterPackAssociatedProductDescription : undefined,
     status: product.status || 'ativo',
     productType: product.productType || 'revenda',
     isMasterPack: Boolean(product.isMasterPack),
@@ -552,7 +574,10 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
     const activeProducts = (state.products || []).filter((p) => p.status === 'ativo');
     const withBarcode = activeProducts.filter((p) => {
       const clean = normalizeBarcodeInput(p.barcode);
-      return clean.length >= 3 && !INVALID_BARCODE_PLACEHOLDERS.has(clean.toLowerCase()) && !/^0+$/.test(clean);
+      const cleanDun = p.isMasterPack ? normalizeDun14Input(p.masterPackDun14) : '';
+      const hasEan = clean.length >= 3 && !INVALID_BARCODE_PLACEHOLDERS.has(clean.toLowerCase()) && !/^0+$/.test(clean);
+      const hasDun = cleanDun.length === 14;
+      return hasEan || hasDun;
     }).length;
     const totalActive = activeProducts.length;
     const withoutBarcode = Math.max(0, totalActive - withBarcode);
@@ -591,7 +616,9 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
 
     const candidates = allProducts.filter((p) => {
       if (!includeInactive && p.status !== 'ativo') return false;
-      const hasBarcode = normalizeBarcodeInput(p.barcode).length >= 3;
+      const hasBarcode =
+        normalizeBarcodeInput(p.barcode).length >= 3 ||
+        (Boolean(p.isMasterPack) && normalizeDun14Input(p.masterPackDun14).length === 14);
       if (filterMode === 'without_barcode' && hasBarcode) return false;
       if (filterMode === 'with_barcode' && !hasBarcode) return false;
       return true;
@@ -600,8 +627,16 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
     if (!cleanNorm) {
       // Sem termo digitado: prioriza produtos sem código de barras ordenados alfabeticamente
       const sorted = [...candidates].sort((a, b) => {
-        const aHas = normalizeBarcodeInput(a.barcode).length >= 3 ? 1 : 0;
-        const bHas = normalizeBarcodeInput(b.barcode).length >= 3 ? 1 : 0;
+        const aHas =
+          normalizeBarcodeInput(a.barcode).length >= 3 ||
+          (Boolean(a.isMasterPack) && normalizeDun14Input(a.masterPackDun14).length === 14)
+            ? 1
+            : 0;
+        const bHas =
+          normalizeBarcodeInput(b.barcode).length >= 3 ||
+          (Boolean(b.isMasterPack) && normalizeDun14Input(b.masterPackDun14).length === 14)
+            ? 1
+            : 0;
         if (aHas !== bHas) return aHas - bHas;
         return (a.description || '').localeCompare(b.description || '', 'pt-BR');
       });
@@ -619,6 +654,8 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
       const descNorm = normalizeSearchText(p.description || '');
       const barcodeRaw = normalizeBarcodeInput(p.barcode);
       const barcodeNorm = normalizeSearchText(barcodeRaw);
+      const dunRaw = p.isMasterPack ? normalizeDun14Input(p.masterPackDun14) : '';
+      const dunNorm = normalizeSearchText(dunRaw);
 
       let score = 0;
 
@@ -626,7 +663,11 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
       if (codeNorm === cleanNorm) {
         score = 1000;
       } else if (barcodeNorm && barcodeNorm === cleanNorm) {
-        score = 980;
+        // 2. Prioridade para EAN unitário / código de barras principal antes de DUN-14
+        score = p.isMasterPack ? 978 : 985;
+      } else if (dunRaw && dunRaw === cleanRaw) {
+        // 3. Correspondência exata de DUN-14 na Embalagem Master (preservando zeros à esquerda)
+        score = 975;
       } else if (cleanAlnum.length >= 2 && codeAlnum === cleanAlnum) {
         score = 950;
       } else if (refNorm && refNorm === cleanNorm) {
@@ -641,13 +682,15 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
         score = 720;
       } else if (barcodeNorm && barcodeNorm.includes(cleanNorm)) {
         score = 680;
+      } else if (dunNorm && dunNorm.includes(cleanNorm)) {
+        score = 675;
       } else if (codeNorm.includes(cleanNorm) || (refNorm && refNorm.includes(cleanNorm))) {
         score = 620;
       } else if (descNorm.includes(cleanNorm)) {
         score = 560;
       } else if (tokens.length > 1) {
         // Busca por múltiplos fragmentos da descrição ou código (ex: "mangueira 15mt", "cola 75g")
-        const haystack = `${codeNorm} ${refNorm} ${descNorm} ${barcodeNorm}`;
+        const haystack = `${codeNorm} ${refNorm} ${descNorm} ${barcodeNorm} ${dunNorm}`;
         const allMatch = tokens.every((tok) => haystack.includes(tok));
         if (allMatch) {
           score = 500;
@@ -671,15 +714,20 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
     productId: string,
     rawBarcode: string,
     companyId: string,
-    options?: { allowCustomCode128?: boolean; detectedFormatHint?: string }
+    options?: {
+      allowCustomCode128?: boolean;
+      detectedFormatHint?: string;
+      targetField?: 'barcode' | 'masterPackDun14';
+    }
   ): BarcodeAssignmentCheck {
     const state = Database.getState();
     const allProducts = state.products || [];
     const targetRaw = allProducts.find((p) => p.id === productId);
     const targetProduct = targetRaw ? toScanProductSummary(targetRaw, companyId, allProducts) : null;
-    const validation = validateBarcode(rawBarcode, options);
+    const isDun14Target = Boolean(options?.targetField === 'masterPackDun14' && targetProduct?.isMasterPack);
 
     if (!targetProduct) {
+      const validation = validateBarcode(rawBarcode, options);
       return {
         status: 'invalid',
         validation,
@@ -690,6 +738,77 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
       };
     }
 
+    // Fluxo exclusivo de DUN-14 para Embalagem Master (independente do EAN unitário)
+    if (isDun14Target) {
+      const dunVal = validateDun14(rawBarcode);
+      const normalizedCandidate = dunVal.normalized;
+      const existingDun = normalizeDun14Input(targetRaw?.masterPackDun14);
+      const validation: BarcodeValidationResult = {
+        valid: !dunVal.isEmpty && dunVal.valid,
+        normalized: normalizedCandidate,
+        format: !dunVal.isEmpty && dunVal.valid ? 'ITF' : 'INVALIDO',
+        checkDigitValid: !dunVal.isEmpty && dunVal.valid,
+        expectedCheckDigit: dunVal.expectedCheckDigit,
+        error: dunVal.isEmpty ? 'Informe ou realize a leitura de um código DUN-14 (14 dígitos GS1).' : dunVal.error,
+      };
+
+      if (!validation.valid) {
+        return {
+          status: 'invalid',
+          validation,
+          targetProduct,
+          existingProductBarcode: existingDun,
+          conflictProduct: null,
+          message: validation.error || 'Código DUN-14 inválido.',
+        };
+      }
+
+      if (existingDun && existingDun === normalizedCandidate) {
+        return {
+          status: 'already_assigned_same_product',
+          validation,
+          targetProduct,
+          existingProductBarcode: existingDun,
+          conflictProduct: null,
+          message: `O código DUN-14 "${normalizedCandidate}" já está cadastrado nesta Embalagem Master.`,
+        };
+      }
+
+      const dunConflictRaw = findDun14Conflict(normalizedCandidate, allProducts, productId);
+      if (dunConflictRaw) {
+        const conflictProduct = toScanProductSummary(dunConflictRaw, companyId, allProducts);
+        return {
+          status: 'conflict_other_product',
+          validation,
+          targetProduct,
+          existingProductBarcode: existingDun,
+          conflictProduct,
+          message: `Este código DUN-14 já pertence à Embalagem Master [${conflictProduct.code}] ${conflictProduct.description}. Cada Embalagem Master deve possuir um DUN-14 exclusivo.`,
+        };
+      }
+
+      if (existingDun) {
+        return {
+          status: 'will_replace_existing',
+          validation,
+          targetProduct,
+          existingProductBarcode: existingDun,
+          conflictProduct: null,
+          message: `Esta Embalagem Master já possui o DUN-14 "${existingDun}". Confirme explicitamente se deseja substituir por "${normalizedCandidate}".`,
+        };
+      }
+
+      return {
+        status: 'ready_to_save',
+        validation,
+        targetProduct,
+        existingProductBarcode: '',
+        conflictProduct: null,
+        message: `Código DUN-14 válido no padrão GS1 (${getMasterPackPackagingLabel(targetProduct.masterPackPackagingType)} c/ ${targetProduct.masterPackUnits || 1} un) e livre para gravação.`,
+      };
+    }
+
+    const validation = validateBarcode(rawBarcode, options);
     const existingProductBarcode = targetProduct.barcode;
     const normalizedCandidate = validation.normalized;
 
@@ -786,6 +905,7 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
     const check = this.checkAssignment(params.productId, params.barcode, params.companyId, {
       allowCustomCode128: params.allowCustomCode128,
       detectedFormatHint: params.detectedFormatHint,
+      targetField: params.targetField,
     });
 
     if (!check.targetProduct) {
@@ -796,6 +916,11 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
         message: 'Produto não encontrado no cadastro.',
       };
     }
+
+    const effectiveField: 'barcode' | 'masterPackDun14' =
+      params.targetField === 'masterPackDun14' && check.targetProduct.isMasterPack
+        ? 'masterPackDun14'
+        : 'barcode';
 
     if (check.status === 'invalid') {
       return {
@@ -815,6 +940,7 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
         product: check.targetProduct,
         previousBarcode: check.existingProductBarcode,
         savedBarcode: check.validation.normalized,
+        savedField: effectiveField,
       };
     }
 
@@ -840,7 +966,7 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
       };
     }
 
-    // Atualização cirúrgica: altera APENAS `barcode` e `updatedAt` do produto selecionado
+    // Atualização cirúrgica: altera APENAS o campo alvo (`barcode` OU `masterPackDun14`) e `updatedAt`
     const state = Database.getState();
     const targetIndex = state.products.findIndex((p) => p.id === params.productId);
     if (targetIndex < 0) {
@@ -853,15 +979,25 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
     }
 
     const existingProduct = state.products[targetIndex];
-    const previousBarcode = normalizeBarcodeInput(existingProduct.barcode);
+    const previousBarcode =
+      effectiveField === 'masterPackDun14'
+        ? normalizeDun14Input(existingProduct.masterPackDun14)
+        : normalizeBarcodeInput(existingProduct.barcode);
     const nextBarcode = check.validation.normalized;
     const nowIso = new Date().toISOString();
 
-    const updatedProduct: Product = {
-      ...existingProduct,
-      barcode: nextBarcode,
-      updatedAt: nowIso,
-    };
+    const updatedProduct: Product =
+      effectiveField === 'masterPackDun14'
+        ? {
+            ...existingProduct,
+            masterPackDun14: nextBarcode,
+            updatedAt: nowIso,
+          }
+        : {
+            ...existingProduct,
+            barcode: nextBarcode,
+            updatedAt: nowIso,
+          };
 
     state.products = state.products.map((p, idx) => (idx === targetIndex ? updatedProduct : p));
 
@@ -874,14 +1010,15 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
 
     const company = state.companies.find((c) => c.id === params.companyId);
     const companyLabel = company ? company.tradeName || company.name : params.companyId;
+    const fieldLabel = effectiveField === 'masterPackDun14' ? 'DUN-14 da Embalagem Master' : 'código de barras';
 
     Database.addAuditLog(
       'ATUALIZAR_CODIGO_BARRAS',
       'CADASTROS',
       updatedProduct.id,
       previousBarcode
-        ? `[Gestão Fácil Scan • ${sourceLabel} • ${companyLabel}] Código de barras do produto [${updatedProduct.code}] ${updatedProduct.description} alterado de "${previousBarcode}" para "${nextBarcode}" (${check.validation.format}).`
-        : `[Gestão Fácil Scan • ${sourceLabel} • ${companyLabel}] Código de barras "${nextBarcode}" (${check.validation.format}) cadastrado no produto [${updatedProduct.code}] ${updatedProduct.description}.`,
+        ? `[Gestão Fácil Scan • ${sourceLabel} • ${companyLabel}] ${fieldLabel} do produto [${updatedProduct.code}] ${updatedProduct.description} alterado de "${previousBarcode}" para "${nextBarcode}" (${effectiveField === 'masterPackDun14' ? 'DUN-14' : check.validation.format}).`
+        : `[Gestão Fácil Scan • ${sourceLabel} • ${companyLabel}] ${fieldLabel} "${nextBarcode}" (${effectiveField === 'masterPackDun14' ? 'DUN-14' : check.validation.format}) cadastrado no produto [${updatedProduct.code}] ${updatedProduct.description}.`,
       true
     );
 
@@ -891,7 +1028,7 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
       operationKey: `barcode-scan-${updatedProduct.id}-${Date.now()}`,
       entityType: 'product',
       entityId: updatedProduct.id,
-      label: `Código de barras de ${updatedProduct.code}`,
+      label: `${effectiveField === 'masterPackDun14' ? 'DUN-14' : 'Código de barras'} de ${updatedProduct.code}`,
       forcedState: Database.getState(),
       overwriteAll: false,
     });
@@ -902,10 +1039,11 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
       return {
         ok: true,
         syncState: 'confirmed',
-        message: `Código "${nextBarcode}" salvo e confirmado na nuvem para [${updatedProduct.code}] ${updatedProduct.description}.`,
+        message: `${effectiveField === 'masterPackDun14' ? 'DUN-14' : 'Código'} "${nextBarcode}" salvo e confirmado na nuvem para [${updatedProduct.code}] ${updatedProduct.description}.`,
         product: refreshedProduct,
         previousBarcode,
         savedBarcode: nextBarcode,
+        savedField: effectiveField,
       };
     }
 
@@ -914,10 +1052,11 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
         ok: true,
         syncState: 'pending_offline',
         errorCode: syncResult.errorCode,
-        message: `Código "${nextBarcode}" salvo localmente neste dispositivo e aguardando conexão para confirmar na nuvem.`,
+        message: `${effectiveField === 'masterPackDun14' ? 'DUN-14' : 'Código'} "${nextBarcode}" salvo localmente neste dispositivo e aguardando conexão para confirmar na nuvem.`,
         product: refreshedProduct,
         previousBarcode,
         savedBarcode: nextBarcode,
+        savedField: effectiveField,
       };
     }
 
@@ -925,10 +1064,11 @@ export class ErpProductBarcodeRepository implements ProductBarcodeRepository {
       ok: false,
       syncState: 'failed',
       errorCode: syncResult.errorCode,
-      message: `Código salvo localmente, porém a confirmação na nuvem falhou: ${syncResult.message}`,
+      message: `${effectiveField === 'masterPackDun14' ? 'DUN-14' : 'Código'} salvo localmente, porém a confirmação na nuvem falhou: ${syncResult.message}`,
       product: refreshedProduct,
       previousBarcode,
       savedBarcode: nextBarcode,
+      savedField: effectiveField,
     };
   }
 

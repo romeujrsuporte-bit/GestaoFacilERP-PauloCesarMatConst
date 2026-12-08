@@ -27,6 +27,10 @@ import {
   ProductBarcodeRepository,
   ScanProductSummary,
 } from '../../services/barcodeScanService';
+import {
+  getMasterPackPackagingLabel,
+  normalizeDun14Input,
+} from '../../services/masterPackDunService';
 import { CameraBarcodeScanner, CameraScanResult } from './CameraBarcodeScanner';
 
 interface GestaoFacilScanViewProps {
@@ -122,11 +126,16 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
     return repository.getProductById(selectedProductId, currentCompany.id);
   }, [repository, selectedProductId, currentCompany.id, repoVersion]);
 
+  const effectiveTargetField: 'barcode' | 'masterPackDun14' = selectedProduct?.isMasterPack
+    ? 'masterPackDun14'
+    : 'barcode';
+
   const assignmentCheck = useMemo(() => {
     if (!selectedProduct || !capturedBarcode.trim()) return null;
     return repository.checkAssignment(selectedProduct.id, capturedBarcode, currentCompany.id, {
       allowCustomCode128,
       detectedFormatHint,
+      targetField: effectiveTargetField,
     });
   }, [
     repository,
@@ -135,6 +144,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
     currentCompany.id,
     allowCustomCode128,
     detectedFormatHint,
+    effectiveTargetField,
     repoVersion,
   ]);
 
@@ -254,18 +264,39 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
         limit: 10,
       });
 
-      const exactBarcodeMatch = matches.find(
-        (m) => normalizeBarcodeInput(m.barcode).toLowerCase() === normalized.toLowerCase()
+      // 1. Prioridade: correspondência exata no código EAN dos produtos unitários (ou barcode existente)
+      const exactUnitBarcodeMatch = matches.find(
+        (m) => !m.isMasterPack && normalizeBarcodeInput(m.barcode).toLowerCase() === normalized.toLowerCase()
       );
+      const exactLegacyBarcodeMatch =
+        exactUnitBarcodeMatch ||
+        matches.find((m) => normalizeBarcodeInput(m.barcode).toLowerCase() === normalized.toLowerCase());
+      // 2. Caso não encontre no EAN, busca nos códigos DUN-14 das Embalagens Master (preservando zeros à esquerda)
+      const exactDun14Match =
+        !exactLegacyBarcodeMatch
+          ? matches.find((m) => m.isMasterPack && normalizeDun14Input(m.masterPackDun14) === normalized)
+          : undefined;
 
-      if (exactBarcodeMatch) {
-        setSelectedProductId(exactBarcodeMatch.id);
+      const resolvedMatch = exactLegacyBarcodeMatch || exactDun14Match;
+
+      if (resolvedMatch) {
+        setSelectedProductId(resolvedMatch.id);
         setCapturedBarcode('');
         setDetectedFormatHint('');
-        toast.success(
-          `Produto localizado: [${exactBarcodeMatch.code}] ${exactBarcodeMatch.description}`,
-          'Código Reconhecido'
-        );
+        if (exactDun14Match) {
+          const packLabel = getMasterPackPackagingLabel(resolvedMatch.masterPackPackagingType);
+          const assocName =
+            resolvedMatch.masterPackAssociatedProductDescription || resolvedMatch.description;
+          toast.success(
+            `DUN-14 identificado: ${assocName} • ${packLabel} c/ ${resolvedMatch.masterPackUnits || 1} unidades`,
+            'Embalagem Master (DUN-14)'
+          );
+        } else {
+          toast.success(
+            `Produto localizado: [${resolvedMatch.code}] ${resolvedMatch.description}`,
+            'Código Reconhecido'
+          );
+        }
       } else {
         toast.info(
           `Código ${normalized} capturado e pesquisado. Se ainda não estiver vinculado, selecione o produto na lista para cadastrá-lo.`,
@@ -340,6 +371,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
         confirmOverwrite,
         allowCustomCode128,
         detectedFormatHint,
+        targetField: effectiveTargetField,
       });
 
       if (result.ok && result.savedBarcode) {
@@ -350,7 +382,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
           productDescription: selectedProduct.description,
           barcode: result.savedBarcode,
           previousBarcode: result.previousBarcode || '',
-          format: assignmentCheck.validation.format,
+          format: effectiveTargetField === 'masterPackDun14' ? 'DUN-14' : assignmentCheck.validation.format,
           source: captureSource,
           syncState: result.syncState === 'confirmed' ? 'confirmed' : 'pending_offline',
           savedAt: new Date().toLocaleTimeString('pt-BR', {
@@ -706,14 +738,23 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                       <span>Est: {formatQuantity(prod.companyAvailableStock)}</span>
                     </div>
 
-                    <div className="mt-1 text-xs font-mono tabular-nums">
-                      {prod.barcode ? (
+                    <div className="mt-1 text-xs font-mono tabular-nums flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      {prod.isMasterPack && (
+                        <span className={`font-sans font-bold ${isSelected ? 'text-amber-300' : 'text-amber-800'}`}>
+                          {getMasterPackPackagingLabel(prod.masterPackPackagingType)} ({prod.masterPackUnits || 1} un)
+                        </span>
+                      )}
+                      {prod.isMasterPack && prod.masterPackDun14 ? (
                         <span className={`font-semibold ${isSelected ? 'text-emerald-300' : 'text-emerald-700'}`}>
-                          Barras atual: {prod.barcode}
+                          DUN-14: {prod.masterPackDun14}
+                        </span>
+                      ) : prod.barcode ? (
+                        <span className={`font-semibold ${isSelected ? 'text-emerald-300' : 'text-emerald-700'}`}>
+                          EAN atual: {prod.barcode}
                         </span>
                       ) : (
                         <span className={`font-medium font-sans ${isSelected ? 'text-amber-300' : 'text-amber-700'}`}>
-                          Sem código de barras cadastrado
+                          {prod.isMasterPack ? 'Sem DUN-14 cadastrado' : 'Sem código de barras cadastrado'}
                         </span>
                       )}
                     </div>
@@ -781,8 +822,44 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                     <span aria-hidden="true" className="text-slate-600">·</span>
                     <span>Estoque: {formatQuantity(selectedProduct.companyAvailableStock)}</span>
                   </div>
-                  <div className="mt-2.5 pt-2.5 border-t border-slate-800 text-xs sm:text-sm">
-                    {selectedProduct.barcode ? (
+                  {selectedProduct.isMasterPack && (
+                    <div className="mt-2.5 rounded-xl bg-amber-500/15 border border-amber-400/35 px-3 py-2 text-xs text-amber-200 space-y-0.5">
+                      <div className="font-bold text-amber-300">
+                        Embalagem Master • {getMasterPackPackagingLabel(selectedProduct.masterPackPackagingType)} ({selectedProduct.masterPackUnits || 1} unidades por embalagem)
+                      </div>
+                      {(selectedProduct.masterPackAssociatedProductDescription || selectedProduct.masterPackAssociatedProductCode) && (
+                        <div className="text-slate-200">
+                          Produto unitário:{' '}
+                          <strong className="text-white">
+                            {selectedProduct.masterPackAssociatedProductCode ? `[${selectedProduct.masterPackAssociatedProductCode}] ` : ''}
+                            {selectedProduct.masterPackAssociatedProductDescription || selectedProduct.description}
+                          </strong>
+                        </div>
+                      )}
+                      <div className="text-[11px] text-amber-200/90">
+                        A leitura abaixo será gravada exclusivamente no campo <strong>DUN-14 (Embalagem Fechada)</strong>, preservando o EAN do produto unitário.
+                      </div>
+                    </div>
+                  )}
+                  <div className="mt-2.5 pt-2.5 border-t border-slate-800 text-xs sm:text-sm flex flex-wrap items-center gap-x-4 gap-y-1">
+                    {selectedProduct.isMasterPack ? (
+                      <>
+                        {selectedProduct.masterPackDun14 ? (
+                          <span className="font-mono font-bold text-amber-300">
+                            DUN-14 atual: {selectedProduct.masterPackDun14}
+                          </span>
+                        ) : (
+                          <span className="text-slate-300">
+                            Esta Embalagem Master ainda não possui código DUN-14 cadastrado.
+                          </span>
+                        )}
+                        {selectedProduct.barcode && (
+                          <span className="font-mono text-xs text-slate-400">
+                            Barras (EAN): {selectedProduct.barcode}
+                          </span>
+                        )}
+                      </>
+                    ) : selectedProduct.barcode ? (
                       <span className="font-mono font-bold text-amber-300">
                         Código atual cadastrado: {selectedProduct.barcode}
                       </span>
