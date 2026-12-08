@@ -1746,7 +1746,7 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
                   </p>
                 </div>
               ) : (
-                filteredProducts.map((p) => {
+                filteredProducts.map((p, idx) => {
                   const locStock = StockEngine.getBalance(dbState.stockBalances, p.id, commercialLocation.id);
                   const availableQty = Math.max(0, (locStock?.quantity || 0) - (locStock?.reserved || 0));
                   const inCart = cart.find((i) => i.productId === p.id);
@@ -1755,7 +1755,7 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
 
                   return (
                     <div
-                      key={p.id}
+                      key={`${p.id || 'prod'}::${p.code || ''}::${idx}`}
                       className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col gap-2 transition-all"
                     >
                       {/* Topo do Produto: Descrição e Estoque */}

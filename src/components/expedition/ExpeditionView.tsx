@@ -4757,8 +4757,8 @@ export const ExpeditionView: React.FC<ExpeditionViewProps> = ({
                         </td>
                       </tr>
                     ) : (
-                      consolidatedReportProducts.map((p) => (
-                        <tr key={p.productId} className="hover:bg-slate-50/80">
+                      consolidatedReportProducts.map((p, idx) => (
+                        <tr key={`${p.productId || 'prod'}::${p.productCode || ''}::${idx}`} className="hover:bg-slate-50/80">
                           <td className="p-3 font-mono font-bold text-blue-700">{p.productCode}</td>
                           <td className="p-3 font-semibold text-slate-800">{p.description}</td>
                           <td className="p-3 text-center font-bold text-slate-600">{p.unit}</td>
@@ -4872,8 +4872,8 @@ export const ExpeditionView: React.FC<ExpeditionViewProps> = ({
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100">
-                              {ord.items.map((it) => (
-                                <tr key={it.productId}>
+                              {ord.items.map((it, itIdx) => (
+                                <tr key={`${it.productId || 'item'}::${itIdx}`}>
                                   <td className="p-2 font-mono text-blue-700 font-bold">{it.productCode}</td>
                                   <td className="p-2 font-medium text-slate-800">{it.description}</td>
                                   <td className="p-2 text-center font-bold text-slate-500">{it.unit}</td>
@@ -5670,8 +5670,8 @@ export const ExpeditionView: React.FC<ExpeditionViewProps> = ({
                       Mercadorias a entregar:
                     </span>
                     <div className="space-y-1">
-                      {ord.items.map((it) => (
-                        <div key={it.productId} className="flex justify-between items-center text-slate-700">
+                      {ord.items.map((it, itIdx) => (
+                        <div key={`${it.productId || 'item'}::${itIdx}`} className="flex justify-between items-center text-slate-700">
                           <span>
                             {formatQuantity(it.quantity)} {it.unit} • {it.description}
                           </span>
@@ -6106,7 +6106,7 @@ export const ExpeditionView: React.FC<ExpeditionViewProps> = ({
                           <div className="text-[11px] text-slate-700">
                             <span className="font-bold">Itens do pedido: </span>
                             {ord.items.map((it, i) => (
-                              <span key={it.productId}>
+                              <span key={`${it.productId || 'item'}::${i}`}>
                                 {formatQuantity(it.quantity)}x {it.description}
                                 {i < ord.items.length - 1 ? '; ' : ''}
                               </span>

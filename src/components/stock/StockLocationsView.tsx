@@ -1248,12 +1248,12 @@ export const StockLocationsView: React.FC<{
                 className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold"
               >
                 <option value="">Selecione o produto...</option>
-                {recentSortedProducts.map((p) => {
+                {recentSortedProducts.map((p, idx) => {
                   const bal = transferOriginLocId
                     ? StockEngine.getBalance(dbState.stockBalances, p.id, transferOriginLocId).quantity
                     : StockEngine.getTotalProductStock(dbState.stockBalances, p.id, transferOriginCompanyId).available;
                   return (
-                    <option key={p.id} value={p.id}>
+                    <option key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} value={p.id}>
                       {p.code} - {p.description} (Disp: {formatQuantity(bal)} {p.unit})
                     </option>
                   );
@@ -1632,7 +1632,7 @@ export const StockLocationsView: React.FC<{
                           </td>
                         </tr>
                       ) : (
-                        filteredInventoryProducts.map((p) => {
+                        filteredInventoryProducts.map((p, idx) => {
                           const bal = StockEngine.getBalance(dbState.stockBalances, p.id, inventoryLocId);
                           const countedStr = inventoryCounts[p.id] ?? '';
                           const countedNum = countedStr !== '' ? parseFloat(countedStr.replace(',', '.')) : null;
@@ -1640,7 +1640,7 @@ export const StockLocationsView: React.FC<{
                           const diff = hasEnteredCount ? countedNum - bal.quantity : 0;
 
                           return (
-                            <tr key={p.id} className="hover:bg-slate-50/80 transition-colors">
+                            <tr key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} className="hover:bg-slate-50/80 transition-colors">
                               <td className="p-3 font-mono font-bold text-blue-700">{p.code}</td>
                               <td className="p-3">
                                 <div className="font-semibold text-slate-800">{p.description}</div>
@@ -1809,8 +1809,8 @@ export const StockLocationsView: React.FC<{
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 bg-white">
-                        {divergences.map((item) => (
-                          <tr key={item.product.id} className="hover:bg-slate-50">
+                        {divergences.map((item, idx) => (
+                          <tr key={`${item.product.id || 'prod'}::${item.product.code || ''}::${idx}`} className="hover:bg-slate-50">
                             <td className="p-2.5">
                               <span className="font-mono font-bold text-blue-700 mr-1">[{item.product.code}]</span>
                               <span className="font-semibold text-slate-800">{item.product.description}</span>
@@ -1911,8 +1911,8 @@ export const StockLocationsView: React.FC<{
                     className="bg-transparent font-semibold text-slate-800 focus:outline-hidden w-full cursor-pointer truncate"
                   >
                     <option value="todos">Todos os Produtos do Catálogo</option>
-                    {recentSortedProducts.map((p) => (
-                      <option key={p.id} value={p.id}>
+                    {recentSortedProducts.map((p, idx) => (
+                      <option key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} value={p.id}>
                         {p.code} - {p.description}
                       </option>
                     ))}
@@ -2192,12 +2192,12 @@ export const StockLocationsView: React.FC<{
                       </td>
                     </tr>
                   ) : (
-                    criticalStockProducts.map((item) => {
+                    criticalStockProducts.map((item, idx) => {
                       const comp = movCompanyFilter !== 'todos'
                         ? companies.find((c) => c.id === movCompanyFilter) || currentCompany
                         : null;
                       return (
-                        <tr key={item.product.id} className="hover:bg-amber-50/40">
+                        <tr key={`${item.product.id || 'prod'}::${item.product.code || ''}::${idx}`} className="hover:bg-amber-50/40">
                           <td className="p-3 font-mono font-bold text-slate-700 whitespace-nowrap">
                             {item.product.code}
                           </td>
@@ -2571,8 +2571,8 @@ export const StockLocationsView: React.FC<{
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg font-semibold text-xs"
                   >
                     <option value="">Selecione o produto...</option>
-                    {recentSortedProducts.map((p) => (
-                      <option key={p.id} value={p.id}>
+                    {recentSortedProducts.map((p, idx) => (
+                      <option key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} value={p.id}>
                         {p.code} - {p.description} ({p.unit})
                       </option>
                     ))}

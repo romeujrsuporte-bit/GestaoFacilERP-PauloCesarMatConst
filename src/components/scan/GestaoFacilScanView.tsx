@@ -60,6 +60,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [filterMode, setFilterMode] = useState<ProductFilterMode>('without_barcode');
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [searchScannerActive, setSearchScannerActive] = useState<boolean>(false);
 
   // Modo de captura de código de barras
   const [captureTab, setCaptureTab] = useState<CaptureTab>('camera');
@@ -210,6 +211,7 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
   }, [selectedProduct, captureTab, applyCapturedCode]);
 
   const handleSelectProduct = (prod: ScanProductSummary) => {
+    setSearchScannerActive(false);
     setSelectedProductId(prod.id);
     setCapturedBarcode('');
     setDetectedFormatHint('');
@@ -228,10 +230,49 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
 
   const handleCameraDetected = useCallback(
     (res: CameraScanResult) => {
-      applyCapturedCode(res.rawValue, 'camera', res.format);
-      toast.info(`Código lido pela câmera: ${res.rawValue}`, 'Leitura Realizada');
+      const normalized = normalizeBarcodeInput(res.rawValue);
+      if (normalized.length < 3) return;
+      applyCapturedCode(normalized, 'camera', res.format);
+      toast.info(`Código lido pela câmera: ${normalized}`, 'Leitura Realizada');
     },
     [applyCapturedCode]
+  );
+
+  const handleSearchCameraDetected = useCallback(
+    (res: CameraScanResult) => {
+      const normalized = normalizeBarcodeInput(res.rawValue);
+      if (normalized.length < 3) return;
+
+      // Encaminha o código completo (preservando zeros à esquerda) para a rotina de pesquisa de produtos
+      setFilterMode('all');
+      setSearchQuery(normalized);
+      setSearchScannerActive(false);
+
+      const matches = repository.searchProducts(normalized, currentCompany.id, {
+        filterMode: 'all',
+        limit: 10,
+      });
+
+      const exactBarcodeMatch = matches.find(
+        (m) => normalizeBarcodeInput(m.barcode).toLowerCase() === normalized.toLowerCase()
+      );
+
+      if (exactBarcodeMatch) {
+        setSelectedProductId(exactBarcodeMatch.id);
+        setCapturedBarcode('');
+        setDetectedFormatHint('');
+        toast.success(
+          `Produto localizado: [${exactBarcodeMatch.code}] ${exactBarcodeMatch.description}`,
+          'Código Reconhecido'
+        );
+      } else {
+        toast.info(
+          `Código ${normalized} capturado e pesquisado. Se ainda não estiver vinculado, selecione o produto na lista para cadastrá-lo.`,
+          'Busca por Código de Barras'
+        );
+      }
+    },
+    [repository, currentCompany.id]
   );
 
   const handleExternalSubmit = (e?: React.FormEvent) => {
@@ -480,35 +521,69 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
             </span>
           </div>
 
-          {/* Campo de busca amplo para toque no celular */}
-          <div className="relative">
-            <Search
-              size={18}
-              className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400"
-            />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Ex.: PROD-438, mangueira 15mt, cola pvc..."
-              autoComplete="off"
-              className="min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 pl-10 pr-10 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:bg-white focus:outline-hidden"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  searchInputRef.current?.focus();
-                }}
-                aria-label="Limpar busca"
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 flex h-10 w-10 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            )}
+          {/* Campo de busca amplo para toque no celular + leitor rápido para consulta */}
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search
+                size={18}
+                className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400"
+              />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Ex.: PROD-438, mangueira 15mt, EAN..."
+                autoComplete="off"
+                className="min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 pl-10 pr-10 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:bg-white focus:outline-hidden"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    searchInputRef.current?.focus();
+                  }}
+                  aria-label="Limpar busca"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 flex h-10 w-10 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !searchScannerActive;
+                if (next) setCameraActive(false);
+                setSearchScannerActive(next);
+              }}
+              aria-label="Ler código de barras para buscar produto"
+              title="Ler código de barras pela câmera para localizar produto"
+              className={`inline-flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-xl border transition-colors cursor-pointer ${
+                searchScannerActive
+                  ? 'border-emerald-600 bg-emerald-600 text-white'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Camera size={20} />
+            </button>
           </div>
+
+          {searchScannerActive && (
+            <div className="pt-1">
+              <CameraBarcodeScanner
+                active={searchScannerActive}
+                onActiveChange={(next) => {
+                  if (next) setCameraActive(false);
+                  setSearchScannerActive(next);
+                }}
+                onDetected={handleSearchCameraDetected}
+                idleTitle="Consultar produto pelo código de barras"
+                openButtonLabel="Iniciar Leitura para Busca"
+              />
+            </div>
+          )}
 
           {/* Filtros funcionais segmentados */}
           <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
@@ -560,11 +635,11 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                 </p>
               </div>
             ) : (
-              searchResults.map((prod) => {
+              searchResults.map((prod, idx) => {
                 const isSelected = prod.id === selectedProductId;
                 return (
                   <button
-                    key={prod.id}
+                    key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`}
                     type="button"
                     onClick={() => handleSelectProduct(prod)}
                     className={`w-full px-3.5 py-3 text-left transition-colors cursor-pointer min-h-[68px] ${
@@ -767,7 +842,10 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                   <CameraBarcodeScanner
                     active={cameraActive}
                     paused={isCameraPausedForReview}
-                    onActiveChange={setCameraActive}
+                    onActiveChange={(next) => {
+                      if (next) setSearchScannerActive(false);
+                      setCameraActive(next);
+                    }}
                     onDetected={handleCameraDetected}
                   />
                 )}
@@ -969,11 +1047,27 @@ export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
                           </p>
                           <p className="mt-1">{assignmentCheck.message}</p>
                           {assignmentCheck.conflictProduct && (
-                            <p className="mt-1.5 font-mono text-xs text-rose-800">
-                              Conflito com: <strong>{assignmentCheck.conflictProduct.code}</strong> ·{' '}
-                              {assignmentCheck.conflictProduct.description} (
-                              {assignmentCheck.conflictProduct.status})
-                            </p>
+                            <div className="mt-2 space-y-2">
+                              <p className="font-mono text-xs text-rose-800">
+                                Conflito com: <strong>{assignmentCheck.conflictProduct.code}</strong> ·{' '}
+                                {assignmentCheck.conflictProduct.description} (
+                                {assignmentCheck.conflictProduct.status})
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const conflict = assignmentCheck.conflictProduct;
+                                  if (!conflict) return;
+                                  setFilterMode('all');
+                                  setSearchQuery(conflict.barcode || conflict.code);
+                                  handleSelectProduct(conflict);
+                                }}
+                                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-bold text-rose-800 hover:bg-rose-100/60 cursor-pointer"
+                              >
+                                <Search size={14} />
+                                Abrir produto com este código
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>

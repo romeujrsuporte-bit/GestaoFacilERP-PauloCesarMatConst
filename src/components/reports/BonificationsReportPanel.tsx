@@ -792,8 +792,8 @@ export const BonificationsReportPanel: React.FC<BonificationsReportPanelProps> =
                     </td>
                   </tr>
                 ) : (
-                  productsSummary.map((prod) => (
-                    <tr key={prod.productId} className="hover:bg-sky-50/40">
+                  productsSummary.map((prod, idx) => (
+                    <tr key={`${prod.productId || 'prod'}::${prod.code || ''}::${idx}`} className="hover:bg-sky-50/40">
                       <td className="p-3 font-mono font-bold text-slate-600">{prod.code}</td>
                       <td className="p-3 font-bold text-slate-800">{prod.description}</td>
                       <td className="p-3 text-center font-mono font-semibold text-slate-700">

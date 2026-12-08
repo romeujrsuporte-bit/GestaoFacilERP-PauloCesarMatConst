@@ -21,6 +21,8 @@ export type SupportedBarcodeFormat =
   | 'UPC-A'
   | 'UPC-E'
   | 'CODE-128'
+  | 'CODE-39'
+  | 'ITF'
   | 'INVALIDO';
 
 export type BarcodeCaptureSource = 'camera' | 'leitor_externo' | 'manual';
@@ -138,13 +140,21 @@ const INVALID_BARCODE_PLACEHOLDERS = new Set([
 
 /**
  * Normaliza entrada de código de barras PRESERVANDO estritamente zeros à esquerda.
- * Remove apenas espaços nas pontas e caracteres invisíveis/de controle (CR/LF/TAB/BOM).
+ * Nunca converte para Number. Remove caracteres invisíveis/de controle (CR/LF/TAB/BOM),
+ * espaços nas pontas e espaços internos acidentais em códigos puramente numéricos.
  */
 export function normalizeBarcodeInput(raw: string | null | undefined): string {
   if (raw === null || raw === undefined) return '';
-  return String(raw)
+  const trimmed = String(raw)
     .replace(/[\u0000-\u001F\u007F\u200B-\u200D\uFEFF]/g, '')
     .trim();
+
+  // Se contiver apenas dígitos e espaços (ex.: "789 1000 100103"), compacta sem alterar zeros à esquerda
+  if (/^[\d\s]+$/.test(trimmed)) {
+    return trimmed.replace(/\s+/g, '');
+  }
+
+  return trimmed;
 }
 
 export function normalizeSearchText(value: string | null | undefined): string {
@@ -222,16 +232,32 @@ export function isValidUpcE(code: string): { valid: boolean; expected?: number }
   return { valid: expected === Number(expanded[11]), expected };
 }
 
+export function isValidItf14(code: string): { valid: boolean; expected?: number } {
+  if (!/^\d{14}$/.test(code)) return { valid: false };
+  const expected = computeGtinCheckDigit(code.slice(0, 13));
+  return { valid: expected === Number(code[13]), expected };
+}
+
 /**
  * Valida o conteúdo do código de barras preservando zeros à esquerda e
- * identificando EAN-13, EAN-8, UPC-A, UPC-E ou Code 128.
+ * identificando EAN-13, EAN-8, UPC-A, UPC-E, Code 128, Code 39 ou ITF.
  */
 export function validateBarcode(
   raw: string | null | undefined,
   options?: { allowCustomCode128?: boolean; detectedFormatHint?: string }
 ): BarcodeValidationResult {
-  const normalized = normalizeBarcodeInput(raw);
-  const formatHint = (options?.detectedFormatHint || '').toLowerCase();
+  const formatHint = (options?.detectedFormatHint || '').toLowerCase().replace(/[\s-]/g, '_');
+  let normalized = normalizeBarcodeInput(raw);
+
+  // Code 39 pode incluir delimitadores '*' vindos de coletores externos
+  if (
+    (formatHint.includes('code_39') || formatHint.includes('code39')) &&
+    normalized.startsWith('*') &&
+    normalized.endsWith('*') &&
+    normalized.length >= 5
+  ) {
+    normalized = normalized.slice(1, -1).trim();
+  }
 
   if (!normalized) {
     return {
@@ -293,8 +319,60 @@ export function validateBarcode(
 
   const isAllDigits = /^\d+$/.test(normalized);
   const cameFromCode128Scanner = formatHint.includes('128');
+  const cameFromCode39Scanner = formatHint.includes('code_39') || formatHint.includes('code39');
+  const cameFromItfScanner = formatHint.includes('itf');
+
+  if (cameFromCode39Scanner) {
+    return {
+      valid: true,
+      normalized,
+      format: 'CODE-39',
+      checkDigitValid: true,
+    };
+  }
+
+  if (cameFromItfScanner && isAllDigits && normalized.length >= 6 && normalized.length % 2 === 0) {
+    if (normalized.length === 14) {
+      const check = isValidItf14(normalized);
+      if (check.valid) {
+        return { valid: true, normalized, format: 'ITF', checkDigitValid: true };
+      }
+      if (options?.allowCustomCode128) {
+        return {
+          valid: true,
+          normalized,
+          format: 'CODE-128',
+          checkDigitValid: false,
+          expectedCheckDigit: check.expected,
+          warning: `Aceito como código personalizado (dígito verificador ITF-14 esperado seria ${check.expected}).`,
+        };
+      }
+      return {
+        valid: false,
+        normalized,
+        format: 'ITF',
+        checkDigitValid: false,
+        expectedCheckDigit: check.expected,
+        canAcceptAsCustomCode128: true,
+        error: `Dígito verificador inválido para ITF-14 (esperado: ${check.expected}). Confira os números lidos.`,
+      };
+    }
+    return {
+      valid: true,
+      normalized,
+      format: 'ITF',
+      checkDigitValid: true,
+    };
+  }
 
   if (isAllDigits && !cameFromCode128Scanner) {
+    if (normalized.length === 14) {
+      const check = isValidItf14(normalized);
+      if (check.valid) {
+        return { valid: true, normalized, format: 'ITF', checkDigitValid: true };
+      }
+    }
+
     if (normalized.length === 13) {
       const check = isValidEan13(normalized);
       if (check.valid) {

@@ -2461,8 +2461,8 @@ export const ProductsView: React.FC = () => {
                           className="w-full px-3 py-2 bg-white border border-amber-300 rounded-lg text-xs font-semibold text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
                         >
                           <option value="">Selecione o produto unitário associado...</option>
-                          {availableUnitProducts.map((p) => (
-                            <option key={p.id} value={p.id}>
+                          {availableUnitProducts.map((p, idx) => (
+                            <option key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} value={p.id}>
                               [{p.code}] {p.description} • Unidade: {p.unit} ({canViewCosts ? `Custo: ${formatCurrency(p.costPrice)} | ` : ''}Venda: {formatCurrency(p.salePrice)})
                             </option>
                           ))}

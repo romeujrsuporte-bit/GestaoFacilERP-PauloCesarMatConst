@@ -1276,9 +1276,9 @@ export const SalesReportsView: React.FC = () => {
                         Nenhum produto encontrado para &quot;{productSearch}&quot;.
                       </div>
                     ) : (
-                      filteredProductOptions.map((p) => (
+                      filteredProductOptions.map((p, idx) => (
                         <button
-                          key={p.id}
+                          key={`${p.id || 'prod'}::${p.code || ''}::${idx}`}
                           type="button"
                           onClick={() => {
                             setSelectedProductId(p.id);

@@ -794,8 +794,8 @@ export const PurchasesView: React.FC<{
                     <option value="">Selecione o produto...</option>
                     {dbState.products
                       .filter((p) => p.status === 'ativo')
-                      .map((p) => (
-                        <option key={p.id} value={p.id}>
+                      .map((p, idx) => (
+                        <option key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} value={p.id}>
                           {p.code} - {p.description} ({p.unit})
                         </option>
                       ))}
@@ -1030,13 +1030,13 @@ export const PurchasesView: React.FC<{
               </span>
 
               <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden p-2">
-                {receivingOrder.items.map((item) => {
+                {receivingOrder.items.map((item, idx) => {
                   const compLocs = dbState.stockLocations.filter(
                     (l) => l.companyId === receivingCompanyId && l.status === 'ativo'
                   );
                   const selectedLocId = receivingLocOverrides[item.productId] || item.destinationLocationId || compLocs[0]?.id || 'loc-comercial';
                   return (
-                    <div key={item.productId} className="py-2.5 flex items-center justify-between gap-3">
+                    <div key={`${item.productId || 'item'}::${idx}`} className="py-2.5 flex items-center justify-between gap-3">
                       <div className="flex-1">
                         <div className="font-bold text-slate-800">{item.description}</div>
                         <div className="text-[11px] text-slate-400">

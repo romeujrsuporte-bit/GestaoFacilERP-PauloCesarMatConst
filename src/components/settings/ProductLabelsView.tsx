@@ -737,7 +737,7 @@ export const ProductLabelsView: React.FC = () => {
                         Nenhum produto encontrado para &ldquo;{searchQuery}&rdquo;.
                       </div>
                     ) : (
-                      individualSearchResults.map((prod) => {
+                      individualSearchResults.map((prod, idx) => {
                         const isPicked = activeIndividualProductId === prod.id;
                         const price = getCurrentSalePrice(prod);
                         const validBarcode = normalizeValidBarcode(prod.barcode);
@@ -747,7 +747,7 @@ export const ProductLabelsView: React.FC = () => {
 
                         return (
                           <div
-                            key={prod.id}
+                            key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`}
                             onClick={() => {
                               setActiveIndividualProductId(prod.id);
                               setIndividualQty(1);
@@ -909,12 +909,12 @@ export const ProductLabelsView: React.FC = () => {
 
                     <div className="border border-slate-200 rounded-lg overflow-hidden">
                       <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
-                        {groupProducts.map((prod) => {
+                        {groupProducts.map((prod, idx) => {
                           const checked = Boolean(groupCheckedIds[prod.id]);
                           const qty = groupQuantities[prod.id] ?? 1;
                           return (
                             <div
-                              key={prod.id}
+                              key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`}
                               className={`px-3 py-2 flex items-center justify-between gap-3 ${
                                 checked ? 'bg-slate-50/80' : 'bg-white'
                               }`}
@@ -1072,12 +1072,12 @@ export const ProductLabelsView: React.FC = () => {
 
                     <div className="border border-slate-200 rounded-lg overflow-hidden">
                       <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
-                        {familyProducts.map((prod) => {
+                        {familyProducts.map((prod, idx) => {
                           const checked = Boolean(familyCheckedIds[prod.id]);
                           const qty = familyQuantities[prod.id] ?? 1;
                           return (
                             <div
-                              key={prod.id}
+                              key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`}
                               className={`px-3 py-2 flex items-center justify-between gap-3 ${
                                 checked ? 'bg-slate-50/80' : 'bg-white'
                               }`}
@@ -1185,8 +1185,8 @@ export const ProductLabelsView: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {resolvedSelectedItems.map(({ product, salePrice, quantity, validBarcode }) => (
-                        <tr key={product.id} className="hover:bg-slate-50/70">
+                      {resolvedSelectedItems.map(({ product, salePrice, quantity, validBarcode }, idx) => (
+                        <tr key={`${product.id || 'prod'}::${product.code || ''}::${idx}`} className="hover:bg-slate-50/70">
                           <td className="py-2.5 px-3 font-semibold text-slate-900 max-w-[220px]">
                             <div className="truncate" title={product.description}>
                               {product.description}

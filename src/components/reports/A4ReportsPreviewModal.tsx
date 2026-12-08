@@ -930,7 +930,7 @@ export const A4ReportsPreviewModal: React.FC<A4ReportsPreviewModalProps> = ({
                         const bal = stockBalances.find((b) => b.productId === p.id);
                         const qty = bal ? bal.quantity : 0;
                         return (
-                          <tr key={p.id} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'}>
+                          <tr key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} className={idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'}>
                             <td className="py-1.5 px-2 text-center text-slate-400 font-mono">{idx + 1}</td>
                             <td className="py-1.5 px-2 font-mono font-bold text-slate-700">{p.code}</td>
                             <td className="py-1.5 px-2.5 font-medium text-slate-900 truncate max-w-[200px]">{p.description}</td>

@@ -623,8 +623,8 @@ export const PricingView: React.FC<{ initialSubTab?: 'individual' | 'em_lote' }>
                   {activeProducts.length === 0 ? (
                     <option value="">Nenhum produto ativo cadastrado</option>
                   ) : (
-                    activeProducts.map((p) => (
-                      <option key={p.id} value={p.id} className="text-slate-800 py-1 font-semibold">
+                    activeProducts.map((p, idx) => (
+                      <option key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} value={p.id} className="text-slate-800 py-1 font-semibold">
                         {p.code} - {p.description} (Custo: {formatCurrency(Database.getProductCostForCompany(p, currentCompany.id))})
                       </option>
                     ))
@@ -1642,13 +1642,13 @@ export const PricingView: React.FC<{ initialSubTab?: 'individual' | 'em_lote' }>
 
                       return (
                         <div className="space-y-2.5 max-h-[580px] overflow-y-auto pr-1">
-                          {filteredList.map((p) => {
+                          {filteredList.map((p, idx) => {
                             const pricing = getBatchProductPricing(p);
                             const diffSimulated = hasBatchPercentagesFilled ? pricing.suggestedSalePrice - p.salePrice : 0;
 
                             return (
                               <div
-                                key={p.id}
+                                key={`${p.id || 'prod'}::${p.code || ''}::${idx}`}
                                 className="p-3 bg-white rounded-xl border border-slate-200 hover:border-blue-300 hover:shadow-xs transition-all space-y-2 text-xs"
                               >
                                 <div className="flex items-start justify-between gap-2">
@@ -1913,12 +1913,12 @@ export const PricingView: React.FC<{ initialSubTab?: 'individual' | 'em_lote' }>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {batchTargetProducts.map((p) => {
+                    {batchTargetProducts.map((p, idx) => {
                       const res = getBatchProductPricing(p);
                       const diff = hasBatchPercentagesFilled ? res.suggestedSalePrice - p.salePrice : 0;
 
                       return (
-                        <tr key={p.id} className="hover:bg-slate-50/80">
+                        <tr key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} className="hover:bg-slate-50/80">
                           <td className="p-2.5 font-mono font-bold text-slate-600">{p.code}</td>
                           <td className="p-2.5 font-semibold text-slate-800">{p.description}</td>
                           <td className="p-2.5 text-slate-500 text-[11px]">

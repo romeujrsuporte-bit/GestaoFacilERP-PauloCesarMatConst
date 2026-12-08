@@ -417,7 +417,7 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
             </div>
           )}
 
-          {searchAnalysis.results.map(({ product, matchType }) => {
+          {searchAnalysis.results.map(({ product, matchType }, idx) => {
             const effectivePrice = StockEngine.getProductPriceForCompany(product, companyId);
             const hasCustomCompanyPrice = !!(
               product.companyPrices?.[companyId]?.salePrice &&
@@ -462,7 +462,7 @@ export const PriceLookupModal: React.FC<PriceLookupModalProps> = ({
 
             return (
               <div
-                key={product.id}
+                key={`${product.id || 'prod'}::${product.code || ''}::${idx}`}
                 className="p-3.5 sm:p-4 rounded-2xl border border-slate-200 bg-slate-50/50 hover:bg-blue-50/30 transition-colors space-y-3"
               >
                 {/* Linha Superior: Identificação e Badges */}

@@ -1598,7 +1598,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {profitabilityStats.ranking.slice(0, 5).map((prod, idx) => (
-                    <tr key={prod.productId} className="hover:bg-slate-50/80 transition-colors">
+                    <tr key={`${prod.productId || 'prod'}::${prod.code || ''}::${idx}`} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-2 px-3">
                         <div className="font-bold text-slate-900 flex items-center gap-1.5">
                           <span className="w-4 h-4 rounded-full bg-slate-100 text-[10px] text-slate-600 font-mono flex items-center justify-center font-bold">

@@ -1104,8 +1104,8 @@ export const ProductionView: React.FC<{
                       onChange={(e) => setSelectedParentProductId(e.target.value)}
                       className="w-full bg-white border-2 border-emerald-400 hover:border-emerald-500 focus:border-emerald-600 focus:ring-3 focus:ring-emerald-500/20 rounded-xl p-3 text-xs sm:text-sm font-bold shadow-xs transition-all cursor-pointer text-slate-900"
                     >
-                      {manufacturableProducts.map((p) => (
-                        <option key={p.id} value={p.id}>
+                      {manufacturableProducts.map((p, idx) => (
+                        <option key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} value={p.id}>
                           {p.code} - {p.description} {p.hasComposition ? '• (Possui Composição Ativa)' : '• (Sem composição)'}
                         </option>
                       ))}
@@ -1774,8 +1774,8 @@ export const ProductionView: React.FC<{
                     onChange={(e) => setAddProdSelectId(e.target.value)}
                     className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-bold text-slate-800 focus:outline-hidden focus:ring-1 focus:ring-blue-500 cursor-pointer truncate"
                   >
-                    {manufacturableProductsWithBOM.map((p) => (
-                      <option key={p.id} value={p.id}>
+                    {manufacturableProductsWithBOM.map((p, idx) => (
+                      <option key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} value={p.id}>
                         [{p.code}] {p.description} (Custo BOM: {formatCurrency(p.costPrice)})
                       </option>
                     ))}
@@ -2105,8 +2105,8 @@ export const ProductionView: React.FC<{
                     className="w-full bg-white border border-slate-200 rounded-lg p-1.5 text-xs font-bold text-slate-800 focus:outline-hidden focus:ring-1 focus:ring-blue-500 cursor-pointer truncate"
                   >
                     <option value="todos">Todos os Produtos ({opProductOptions.length})</option>
-                    {opProductOptions.map((prod) => (
-                      <option key={prod.id} value={prod.id}>
+                    {opProductOptions.map((prod, idx) => (
+                      <option key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`} value={prod.id}>
                         [{prod.code}] {prod.description}
                       </option>
                     ))}

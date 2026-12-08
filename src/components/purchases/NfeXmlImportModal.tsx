@@ -1286,8 +1286,8 @@ export const NfeXmlImportModal: React.FC<NfeXmlImportModalProps> = ({
                               <option value="">+ Criar como novo produto no catálogo</option>
                               {dbState.products
                                 .filter((p) => p.status === 'ativo')
-                                .map((p) => (
-                                  <option key={p.id} value={p.id}>
+                                .map((p, pIdx) => (
+                                  <option key={`${p.id || 'prod'}::${p.code || ''}::${pIdx}`} value={p.id}>
                                     {p.code}{p.referenceCode ? ` (Ref: ${p.referenceCode})` : ''} - {p.description} ({p.unit})
                                   </option>
                                 ))}

@@ -2708,7 +2708,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                                 const isHighlighted = idx === highlightedProductIndex;
                                 return (
                                   <div
-                                    key={prod.id}
+                                    key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`}
                                     onMouseEnter={() => setHighlightedProductIndex(idx)}
                                     onClick={() => handleSelectFastProduct(prod)}
                                     className={`p-2.5 cursor-pointer flex items-center justify-between transition-colors ${
@@ -3213,7 +3213,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[360px] overflow-y-auto p-1">
-                    {filteredProducts.map((prod) => {
+                    {filteredProducts.map((prod, idx) => {
                       const stock = StockEngine.getBalance(dbState.stockBalances, prod.id, selectedLocationId);
                       const isOutOfStock = stock.quantity <= 0;
                       const itemInCart = cart.find((i) => i.productId === prod.id);
@@ -3230,7 +3230,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
                       return (
                         <div
-                          key={prod.id}
+                          key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`}
                           className="bg-white p-3 rounded-xl border border-slate-200 hover:border-blue-300 hover:shadow-xs transition-all flex flex-col justify-between gap-2"
                         >
                           <div>
@@ -5086,13 +5086,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               {lookupFilteredProducts.length === 0 ? (
                 <div className="p-8 text-center text-slate-400">Nenhum produto encontrado.</div>
               ) : (
-                lookupFilteredProducts.map((p) => {
+                lookupFilteredProducts.map((p, idx) => {
                   const stock = StockEngine.getBalance(dbState.stockBalances, p.id, selectedLocationId);
                   const totalStock = StockEngine.getTotalProductStock(dbState.stockBalances, p.id);
 
                   return (
                     <div
-                      key={p.id}
+                      key={`${p.id || 'prod'}::${p.code || ''}::${idx}`}
                       onClick={() => {
                         handleSelectFastProduct(p);
                         setShowProductLookupModal(false);

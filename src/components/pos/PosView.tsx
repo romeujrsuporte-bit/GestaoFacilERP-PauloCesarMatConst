@@ -2334,7 +2334,7 @@ export const PosView: React.FC<PosViewProps> = ({
                 {/* Autocomplete Dropdown ao digitar (só exibe a lista a partir do 3º caractere digitado) */}
                 {!stagedProd && searchResults.length > 0 && barcodeInput.trim().length >= 3 && (
                   <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-slate-200 rounded-xl shadow-xl z-30 max-h-64 overflow-y-auto divide-y divide-slate-100">
-                    {searchResults.slice(0, 6).map((prod) => {
+                    {searchResults.slice(0, 6).map((prod, idx) => {
                       const stock = StockEngine.getBalance(dbState.stockBalances, prod.id, selectedLocationId);
                       const catalogPrice = StockEngine.getProductPriceForCompany(prod, currentCompany.id);
                       const draftStr = posPriceDrafts[prod.id];
@@ -2353,7 +2353,7 @@ export const PosView: React.FC<PosViewProps> = ({
 
                       return (
                         <div
-                          key={prod.id}
+                          key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`}
                           onClick={() => {
                             if (isPriceAltered) {
                               handleAddToCart(
@@ -3403,13 +3403,13 @@ export const PosView: React.FC<PosViewProps> = ({
               {lookupFilteredProducts.length === 0 ? (
                 <div className="p-8 text-center text-slate-400">Nenhum produto encontrado.</div>
               ) : (
-                lookupFilteredProducts.map((p) => {
+                lookupFilteredProducts.map((p, idx) => {
                   const stock = StockEngine.getBalance(dbState.stockBalances, p.id, selectedLocationId);
                   const totalStock = StockEngine.getTotalProductStock(dbState.stockBalances, p.id);
 
                   return (
                     <div
-                      key={p.id}
+                      key={`${p.id || 'prod'}::${p.code || ''}::${idx}`}
                       onClick={() => {
                         handleSelectStagedPosProduct(p);
                         setShowProductLookupModal(false);
@@ -3537,8 +3537,8 @@ export const PosView: React.FC<PosViewProps> = ({
                       onChange={(e) => handleOpenFractionalModal(e.target.value)}
                       className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 focus:outline-hidden focus:ring-1 focus:ring-emerald-500"
                     >
-                      {cart.map((it) => (
-                        <option key={it.productId} value={it.productId}>
+                      {cart.map((it, idx) => (
+                        <option key={`${it.id || it.productId || 'item'}::${idx}`} value={it.productId}>
                           {it.productCode} - {it.description} (Atual: {formatQuantity(it.quantity, 3)} {it.unit})
                         </option>
                       ))}

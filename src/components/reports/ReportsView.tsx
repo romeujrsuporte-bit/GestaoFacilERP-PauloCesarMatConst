@@ -335,14 +335,14 @@ export const ReportsView: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  lowStockProducts.map((p) => {
+                  lowStockProducts.map((p, idx) => {
                     const stock = selectedCompanyFilter === 'todas'
                       ? StockEngine.getTotalProductStock(dbState.stockBalances, p.id)
                       : StockEngine.getCompanyProductStock(dbState.stockBalances, p.id, selectedCompanyFilter, dbState.stockLocations);
                     const toReplenish = Math.max(0, p.minStock - stock.available);
 
                     return (
-                      <tr key={p.id} className="hover:bg-slate-50/80">
+                      <tr key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} className="hover:bg-slate-50/80">
                         <td className="p-3 font-mono font-bold text-slate-600">{p.code}</td>
                         <td className="p-3 font-semibold text-slate-800">{p.description}</td>
                         <td className="p-3 uppercase text-[10px] text-slate-500">{p.productType}</td>

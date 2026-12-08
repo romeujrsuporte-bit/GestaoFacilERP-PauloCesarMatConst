@@ -996,7 +996,7 @@ export const QuickOrderDesk: React.FC<QuickOrderDeskProps> = ({
                   Nenhum produto encontrado para "{searchQuery}".
                 </div>
               ) : (
-                filteredProducts.map((p) => {
+                filteredProducts.map((p, idx) => {
                   const stock = StockEngine.getBalance(dbState.stockBalances, p.id, selectedLocationId);
                   const isOutOfStock = stock.quantity <= 0;
                   const catalogPrice = StockEngine.getProductPriceForCompany(p, currentCompany.id);
@@ -1011,7 +1011,7 @@ export const QuickOrderDesk: React.FC<QuickOrderDeskProps> = ({
 
                   return (
                     <div
-                      key={p.id}
+                      key={`${p.id || 'prod'}::${p.code || ''}::${idx}`}
                       onClick={() => handleAddToCart(p, 1, hasDraft ? displayPrice : undefined)}
                       className="p-2.5 hover:bg-blue-50 flex items-center justify-between gap-3 cursor-pointer transition-colors"
                     >
@@ -1119,9 +1119,9 @@ export const QuickOrderDesk: React.FC<QuickOrderDeskProps> = ({
         {!searchQuery && popularProducts.length > 0 && (
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
             <span className="text-[11px] text-slate-400 font-bold shrink-0">Sugestões:</span>
-            {popularProducts.map((prod) => (
+            {popularProducts.map((prod, idx) => (
               <button
-                key={prod.id}
+                key={`${prod.id || 'prod'}::${prod.code || ''}::${idx}`}
                 type="button"
                 onClick={() => handleAddToCart(prod, 1)}
                 className="bg-slate-50 hover:bg-blue-50 border border-slate-200 hover:border-blue-300 text-slate-700 hover:text-blue-900 px-2 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer"

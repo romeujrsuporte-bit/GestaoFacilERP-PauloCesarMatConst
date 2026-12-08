@@ -930,8 +930,8 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({
                   className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-semibold text-slate-800 focus:outline-hidden focus:ring-1 focus:ring-emerald-500"
                 >
                   <option value="">-- Escolha um produto do catálogo --</option>
-                  {companyProducts.map((p) => (
-                    <option key={p.id} value={p.id}>
+                  {companyProducts.map((p, idx) => (
+                    <option key={`${p.id || 'prod'}::${p.code || ''}::${idx}`} value={p.id}>
                       {p.code} - {p.description} ({formatCurrency(StockEngine.getProductPriceForCompany(p, targetCompanyId))})
                     </option>
                   ))}
