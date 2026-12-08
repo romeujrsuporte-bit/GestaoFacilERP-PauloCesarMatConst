@@ -31,8 +31,11 @@ import {
   FolderOpen,
   LogOut,
   Tag,
+  Activity,
 } from 'lucide-react';
 import { Database } from '../../services/db';
+import { MonitoringClient } from '../../services/monitoringClient';
+import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
 import { toast } from '../../services/toast';
 import { CashRegister } from '../common/icons/CashRegisterIcon';
 
@@ -76,11 +79,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const permissions = currentUser.permissions;
 
   const [dbState, setDbState] = useState(Database.getState());
+  const isExclusiveMasterAdmin = useExclusiveMasterAdmin();
+  const [isPlatformOwner, setIsPlatformOwner] = useState<boolean>(() =>
+    MonitoringClient.isPlatformOwnerVerified()
+  );
 
   useEffect(() => {
-    return Database.subscribe(() => {
+    const unsubDb = Database.subscribe(() => {
       setDbState({ ...Database.getState() });
     });
+    const unsubAuth = MonitoringClient.subscribeAuth((st) => {
+      setIsPlatformOwner(st.checked && st.authorized);
+    });
+    return () => {
+      unsubDb();
+      unsubAuth();
+    };
   }, []);
 
   const menuConfig = useMemo(() => {
@@ -257,6 +271,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'settings_printer', label: 'Configuração de Impressão' },
         { id: 'settings_labels', label: 'Etiquetas de Produtos', icon: <Tag size={12} /> },
         { id: 'settings_cleanup', label: 'Limpeza de Dados' },
+        ...(isPlatformOwner
+          ? [
+              {
+                id: 'settings_monitoring',
+                label: 'Central de Monitoramento',
+                icon: <Activity size={12} />,
+              },
+            ]
+          : []),
       ],
     },
   ];
@@ -267,6 +290,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const visibleMenuSections = useMemo(() => {
     return menuSections
       .filter((section) => {
+        // Importação/Exportação (Planilhas Excel) é estritamente exclusiva de romeujr.suporte@gmail.com
+        if (section.id === 'importacao') {
+          return isExclusiveMasterAdmin;
+        }
         // Seção oculta nas preferências do sistema
         if (section.id !== 'configuracoes' && menuConfig.hiddenSections.includes(section.id)) {
           return false;
@@ -284,8 +311,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
       .map((section) => {
         if (!section.subItems) return section;
         const visibleSubs = section.subItems.filter((sub) => {
-          // Menus do Sistema e Limpeza de Dados são exclusivos do usuário "admin" (ocultos inclusive para Gerente Geral)
-          if (!isAdmin && (sub.id === 'settings_menus' || sub.id === 'settings_cleanup')) {
+          // Central de Monitoramento é estritamente exclusiva do Administrador Geral validado no backend
+          if (sub.id === 'settings_monitoring') {
+            return isPlatformOwner;
+          }
+          // Planilhas Excel e Limpeza de Dados são estritamente exclusivos de romeujr.suporte@gmail.com (bloqueado inclusive para outros admins)
+          if (sub.id === 'excel_tools' || sub.id === 'settings_cleanup') {
+            return isExclusiveMasterAdmin;
+          }
+          // Menus do Sistema é exclusivo do usuário "admin" (oculto inclusive para Gerente Geral)
+          if (!isAdmin && sub.id === 'settings_menus') {
             return false;
           }
           // Empresas, Usuários & Auditoria apenas para Admin e Gerente Geral
@@ -316,7 +351,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }
         return true;
       });
-  }, [menuSections, menuConfig, permissions, currentUser, isAdmin, isGerente]);
+  }, [menuSections, menuConfig, permissions, currentUser, isAdmin, isGerente, isPlatformOwner, isExclusiveMasterAdmin]);
 
   const handleSubItemClick = (id: string) => {
     onNavigate(id);

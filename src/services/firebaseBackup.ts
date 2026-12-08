@@ -21,6 +21,7 @@ import {
   SyncOperationItem,
 } from './firebaseSync';
 import { User, UserRole } from '../types';
+import { MonitoringClient } from './monitoringClient';
 
 export type BackupStepId =
   | 'preparing'
@@ -1225,25 +1226,48 @@ export async function createLocalDatabaseBackupZip(
     fbUser?.uid
   );
 
-  return assembleAndCompressBackupZip({
-    sourceMode: 'local',
-    erpSyncDocs,
-    firestoreUsersDocs,
-    firestoreDocsReadMeta: [],
-    firestoreCollectionsQueried: [],
-    firestoreReadsCount: 0,
-    firestoreReadsDetail:
-      'Nenhuma consulta ao Firebase Firestore executada durante a geração do backup automático local.',
-    currentUser,
-    currentCompany,
-    scope,
-    syncInfo,
-    pendingQueueRaw: syncMeta.pendingOperations,
-    integrityNotes,
-    compressionTimeoutMs: options?.compressionTimeoutMs ?? DEFAULT_ZIP_COMPRESSION_TIMEOUT_MS,
-    skipDownload: Boolean(options?.skipDownload),
-    emitProgress,
-  });
+  try {
+    const result = await assembleAndCompressBackupZip({
+      sourceMode: 'local',
+      erpSyncDocs,
+      firestoreUsersDocs,
+      firestoreDocsReadMeta: [],
+      firestoreCollectionsQueried: [],
+      firestoreReadsCount: 0,
+      firestoreReadsDetail:
+        'Nenhuma consulta ao Firebase Firestore executada durante a geração do backup automático local.',
+      currentUser,
+      currentCompany,
+      scope,
+      syncInfo,
+      pendingQueueRaw: syncMeta.pendingOperations,
+      integrityNotes,
+      compressionTimeoutMs: options?.compressionTimeoutMs ?? DEFAULT_ZIP_COMPRESSION_TIMEOUT_MS,
+      skipDownload: Boolean(options?.skipDownload),
+      emitProgress,
+    });
+    MonitoringClient.reportBackupEvent({
+      backupType: 'local',
+      status: 'sucesso',
+      fileName: result.fileName,
+      totalRecords: result.info.totalGeralRegistros,
+      collectionsCount: result.info.colecoesExportadas.length,
+      confirmedInCloud: result.info.sincronizacao.confirmadoNaNuvem,
+      hasPendingSync: result.info.sincronizacao.possuiPendenciasLocais,
+      operatorName: currentUser.name,
+      operatorRole: currentUser.role,
+    });
+    return result;
+  } catch (err) {
+    MonitoringClient.reportBackupEvent({
+      backupType: 'local',
+      status: 'falha',
+      operatorName: currentUser.name,
+      operatorRole: currentUser.role,
+      errorMessage: err instanceof Error ? err.message : String(err || 'Falha ao gerar backup local.'),
+    });
+    throw err;
+  }
 }
 
 /**
@@ -1443,24 +1467,50 @@ export async function createRemoteDatabaseBackupZip(
     );
   }
 
-  return assembleAndCompressBackupZip({
-    sourceMode: 'remote_firestore',
-    erpSyncDocs,
-    firestoreUsersDocs,
-    firestoreDocsReadMeta,
-    firestoreCollectionsQueried: ['erp_sync', 'users'],
-    firestoreReadsCount: readsCount,
-    firestoreReadsDetail: `Leitura sob demanda executada pelo Administrador (${readsCount} documento(s) lido(s) diretamente do servidor Firestore).`,
-    currentUser,
-    currentCompany,
-    scope,
-    syncInfo,
-    pendingQueueRaw: syncMeta.pendingOperations,
-    integrityNotes,
-    compressionTimeoutMs: options?.compressionTimeoutMs ?? DEFAULT_ZIP_COMPRESSION_TIMEOUT_MS,
-    skipDownload: Boolean(options?.skipDownload),
-    emitProgress,
-  });
+  try {
+    const result = await assembleAndCompressBackupZip({
+      sourceMode: 'remote_firestore',
+      erpSyncDocs,
+      firestoreUsersDocs,
+      firestoreDocsReadMeta,
+      firestoreCollectionsQueried: ['erp_sync', 'users'],
+      firestoreReadsCount: readsCount,
+      firestoreReadsDetail: `Leitura sob demanda executada pelo Administrador (${readsCount} documento(s) lido(s) diretamente do servidor Firestore).`,
+      currentUser,
+      currentCompany,
+      scope,
+      syncInfo,
+      pendingQueueRaw: syncMeta.pendingOperations,
+      integrityNotes,
+      compressionTimeoutMs: options?.compressionTimeoutMs ?? DEFAULT_ZIP_COMPRESSION_TIMEOUT_MS,
+      skipDownload: Boolean(options?.skipDownload),
+      emitProgress,
+    });
+    if (readsCount > 0) {
+      MonitoringClient.recordFirebaseOps({ reads: readsCount });
+    }
+    MonitoringClient.reportBackupEvent({
+      backupType: 'remote_firestore',
+      status: 'sucesso',
+      fileName: result.fileName,
+      totalRecords: result.info.totalGeralRegistros,
+      collectionsCount: result.info.colecoesExportadas.length,
+      confirmedInCloud: true,
+      hasPendingSync: result.info.sincronizacao.possuiPendenciasLocais,
+      operatorName: currentUser.name,
+      operatorRole: currentUser.role,
+    });
+    return result;
+  } catch (err) {
+    MonitoringClient.reportBackupEvent({
+      backupType: 'remote_firestore',
+      status: 'falha',
+      operatorName: currentUser.name,
+      operatorRole: currentUser.role,
+      errorMessage: err instanceof Error ? err.message : String(err || 'Falha ao gerar backup da nuvem.'),
+    });
+    throw err;
+  }
 }
 
 /**

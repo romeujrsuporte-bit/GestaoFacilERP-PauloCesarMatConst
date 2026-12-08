@@ -75,6 +75,35 @@ export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIREBASE_DATABASE_ID = configuredDatabaseId || "(default)";
 export const FIRESTORE_QUOTA_UPGRADE_URL = `https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/firestore/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/data?openUpgradeDialog=true`;
 
+/**
+ * Verifica se a sessão atual pertence EXCLUSIVAMENTE ao usuário Master Admin
+ * (`romeujr.suporte@gmail.com`), bloqueando qualquer outro usuário mesmo com
+ * perfil `role === 'admin'`.
+ */
+export function isExclusiveMasterAdminSession(
+  localUser?: { email?: string; login?: string } | null
+): boolean {
+  const target = MASTER_ADMIN_EMAIL.trim().toLowerCase();
+  const localMatches = Boolean(
+    localUser &&
+      ((localUser.email || '').trim().toLowerCase() === target ||
+        (localUser.login || '').trim().toLowerCase() === target)
+  );
+  if (!localMatches) return false;
+
+  const fbUser = auth.currentUser;
+  if (typeof window !== 'undefined') {
+    if (!fbUser || fbUser.isAnonymous) return false;
+    return (fbUser.email || '').trim().toLowerCase() === target;
+  }
+
+  if (fbUser) {
+    if (fbUser.isAnonymous) return false;
+    return (fbUser.email || '').trim().toLowerCase() === target;
+  }
+  return true;
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',

@@ -19,6 +19,7 @@ import {
 } from './firebase';
 import { Database, DatabaseState } from './db';
 import { UserPermissions, UserRole } from '../types';
+import { MonitoringClient } from './monitoringClient';
 
 export type SyncOperationStatus = 'pending' | 'processing' | 'confirmed' | 'failed';
 export type SyncEntityType = 'order' | 'customer' | 'product' | 'stock' | 'financial' | 'general';
@@ -513,7 +514,8 @@ export function classifyFirestoreError(err: unknown): { code: SyncErrorCode; mes
   if (isQuotaExceededError(err)) {
     return {
       code: 'QUOTA_EXCEEDED',
-      message: 'Cota firestore!',
+      message:
+        'A sincronização na nuvem está temporariamente indisponível. Suas alterações foram salvas neste dispositivo e serão reenviadas automaticamente.',
       isTransient: false,
     };
   }
@@ -546,7 +548,7 @@ export function classifyFirestoreError(err: unknown): { code: SyncErrorCode; mes
     return {
       code: 'DOCUMENT_TOO_LARGE',
       message:
-        'O volume de dados atingiu o limite máximo de 1 MB por documento no Firestore. Acione o administrador para arquivamento/migração.',
+        'Não foi possível concluir a sincronização desta operação com a nuvem no momento. Os dados permanecem salvos localmente e o suporte técnico foi notificado.',
       isTransient: false,
     };
   }
@@ -1070,11 +1072,19 @@ export class FirebaseSyncService {
     }
   }
 
-  private static updateDocumentSizeMetrics(bytes: number): void {
+  private static updateDocumentSizeMetrics(bytes: number, stateForBreakdown?: DatabaseState | Record<string, unknown> | null): void {
     const pct = Math.min(100, Math.round((bytes / MAX_FIRESTORE_DOC_BYTES) * 1000) / 10);
     this.status.estimatedPayloadBytes = bytes;
     this.status.documentSizePercent = pct;
     this.status.documentSizeWarning = bytes >= MAX_FIRESTORE_DOC_BYTES * DOC_SIZE_WARNING_THRESHOLD;
+
+    // Reporta silenciosamente para a Central de Monitoramento exclusiva do Administrador Geral
+    const rootCompanyId = getSyncRootCompanyId();
+    MonitoringClient.reportDocumentSize({
+      documentPath: `erp_sync/${rootCompanyId}`,
+      bytes,
+      stateForBreakdown: stateForBreakdown ?? Database.getState(),
+    });
   }
 
   private static scheduleAutoRetry(): void {
@@ -1092,6 +1102,18 @@ export class FirebaseSyncService {
     if (this.retryAttemptCount >= delaysMs.length) return;
     const delay = delaysMs[this.retryAttemptCount];
     this.retryAttemptCount += 1;
+    MonitoringClient.reportSyncEvent({
+      status: this.status.status,
+      isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+      pendingCount: this.status.pendingCount,
+      failedCount: this.status.failedCount,
+      retryAttemptsDelta: 1,
+      lastSyncAt: this.status.lastSyncAt,
+      lastErrorCode: this.status.lastErrorCode,
+      lastErrorMessage: this.status.lastError,
+      pendingOperations: this.status.queue.slice(0, 20),
+      eventType: 'retry_attempt',
+    });
 
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
@@ -1660,6 +1682,22 @@ export class FirebaseSyncService {
           if (!this.isSyncingInProgress && !this.isQuotaPaused()) {
             this.status.status = this.hasAutoRetryableQueueItems() ? 'pending' : 'connected';
           }
+          const remoteEstimatedBytes = estimateUtf8ByteSize(remoteData);
+          if (remoteEstimatedBytes > 0) {
+            this.updateDocumentSizeMetrics(remoteEstimatedBytes, cleanRemoteState);
+          }
+          MonitoringClient.recordFirebaseOps({ reads: 1, realtimeUpdates: 1 });
+          MonitoringClient.reportSyncEvent({
+            status: this.status.status,
+            isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+            pendingCount: this.status.pendingCount,
+            failedCount: this.status.failedCount,
+            lastSyncAt: this.status.lastSyncAt,
+            lastErrorCode: this.status.lastErrorCode,
+            lastErrorMessage: this.status.lastError,
+            pendingOperations: this.status.queue.slice(0, 20),
+            eventType: 'sync_success',
+          });
           this.notify();
 
           if (recResult.localUnsyncedChanges || this.hasAutoRetryableQueueItems()) {
@@ -1691,11 +1729,38 @@ export class FirebaseSyncService {
         const classified = classifyFirestoreError(error);
         if (classified.code === 'QUOTA_EXCEEDED') {
           this.activateQuotaCircuitBreaker(classified.message);
+          MonitoringClient.reportSyncEvent({
+            status: 'error',
+            isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+            pendingCount: this.status.pendingCount,
+            failedCount: this.status.failedCount,
+            lastSyncAt: this.status.lastSyncAt,
+            lastErrorCode: 'QUOTA_EXCEEDED',
+            lastErrorMessage: 'Limite de cota do Firestore detectado no listener em tempo real.',
+            pendingOperations: this.status.queue.slice(0, 20),
+            eventType: 'quota_exceeded',
+          });
           return;
         }
         this.status.status = classified.code === 'OFFLINE' ? 'offline' : 'error';
         this.status.lastError = classified.message;
         this.status.lastErrorCode = classified.code;
+        MonitoringClient.reportSyncEvent({
+          status: this.status.status,
+          isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+          pendingCount: this.status.pendingCount,
+          failedCount: this.status.failedCount,
+          lastSyncAt: this.status.lastSyncAt,
+          lastErrorCode: classified.code,
+          lastErrorMessage: classified.message,
+          pendingOperations: this.status.queue.slice(0, 20),
+          eventType:
+            classified.code === 'PERMISSION_DENIED'
+              ? 'permission_denied'
+              : classified.code === 'NETWORK_ERROR' || classified.code === 'OFFLINE'
+              ? 'communication_error'
+              : 'sync_failure',
+        });
         this.notify();
         try {
           handleFirestoreError(error, OperationType.GET, docPath);
@@ -2351,7 +2416,8 @@ export class FirebaseSyncService {
         });
 
         this.clearQuotaCircuitBreaker();
-        this.updateDocumentSizeMetrics(txResult.estimatedBytes);
+        this.updateDocumentSizeMetrics(txResult.estimatedBytes, txResult.committedFullState);
+        MonitoringClient.recordFirebaseOps({ reads: 1, writes: txResult.wrote ? 1 : 0 });
         if (txResult.writeVersion > 0) {
           this.lastKnownRemoteVersion = Math.max(this.lastKnownRemoteVersion || 0, txResult.writeVersion);
           this.lastAppliedSnapshotKey = `${txResult.writeVersion}|${txResult.updatedAt}`;
@@ -2387,6 +2453,17 @@ export class FirebaseSyncService {
         this.status.lastSyncAt = txResult.updatedAt;
         this.status.lastError = null;
         this.status.lastErrorCode = null;
+        MonitoringClient.reportSyncEvent({
+          status: 'connected',
+          isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+          pendingCount: this.status.pendingCount,
+          failedCount: this.status.failedCount,
+          lastSyncAt: this.status.lastSyncAt,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          pendingOperations: this.status.queue.slice(0, 20),
+          eventType: 'sync_success',
+        });
         this.notify();
         return true;
       } catch (err: unknown) {
@@ -2397,6 +2474,17 @@ export class FirebaseSyncService {
 
         if (classified.code === 'QUOTA_EXCEEDED') {
           this.activateQuotaCircuitBreaker(classified.message);
+          MonitoringClient.reportSyncEvent({
+            status: 'error',
+            isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+            pendingCount: this.status.pendingCount,
+            failedCount: this.status.failedCount,
+            lastSyncAt: this.status.lastSyncAt,
+            lastErrorCode: 'QUOTA_EXCEEDED',
+            lastErrorMessage: err instanceof Error ? err.message : 'Cota do Firestore excedida durante gravação.',
+            pendingOperations: this.status.queue.slice(0, 20),
+            eventType: 'quota_exceeded',
+          });
           return false;
         }
 
@@ -2409,6 +2497,24 @@ export class FirebaseSyncService {
         this.status.status = classified.code === 'OFFLINE' ? 'offline' : 'error';
         this.status.lastError = classified.message;
         this.status.lastErrorCode = classified.code;
+        MonitoringClient.reportSyncEvent({
+          status: this.status.status,
+          isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+          pendingCount: this.status.pendingCount,
+          failedCount: this.status.failedCount,
+          lastSyncAt: this.status.lastSyncAt,
+          lastErrorCode: classified.code,
+          lastErrorMessage: err instanceof Error ? err.message : classified.message,
+          pendingOperations: this.status.queue.slice(0, 20),
+          eventType:
+            classified.code === 'DOCUMENT_TOO_LARGE'
+              ? 'document_too_large'
+              : classified.code === 'PERMISSION_DENIED'
+              ? 'permission_denied'
+              : classified.code === 'NETWORK_ERROR' || classified.code === 'OFFLINE'
+              ? 'communication_error'
+              : 'sync_failure',
+        });
         this.notify();
 
         if (classified.isTransient) {

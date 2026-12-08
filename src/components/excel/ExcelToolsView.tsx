@@ -13,6 +13,7 @@ import {
   ArrowRight,
   Boxes,
   FileCode,
+  Lock,
 } from 'lucide-react';
 import { Database } from '../../services/db';
 import { ExcelService, ImportPreview, StockImportRow } from '../../services/excelService';
@@ -20,10 +21,13 @@ import { Product, Customer, CityItem, NeighborhoodItem } from '../../types';
 import { formatCurrency } from '../../services/pricingEngine';
 import { StockEngine } from '../../services/stockEngine';
 import { FirebaseSyncService } from '../../services/firebaseSync';
+import { isExclusiveMasterAdminSession, MASTER_ADMIN_EMAIL } from '../../services/firebase';
+import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
 import { toast } from '../../services/toast';
 import { NfeXmlImportModal } from '../purchases/NfeXmlImportModal';
 
 export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNavigateHome }) => {
+  const isExclusiveMasterAdmin = useExclusiveMasterAdmin();
   const [dbState, setDbState] = useState(Database.getState());
   useEffect(() => {
     return Database.subscribe(() => {
@@ -45,6 +49,10 @@ export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNa
   const handleDownloadTemplate = (
     type: 'produtos' | 'clientes' | 'fornecedores' | 'compras' | 'estoque' | 'bairros' | 'cidades'
   ) => {
+    if (!isExclusiveMasterAdmin || !isExclusiveMasterAdminSession(Database.getCurrentUser())) {
+      toast.error(`Acesso exclusivo de ${MASTER_ADMIN_EMAIL}.`, 'Acesso Negado');
+      return;
+    }
     switch (type) {
       case 'produtos':
         ExcelService.downloadExcel(
@@ -93,6 +101,10 @@ export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNa
 
   // Exportações com a coluna Empresa
   const handleExportData = (type: 'produtos' | 'clientes' | 'bairros' | 'cidades') => {
+    if (!isExclusiveMasterAdmin || !isExclusiveMasterAdminSession(Database.getCurrentUser())) {
+      toast.error(`Acesso exclusivo de ${MASTER_ADMIN_EMAIL}.`, 'Acesso Negado');
+      return;
+    }
     const dateSuffix = new Date().toISOString().split('T')[0];
     if (type === 'produtos') {
       ExcelService.exportProducts(
@@ -124,6 +136,11 @@ export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNa
 
   // Leitura do Arquivo Excel Enviado
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!isExclusiveMasterAdmin || !isExclusiveMasterAdminSession(Database.getCurrentUser())) {
+      toast.error(`Acesso exclusivo de ${MASTER_ADMIN_EMAIL}.`, 'Acesso Negado');
+      e.target.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -194,6 +211,10 @@ export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNa
 
   // Efetivar Importação
   const handleConfirmImport = async () => {
+    if (!isExclusiveMasterAdmin || !isExclusiveMasterAdminSession(Database.getCurrentUser())) {
+      toast.error(`Apenas ${MASTER_ADMIN_EMAIL} possui autorização para importar planilhas.`, 'Acesso Negado');
+      return;
+    }
     if (isConfirmingImport) return;
     if (!parsedPreview || parsedPreview.validRows.length === 0) {
       toast.error('Não há registros válidos para importar.');
@@ -651,6 +672,32 @@ export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNa
       setIsConfirmingImport(false);
     }
   };
+
+  if (!isExclusiveMasterAdmin) {
+    return (
+      <div className="bg-white p-8 rounded-2xl border border-rose-200 text-center space-y-3 max-w-xl mx-auto shadow-xs mt-6">
+        <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-200">
+          <Lock size={26} />
+        </div>
+        <h3 className="font-bold text-base text-slate-800">
+          Acesso Exclusivo do Administrador Master
+        </h3>
+        <p className="text-xs text-slate-500 leading-relaxed">
+          A Central de Importação e Exportação por Planilhas Excel (.xlsx / .xls) é restrita exclusivamente ao usuário{' '}
+          <strong className="text-slate-700">{MASTER_ADMIN_EMAIL}</strong>.
+        </p>
+        {onNavigateHome && (
+          <button
+            type="button"
+            onClick={onNavigateHome}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
+          >
+            Voltar ao Início
+          </button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">

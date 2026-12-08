@@ -22,6 +22,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { Database } from '../../services/db';
+import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
 import { CashRegister } from './icons/CashRegisterIcon';
 
 interface CommandItem {
@@ -51,6 +52,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const isExclusiveMasterAdmin = useExclusiveMasterAdmin();
 
   const COMMANDS: CommandItem[] = [
     {
@@ -301,14 +303,18 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       icon: <Truck size={16} className="text-blue-500" />,
       keywords: ['relatorios expedicao', 'mapa de carga', 'separacao por cliente', 'entregas'],
     },
-    {
-      id: 'excel-tools',
-      title: 'Importação / Exportação Excel',
-      category: 'Integrações',
-      targetModule: 'excel_tools',
-      icon: <FileSpreadsheet size={16} className="text-emerald-700" />,
-      keywords: ['excel', 'planilha', 'importar', 'exportar', 'backup'],
-    },
+    ...(isExclusiveMasterAdmin
+      ? [
+          {
+            id: 'excel-tools',
+            title: 'Importação / Exportação Excel',
+            category: 'Integrações',
+            targetModule: 'excel_tools',
+            icon: <FileSpreadsheet size={16} className="text-emerald-700" />,
+            keywords: ['excel', 'planilha', 'importar', 'exportar', 'backup'],
+          },
+        ]
+      : []),
     {
       id: 'reports',
       title: 'Relatórios & Inteligência Gerencial',
@@ -333,7 +339,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       icon: <Printer size={16} className="text-emerald-600" />,
       keywords: ['impressora', 'impressao', 'a4', 'folha a4', 'relatorios', 'termica', 'cupom', 'bobina', '80mm', '58mm', 'margem', 'cabecalho'],
     },
-    ...(Database.isAdmin()
+    ...(isExclusiveMasterAdmin
       ? [
           {
             id: 'settings-cleanup',
@@ -368,13 +374,21 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const isAdmin = Database.isAdmin();
 
   const filteredCommands = COMMANDS.filter((cmd) => {
+    // Regra: Planilhas Excel e Limpeza de Dados exclusivos de romeujr.suporte@gmail.com (bloqueados inclusive para outros admins)
+    if (
+      !isExclusiveMasterAdmin &&
+      (cmd.targetModule === 'excel_tools' || cmd.targetModule === 'settings_cleanup')
+    ) {
+      return false;
+    }
+
     // Regra: Balconista de PDV não possui acesso nem pesquisa para o Dashboard
     if (Database.isBalconista() && cmd.targetModule === 'dashboard') {
       return false;
     }
 
-    // Regra: Menus do Sistema e Limpeza de Dados são exclusivos do usuário 'admin'; Configurações é acessível ao Admin e Gerente Geral
-    if (!isAdmin && (cmd.targetModule === 'settings_menus' || cmd.targetModule === 'settings_cleanup' || cmd.targetModule === 'settings_supabase')) {
+    // Regra: Menus do Sistema é exclusivo do usuário 'admin'; Configurações é acessível ao Admin e Gerente Geral
+    if (!isAdmin && (cmd.targetModule === 'settings_menus' || cmd.targetModule === 'settings_supabase')) {
       return false;
     }
     if (!isAdmin && !Database.isGerente() && cmd.targetModule === 'settings') {

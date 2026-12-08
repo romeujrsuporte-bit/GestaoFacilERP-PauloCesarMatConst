@@ -1110,7 +1110,6 @@ export const DEFAULT_ROLE_MENU_SECTIONS: Record<UserRole, string[]> = {
     'precificacao',
     'financeiro',
     'relatorios',
-    'importacao',
     'configuracoes',
   ],
   balconista: ['inicio', 'vendas', 'cadastros'],
@@ -1207,7 +1206,6 @@ export const DEFAULT_ROLE_SUB_ITEMS: Record<UserRole, string[]> = {
     'payment_terms',
     'financial_reports',
     'reports',
-    'excel_tools',
     'settings',
     'settings_preferences',
     'settings_printer',
@@ -3208,11 +3206,11 @@ export class Database {
     };
 
     const user = this.getCurrentUser();
-    if (!this.isAdmin(user)) {
+    if (!this.isMasterAdmin(user)) {
       return {
         success: false,
         cleared: { ...emptyCleared },
-        error: 'Acesso negado: apenas o usuário "Admin" possui autorização para executar a limpeza de dados do sistema.',
+        error: 'Acesso negado: apenas o usuário master (romeujr.suporte@gmail.com) possui autorização para executar a limpeza de dados do sistema.',
       };
     }
 
@@ -3590,15 +3588,37 @@ export class Database {
         }
       }
 
+      // Garantia de segurança: Importação/Exportação Excel e Limpeza de Dados são exclusivos de romeujr.suporte@gmail.com
+      if (!this.isMasterAdmin(u)) {
+        if (allowedMenuSections && allowedMenuSections.includes('importacao')) {
+          allowedMenuSections = allowedMenuSections.filter((sec) => sec !== 'importacao');
+          updated = true;
+        }
+        if (
+          allowedSubs &&
+          (allowedSubs.includes('excel_tools') || allowedSubs.includes('settings_cleanup'))
+        ) {
+          allowedSubs = allowedSubs.filter(
+            (item) => item !== 'excel_tools' && item !== 'settings_cleanup'
+          );
+          updated = true;
+        }
+      }
+
       // Garantia de segurança: usuários não-admin nunca possuem acesso a Menus do Sistema ou Limpeza de Dados
       if (role !== 'admin' && allowedSubs) {
         const hadRestrictedSubs =
           allowedSubs.includes('settings_menus') ||
           allowedSubs.includes('settings_cleanup') ||
-          allowedSubs.includes('settings_supabase');
+          allowedSubs.includes('settings_supabase') ||
+          allowedSubs.includes('excel_tools');
         if (hadRestrictedSubs) {
           allowedSubs = allowedSubs.filter(
-            (item) => item !== 'settings_menus' && item !== 'settings_cleanup' && item !== 'settings_supabase'
+            (item) =>
+              item !== 'settings_menus' &&
+              item !== 'settings_cleanup' &&
+              item !== 'settings_supabase' &&
+              item !== 'excel_tools'
           );
           updated = true;
         }
@@ -6028,6 +6048,10 @@ export class Database {
 
   public static isMenuSectionAllowedForCurrentUser(sectionId: string): boolean {
     const user = this.getCurrentUser();
+    // Regra de segurança exclusiva: Importação/Exportação Excel apenas para romeujr.suporte@gmail.com (nem outros admins possuem acesso)
+    if (sectionId === 'importacao') {
+      return this.isMasterAdmin(user);
+    }
     if (this.isAdmin(user)) return true;
     if (sectionId === 'configuracoes' && !this.isGerente(user)) {
       const allowedSecs = Array.isArray(user.permissions.allowedMenuSections)
@@ -6055,9 +6079,13 @@ export class Database {
 
   public static isSubItemAllowedForCurrentUser(subItemId: string): boolean {
     const user = this.getCurrentUser();
+    // Regra de segurança exclusiva: Planilhas Excel e Limpeza de Dados apenas para romeujr.suporte@gmail.com (nem outros admins possuem acesso)
+    if (subItemId === 'excel_tools' || subItemId === 'settings_cleanup') {
+      return this.isMasterAdmin(user);
+    }
     if (this.isAdmin(user)) return true;
-    if (subItemId === 'settings_menus' || subItemId === 'settings_cleanup' || subItemId === 'settings_supabase') {
-      return false; // Menus do Sistema e Limpeza de Dados são exclusivos do Admin
+    if (subItemId === 'settings_menus' || subItemId === 'settings_supabase') {
+      return false; // Menus do Sistema é exclusivo do Admin
     }
     if (subItemId === 'settings' && !this.isGerente(user)) {
       return false; // Empresas, Usuários & Auditoria apenas para Admin e Gerente Geral
@@ -6103,6 +6131,19 @@ export class Database {
       ...newPermissions,
       ...(targetUser.role === 'gerente' ? { gerenteSettingsMigrated: true } : {}),
     };
+    // Regra de segurança exclusiva: nunca permitir conceder Importação/Excel ou Limpeza de Dados a outro usuário (nem mesmo perfil admin)
+    if (!this.isMasterAdmin(targetUser)) {
+      if (Array.isArray(mergedPermissions.allowedMenuSections)) {
+        mergedPermissions.allowedMenuSections = mergedPermissions.allowedMenuSections.filter(
+          (sec) => sec !== 'importacao'
+        );
+      }
+      if (Array.isArray(mergedPermissions.allowedSubItems)) {
+        mergedPermissions.allowedSubItems = mergedPermissions.allowedSubItems.filter(
+          (sub) => sub !== 'excel_tools' && sub !== 'settings_cleanup'
+        );
+      }
+    }
     targetUser.permissions = this.deriveOperationalCapabilitiesFromMenus(
       targetUser.role || 'balconista',
       mergedPermissions

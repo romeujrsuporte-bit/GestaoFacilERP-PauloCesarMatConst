@@ -73,31 +73,32 @@ export const Header: React.FC<HeaderProps> = ({
     (syncStatus.status === 'error' ||
       syncStatus.status === 'offline' ||
       syncStatus.failedCount > 0);
-  const isQuotaError = hasSyncError && syncStatus.lastErrorCode === 'QUOTA_EXCEEDED';
+  const isQuotaOrLimitError =
+    hasSyncError && (syncStatus.lastErrorCode === 'QUOTA_EXCEEDED' || syncStatus.lastErrorCode === 'DOCUMENT_TOO_LARGE');
   const isOfflineError = hasSyncError && syncStatus.lastErrorCode === 'OFFLINE';
   const isPendingOnly = !isSyncing && !hasSyncError && syncStatus.pendingCount > 0;
   const syncLabel = isSyncing
     ? 'Sincronizando'
-    : isQuotaError
-    ? 'Cota firestore!'
+    : isQuotaOrLimitError
+    ? 'Sync Pendente'
     : isOfflineError
     ? 'Offline'
     : hasSyncError
-    ? 'Erro'
+    ? 'Erro Sync'
     : isPendingOnly
     ? `Pendente (${syncStatus.pendingCount})`
     : 'Sincronizado';
   const syncIconTitle = isSyncing
-    ? 'Sincronizando dados com o Firebase...'
-    : isQuotaError
-    ? 'Cota firestore!'
+    ? 'Sincronizando dados com a nuvem...'
+    : isQuotaOrLimitError
+    ? 'Sincronização temporariamente pendente — clique para tentar novamente'
     : hasSyncError
-    ? `Falha na sincronização com o Firebase: ${syncStatus.lastError || 'erro ao enviar alterações'} — clique para tentar novamente`
+    ? `Falha na sincronização: ${syncStatus.lastError || 'erro ao enviar alterações'} — clique para tentar novamente`
     : isPendingOnly
-    ? `${syncStatus.pendingCount} operação(ões) aguardando sincronização com o Firebase — clique para enviar agora`
+    ? `${syncStatus.pendingCount} operação(ões) aguardando sincronização — clique para enviar agora`
     : syncStatus.lastSyncAt
-    ? `Dados sincronizados com o Firebase (${new Date(syncStatus.lastSyncAt).toLocaleTimeString('pt-BR')}) — clique para verificar`
-    : 'Dados sincronizados com o Firebase — clique para verificar';
+    ? `Dados sincronizados com a nuvem (${new Date(syncStatus.lastSyncAt).toLocaleTimeString('pt-BR')}) — clique para verificar`
+    : 'Dados sincronizados com a nuvem — clique para verificar';
 
   // Fecha o menu de perfil ao clicar fora
   useEffect(() => {
@@ -258,9 +259,9 @@ export const Header: React.FC<HeaderProps> = ({
         >
           {isSyncing ? (
             <RefreshCw size={14} className="animate-spin shrink-0" />
-          ) : isQuotaError ? (
+          ) : isQuotaOrLimitError ? (
             <span
-              className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-rose-600 text-white text-[11px] font-black leading-none shrink-0"
+              className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-600 text-white text-[11px] font-black leading-none shrink-0"
               aria-hidden="true"
             >
               !

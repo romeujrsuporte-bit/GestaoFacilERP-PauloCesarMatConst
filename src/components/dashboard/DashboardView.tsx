@@ -51,6 +51,7 @@ import { toast } from '../../services/toast';
 import { FirebaseSyncService } from '../../services/firebaseSync';
 import { processLogoFile } from '../../services/imageUtils';
 import { isBillableSaleOrder } from '../../utils/orderUtils';
+import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
 
 export interface DashboardNavigateOptions {
   onlyCriticalStock?: boolean;
@@ -120,6 +121,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onToggleHideKpis,
 }) => {
   const [dbState, setDbState] = useState(Database.getState());
+  const isExclusiveMasterAdmin = useExclusiveMasterAdmin();
   const currentCompany = Database.getCurrentCompany();
   const currentUser = Database.getCurrentUser();
 
@@ -1657,7 +1659,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <span className="text-[11px] text-slate-400">Atalhos rápidos integrados</span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+            <div className={`grid grid-cols-2 ${isExclusiveMasterAdmin ? 'sm:grid-cols-4' : 'sm:grid-cols-3'} gap-2.5 text-xs`}>
               <button
                 onClick={() => onNavigate('bom_composition')}
                 className="p-3 bg-slate-50 hover:bg-blue-50 border border-slate-200 hover:border-blue-300 rounded-xl text-left transition-all cursor-pointer group"
@@ -1676,14 +1678,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className="text-[10px] text-slate-500">Margem real sobre venda</div>
               </button>
 
-              <button
-                onClick={() => onNavigate('excel_tools')}
-                className="p-3 bg-slate-50 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 rounded-xl text-left transition-all cursor-pointer group"
-              >
-                <FileSpreadsheet size={22} className="text-emerald-600 mb-1.5 group-hover:scale-105 transition-transform" />
-                <div className="font-bold text-slate-800">Planilhas Excel</div>
-                <div className="text-[10px] text-slate-500">Importação e modelos</div>
-              </button>
+              {isExclusiveMasterAdmin && (
+                <button
+                  onClick={() => onNavigate('excel_tools')}
+                  className="p-3 bg-slate-50 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 rounded-xl text-left transition-all cursor-pointer group"
+                >
+                  <FileSpreadsheet size={22} className="text-emerald-600 mb-1.5 group-hover:scale-105 transition-transform" />
+                  <div className="font-bold text-slate-800">Planilhas Excel</div>
+                  <div className="text-[10px] text-slate-500">Importação e modelos</div>
+                </button>
+              )}
 
               <button
                 onClick={() => onNavigate('purchases')}

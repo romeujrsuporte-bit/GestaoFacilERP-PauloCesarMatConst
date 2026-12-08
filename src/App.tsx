@@ -30,13 +30,23 @@ import { LoginView } from './components/auth/LoginView';
 import { OrderItem } from './types';
 import { Database } from './services/db';
 import { FirebaseSyncService } from './services/firebaseSync';
+import { MonitoringClient } from './services/monitoringClient';
 import { toast } from './services/toast';
-import { onFirebaseAuthStateChanged, logoutFirebase } from './services/firebase';
+import {
+  onFirebaseAuthStateChanged,
+  logoutFirebase,
+  isExclusiveMasterAdminSession,
+} from './services/firebase';
+import { useExclusiveMasterAdmin } from './hooks/useExclusiveMasterAdmin';
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
     return Database.isSessionAuthenticated();
   });
+  const [isPlatformOwnerVerified, setIsPlatformOwnerVerified] = useState<boolean>(() => {
+    return MonitoringClient.isPlatformOwnerVerified();
+  });
+  const isExclusiveMasterAdmin = useExclusiveMasterAdmin();
   const [currentModule, setCurrentModule] = useState<string>(() => {
     return Database.getDefaultModuleForCurrentUser();
   });
@@ -220,10 +230,31 @@ export default function App() {
       return;
     }
 
-    // Regra solicitada: Menus do Sistema e Limpeza de Dados são exclusivos do usuário 'admin'; Configurações ('settings') também é acessível ao Gerente Geral
-    if (!Database.isAdmin() && (targetModule === 'settings_menus' || targetModule === 'settings_cleanup')) {
+    // Regra de segurança exclusiva: Central de Monitoramento exige validação criptográfica do Administrador Geral no backend
+    if (targetModule === 'settings_monitoring' && !MonitoringClient.isPlatformOwnerVerified()) {
       toast.error(
-        'Acesso restrito: apenas o usuário "admin" tem permissão para acessar os menus do sistema e a limpeza de dados.',
+        'Acesso restrito: a Central de Monitoramento é exclusiva do Administrador Geral da plataforma.',
+        'Acesso Negado'
+      );
+      return;
+    }
+
+    // Regra de segurança exclusiva: Planilhas Excel e Limpeza de Dados são exclusivos de romeujr.suporte@gmail.com (bloqueados inclusive para outros admins)
+    if (
+      (targetModule === 'excel_tools' || targetModule === 'settings_cleanup') &&
+      !isExclusiveMasterAdminSession(Database.getCurrentUser())
+    ) {
+      toast.error(
+        'Acesso restrito: este recurso é exclusivo do administrador master (romeujr.suporte@gmail.com).',
+        'Acesso Negado'
+      );
+      return;
+    }
+
+    // Regra solicitada: Menus do Sistema é exclusivo do usuário 'admin'; Configurações ('settings') também é acessível ao Gerente Geral
+    if (!Database.isAdmin() && targetModule === 'settings_menus') {
+      toast.error(
+        'Acesso restrito: apenas o usuário "admin" tem permissão para acessar os menus do sistema.',
         'Permissão Insuficiente'
       );
       return;
@@ -454,10 +485,69 @@ export default function App() {
     // Conecta Realtime onSnapshot, reconcilia dados e sincroniza alterações em nuvem
     const cleanupFirebaseSync = FirebaseSyncService.init();
 
+    // Inicializa monitoramento passivo e verificação de autorização exclusiva no backend
+    MonitoringClient.init();
+    const unsubscribeMonitoringAuth = MonitoringClient.subscribeAuth((st) => {
+      const allowed = st.checked && st.authorized;
+      setIsPlatformOwnerVerified(allowed);
+      if (!allowed) {
+        setCurrentModule((prev) =>
+          prev === 'settings_monitoring' ? Database.getDefaultModuleForCurrentUser() : prev
+        );
+      }
+    });
+
+    // Captura discreta de falhas críticas inesperadas de runtime para a Central de Monitoramento
+    let lastRuntimeErrorAt = 0;
+    const handleWindowError = (event: ErrorEvent) => {
+      const now = Date.now();
+      if (now - lastRuntimeErrorAt < 15_000) return;
+      lastRuntimeErrorAt = now;
+      const msg = event.message || 'Erro inesperado de execução no navegador.';
+      if (msg.includes('ResizeObserver') || msg.includes('WebSocket')) return;
+      MonitoringClient.reportHealthEvent({
+        category: 'sistema',
+        eventType: 'runtime_error',
+        severity: 'atencao',
+        title: 'Erro de execução capturado no cliente ERP',
+        description: msg,
+        interventionGuidance:
+          'Verifique a tela/operação onde o erro ocorreu e analise os registros da Central de Monitoramento.',
+      });
+    };
+
+    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const now = Date.now();
+      if (now - lastRuntimeErrorAt < 15_000) return;
+      lastRuntimeErrorAt = now;
+      const reason =
+        event.reason instanceof Error
+          ? event.reason.message
+          : typeof event.reason === 'string'
+          ? event.reason
+          : 'Rejeição assíncrona não tratada.';
+      if (reason.includes('WebSocket')) return;
+      MonitoringClient.reportHealthEvent({
+        category: 'sistema',
+        eventType: 'unhandled_promise_rejection',
+        severity: 'atencao',
+        title: 'Falha assíncrona não tratada no cliente ERP',
+        description: reason,
+        interventionGuidance:
+          'Avalie se houve interrupção de rede ou falha de integração em segundo plano.',
+      });
+    };
+
+    window.addEventListener('error', handleWindowError);
+    window.addEventListener('unhandledrejection', handleUnhandledRejection);
+
     return () => {
       unsubscribe();
       unsubscribeAuth();
+      unsubscribeMonitoringAuth();
       cleanupFirebaseSync();
+      window.removeEventListener('error', handleWindowError);
+      window.removeEventListener('unhandledrejection', handleUnhandledRejection);
     };
   }, []);
 
@@ -588,6 +678,16 @@ export default function App() {
     }
   }, [currentModule]);
 
+  // Se o usuário perder autorização exclusiva de Master Admin, retira imediatamente de módulos restritos
+  useEffect(() => {
+    if (
+      !isExclusiveMasterAdmin &&
+      (currentModule === 'excel_tools' || currentModule === 'settings_cleanup')
+    ) {
+      setCurrentModule(Database.getDefaultModuleForCurrentUser());
+    }
+  }, [isExclusiveMasterAdmin, currentModule]);
+
   const renderModule = () => {
     // Verificação de segurança: se o usuário for vendedor externo e tentar visualizar dashboard, substituir por Vendas Mobile
     if (Database.isExternalSeller() && currentModule === 'dashboard') {
@@ -615,11 +715,62 @@ export default function App() {
       );
     }
 
-    // Verificação de segurança: Menus do Sistema e Limpeza de Dados exclusivos do Admin; Configurações acessível ao Admin e Gerente Geral
+    // Verificação de segurança exclusiva: Central de Monitoramento bloqueada para todos os usuários (inclusive admins de empresas clientes) sem validação no backend
+    if (currentModule === 'settings_monitoring' && !isPlatformOwnerVerified) {
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-50 min-h-[60vh]">
+          <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mb-3 border border-rose-200">
+            <Lock size={26} />
+          </div>
+          <h2 className="text-base font-bold text-slate-800">
+            Acesso Exclusivo do Administrador Geral da Plataforma
+          </h2>
+          <p className="text-xs text-slate-500 max-w-md mt-1 mb-4">
+            A Central de Monitoramento é restrita ao proprietário do Gestão Fácil ERP e validada
+            exclusivamente no servidor.
+          </p>
+          <button
+            onClick={() => setCurrentModule(Database.getDefaultModuleForCurrentUser())}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
+          >
+            Voltar ao Início
+          </button>
+        </div>
+      );
+    }
+
+    // Verificação de segurança exclusiva: Planilhas Excel e Limpeza de Dados são exclusivos de romeujr.suporte@gmail.com (bloqueados inclusive para outros admins)
+    if (
+      (currentModule === 'excel_tools' || currentModule === 'settings_cleanup') &&
+      !isExclusiveMasterAdmin
+    ) {
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-50 min-h-[60vh]">
+          <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mb-3 border border-rose-200">
+            <Lock size={26} />
+          </div>
+          <h2 className="text-base font-bold text-slate-800">
+            Acesso Exclusivo do Administrador Master
+          </h2>
+          <p className="text-xs text-slate-500 max-w-md mt-1 mb-4">
+            {currentModule === 'excel_tools'
+              ? 'A Central de Importação e Exportação por Planilhas Excel é restrita exclusivamente ao usuário romeujr.suporte@gmail.com.'
+              : 'O recurso de Limpeza de Dados é restrito exclusivamente ao usuário romeujr.suporte@gmail.com.'}
+          </p>
+          <button
+            onClick={() => setCurrentModule(Database.getDefaultModuleForCurrentUser())}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
+          >
+            Voltar ao Início
+          </button>
+        </div>
+      );
+    }
+
+    // Verificação de segurança: Menus do Sistema exclusivo do Admin; Configurações acessível ao Admin e Gerente Geral
     if (!Database.isAdmin()) {
       if (
         currentModule === 'settings_menus' ||
-        currentModule === 'settings_cleanup' ||
         (currentModule === 'settings' && !Database.isGerente())
       ) {
         return (
@@ -629,8 +780,8 @@ export default function App() {
             </div>
             <h2 className="text-base font-bold text-slate-800">Acesso Restrito ao Administrador</h2>
             <p className="text-xs text-slate-500 max-w-md mt-1 mb-4">
-              {currentModule === 'settings_menus' || currentModule === 'settings_cleanup'
-                ? 'Apenas o usuário "admin" tem autorização para acessar Menus do Sistema e Limpeza de Dados.'
+              {currentModule === 'settings_menus'
+                ? 'Apenas o usuário "admin" tem autorização para acessar Menus do Sistema.'
                 : 'Apenas o usuário "admin" ou "Gerente Geral" tem autorização para acessar as configurações de empresas, usuários e auditoria.'}
             </p>
             <button
@@ -840,6 +991,8 @@ export default function App() {
         return <SettingsView initialTab="preferencias" />;
       case 'settings_cleanup':
         return <SettingsView initialTab="limpeza" />;
+      case 'settings_monitoring':
+        return <SettingsView initialTab="monitoramento" />;
       default:
         if (Database.isBalconista()) {
           return (

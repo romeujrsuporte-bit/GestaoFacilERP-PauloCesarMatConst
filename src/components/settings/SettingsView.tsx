@@ -52,6 +52,7 @@ import {
   Link2,
   CloudDownload,
   Loader2,
+  Activity,
 } from 'lucide-react';
 import {
   Database,
@@ -67,11 +68,14 @@ import { Company, User, UserRole, SidebarMenuConfig } from '../../types';
 import { ThermalPrinterSettings } from './ThermalPrinterSettings';
 import { ProductLabelsView } from './ProductLabelsView';
 import { DataCleanupView } from './DataCleanupView';
+import { MonitoringCenterView } from './MonitoringCenterView';
 import { ChangePasswordModal } from '../auth/ChangePasswordModal';
 import { PWAInstallButton } from '../common/PWAInstallButton';
 import { formatCurrency } from '../../services/pricingEngine';
 import { toast } from '../../services/toast';
 import { FirebaseSyncService } from '../../services/firebaseSync';
+import { MonitoringClient } from '../../services/monitoringClient';
+import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
 import {
   auth,
   MASTER_ADMIN_EMAIL,
@@ -90,7 +94,17 @@ import {
 import { processLogoFile } from '../../services/imageUtils';
 
 interface SettingsViewProps {
-  initialTab?: 'empresas' | 'usuarios' | 'impressora' | 'etiquetas' | 'preferencias' | 'menus' | 'auditoria' | 'backup' | 'limpeza';
+  initialTab?:
+    | 'empresas'
+    | 'usuarios'
+    | 'impressora'
+    | 'etiquetas'
+    | 'preferencias'
+    | 'menus'
+    | 'auditoria'
+    | 'backup'
+    | 'limpeza'
+    | 'monitoramento';
 }
 
 export interface MenuCatalogItem {
@@ -262,13 +276,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
     Database.isMasterAdmin(currentUser) &&
     (!auth.currentUser || fbAuthEmail === MASTER_ADMIN_EMAIL.toLowerCase());
   const canManageSettings = isAdmin || isGerente;
+  const isExclusiveMasterAdmin = useExclusiveMasterAdmin();
+  const [isPlatformOwnerVerified, setIsPlatformOwnerVerified] = useState<boolean>(() =>
+    MonitoringClient.isPlatformOwnerVerified()
+  );
 
+  // Central de Monitoramento é exclusiva do Administrador Geral validado no backend;
+  // Limpeza de Dados é exclusiva de romeujr.suporte@gmail.com (bloqueada inclusive para outros admins);
   // Usuários & Perfis é exclusivo do Administrador Master (romeujr.suporte@gmail.com);
-  // Matriz / Filiais, Menus do Sistema e Limpeza de Dados são exclusivos do Administrador;
+  // Matriz / Filiais e Menus do Sistema são exclusivos do Administrador;
   // Auditoria é acessível ao Admin e Gerente Geral
   const isRestrictedTab = (tab: string) => {
+    if (tab === 'monitoramento' && !isPlatformOwnerVerified) return true;
+    if (tab === 'limpeza' && !isExclusiveMasterAdmin) return true;
     if (tab === 'usuarios' && !isMasterAdmin) return true;
-    if (!isAdmin && (tab === 'empresas' || tab === 'menus' || tab === 'limpeza')) return true;
+    if (!isAdmin && (tab === 'empresas' || tab === 'menus')) return true;
     if (!canManageSettings && tab === 'auditoria') return true;
     return false;
   };
@@ -276,7 +298,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
   const fallbackAllowedTab = isAdmin ? 'empresas' : canManageSettings ? 'auditoria' : 'preferencias';
   const initialAllowedTab = isRestrictedTab(initialTab) ? fallbackAllowedTab : initialTab;
 
-  const [activeTab, setActiveTab] = useState<'empresas' | 'usuarios' | 'impressora' | 'etiquetas' | 'preferencias' | 'menus' | 'supabase' | 'auditoria' | 'backup' | 'limpeza'>(initialAllowedTab);
+  const [activeTab, setActiveTab] = useState<
+    | 'empresas'
+    | 'usuarios'
+    | 'impressora'
+    | 'etiquetas'
+    | 'preferencias'
+    | 'menus'
+    | 'supabase'
+    | 'auditoria'
+    | 'backup'
+    | 'limpeza'
+    | 'monitoramento'
+  >(initialAllowedTab);
 
   useEffect(() => {
     if (isRestrictedTab(initialTab)) {
@@ -284,14 +318,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
     } else {
       setActiveTab(initialTab);
     }
-  }, [initialTab, isAdmin, isGerente, isMasterAdmin]);
+  }, [initialTab, isAdmin, isGerente, isMasterAdmin, isExclusiveMasterAdmin, isPlatformOwnerVerified]);
 
   useEffect(() => {
-    return Database.subscribe(() => {
+    if (!isExclusiveMasterAdmin && activeTab === 'limpeza') {
+      setActiveTab(isAdmin ? 'empresas' : canManageSettings ? 'auditoria' : 'preferencias');
+    }
+  }, [isExclusiveMasterAdmin, activeTab, isAdmin, canManageSettings]);
+
+  useEffect(() => {
+    const unsubDb = Database.subscribe(() => {
       setDbState({ ...Database.getState() });
       setMenuConfig(Database.getSidebarMenuConfig());
     });
-  }, []);
+    const unsubMonitoring = MonitoringClient.subscribeAuth((st) => {
+      const verified = st.checked && st.authorized;
+      setIsPlatformOwnerVerified(verified);
+      if (!verified) {
+        setActiveTab((prev) =>
+          prev === 'monitoramento' ? (isAdmin ? 'empresas' : canManageSettings ? 'auditoria' : 'preferencias') : prev
+        );
+      }
+    });
+    return () => {
+      unsubDb();
+      unsubMonitoring();
+    };
+  }, [isAdmin, canManageSettings]);
 
   // Configurações do Menu Lateral
   const [menuConfig, setMenuConfig] = useState<SidebarMenuConfig>(() => Database.getSidebarMenuConfig());
@@ -1674,7 +1727,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
             <Download size={14} />
             <span>Backup & Restauração</span>
           </button>
-          {isAdmin && (
+          {isExclusiveMasterAdmin && (
             <button
               onClick={() => setActiveTab('limpeza')}
               className={`px-3 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 ${
@@ -1683,6 +1736,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
             >
               <Trash2 size={14} className="text-rose-600" />
               <span>Limpeza de Dados</span>
+            </button>
+          )}
+          {isPlatformOwnerVerified && (
+            <button
+              onClick={() => setActiveTab('monitoramento')}
+              className={`px-3 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 ${
+                activeTab === 'monitoramento'
+                  ? 'bg-slate-900 text-emerald-400 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900 hover:bg-white/70'
+              }`}
+            >
+              <Activity size={14} />
+              <span>Central de Monitoramento</span>
             </button>
           )}
         </div>
@@ -2397,27 +2463,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
       )}
 
 
-      {/* ABA: LIMPEZA E ZERAMENTO DE DADOS (EXCLUSIVO ADMIN) */}
-      {isAdmin && activeTab === 'limpeza' && <DataCleanupView />}
+      {/* ABA: LIMPEZA E ZERAMENTO DE DADOS (EXCLUSIVO romeujr.suporte@gmail.com) */}
+      {isExclusiveMasterAdmin && activeTab === 'limpeza' && <DataCleanupView />}
+
+      {/* ABA: CENTRAL DE MONITORAMENTO (EXCLUSIVO ADMINISTRADOR GERAL VALIDADO NO BACKEND) */}
+      {isPlatformOwnerVerified && activeTab === 'monitoramento' && <MonitoringCenterView />}
 
       {/* ABA: CONFIGURAÇÃO DE MENUS DO SISTEMA (MENU LATERAL) */}
       {isAdmin && activeTab === 'menus' && (() => {
-        const totalSections = MENU_SECTIONS_CATALOG.length;
-        const visibleSectionsCount = MENU_SECTIONS_CATALOG.filter(
+        const accessibleCatalog = MENU_SECTIONS_CATALOG
+          .filter((sec) => isExclusiveMasterAdmin || sec.id !== 'importacao')
+          .map((sec) =>
+            isExclusiveMasterAdmin
+              ? sec
+              : {
+                  ...sec,
+                  subItems: sec.subItems.filter(
+                    (sub) => sub.id !== 'excel_tools' && sub.id !== 'settings_cleanup'
+                  ),
+                }
+          );
+
+        const totalSections = accessibleCatalog.length;
+        const visibleSectionsCount = accessibleCatalog.filter(
           (s) => s.id === 'configuracoes' || !menuConfig.hiddenSections.includes(s.id)
         ).length;
 
-        const totalSubItems = MENU_SECTIONS_CATALOG.reduce(
+        const totalSubItems = accessibleCatalog.reduce(
           (acc, s) => acc + (s.subItems ? s.subItems.length : 0),
           0
         );
-        const visibleSubItemsCount = MENU_SECTIONS_CATALOG.reduce((acc, s) => {
+        const visibleSubItemsCount = accessibleCatalog.reduce((acc, s) => {
           if (!s.subItems) return acc;
           const vis = s.subItems.filter((sub) => !menuConfig.hiddenSubItems.includes(sub.id)).length;
           return acc + vis;
         }, 0);
 
-        const filteredCatalogSections = MENU_SECTIONS_CATALOG.filter((sec) => {
+        const filteredCatalogSections = accessibleCatalog.filter((sec) => {
           const isSecHidden = sec.id !== 'configuracoes' && menuConfig.hiddenSections.includes(sec.id);
 
           if (menuStatusFilter === 'visiveis' && isSecHidden) return false;
@@ -4304,9 +4386,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                       const isPartiallyAllowed = allowedSubsCount > 0 && allowedSubsCount < sectionSubIds.length;
 
                       const isConfigSection = section.id === 'configuracoes';
+                      const isImportSection = section.id === 'importacao';
+                      const isTargetUserMaster = Database.isMasterAdmin(userConfiguringPermissions);
                       const isTargetUserAdmin = userConfiguringPermissions.login === 'admin';
                       const isTargetUserGerente = userConfiguringPermissions.role === 'gerente';
-                      const isSectionLockedForTarget = isConfigSection && !isTargetUserAdmin && !isTargetUserGerente;
+                      const isSectionLockedForTarget =
+                        (isConfigSection && !isTargetUserAdmin && !isTargetUserGerente) ||
+                        (isImportSection && !isTargetUserMaster);
 
                       return (
                         <div
@@ -4332,7 +4418,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                                     : 'border border-slate-300 bg-white hover:border-slate-400 text-transparent'
                                 } ${isSectionLockedForTarget ? 'opacity-50 cursor-not-allowed' : ''}`}
                                 title={
-                                  isSectionLockedForTarget
+                                  isImportSection && !isTargetUserMaster
+                                    ? 'Importação/Exportação Excel é exclusiva de romeujr.suporte@gmail.com'
+                                    : isSectionLockedForTarget
                                     ? 'Aba de configurações administrativas é restrita ao Administrador e Gerente Geral'
                                     : 'Marcar / Desmarcar todos os submenus deste menu'
                                 }
@@ -4350,6 +4438,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                                     {isConfigSection && (
                                       <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-300">
                                         Admin / Gerente
+                                      </span>
+                                    )}
+                                    {isImportSection && (
+                                      <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-rose-100 text-rose-800 border border-rose-300">
+                                        Exclusivo Master
                                       </span>
                                     )}
                                   </span>
@@ -4378,11 +4471,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                             <div className="p-3 grid grid-cols-1 sm:grid-cols-2 gap-2 bg-white">
                               {section.subItems.map((sub) => {
                                 const isSubAllowed = tempAllowedSubItems.includes(sub.id);
+                                const isExclusiveMasterSub =
+                                  sub.id === 'excel_tools' || sub.id === 'settings_cleanup';
                                 const isRestrictedAdminSub =
-                                  !isTargetUserAdmin &&
-                                  (sub.id === 'settings_menus' ||
-                                    sub.id === 'settings_cleanup' ||
-                                    (sub.id === 'settings' && !isTargetUserGerente));
+                                  (isExclusiveMasterSub && !isTargetUserMaster) ||
+                                  (!isTargetUserAdmin &&
+                                    (sub.id === 'settings_menus' ||
+                                      (sub.id === 'settings' && !isTargetUserGerente)));
 
                                 return (
                                   <div

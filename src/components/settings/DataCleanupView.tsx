@@ -26,6 +26,8 @@ import {
 } from 'lucide-react';
 import { Database, SystemCleanupOptions } from '../../services/db';
 import { FirebaseSyncService } from '../../services/firebaseSync';
+import { isExclusiveMasterAdminSession, MASTER_ADMIN_EMAIL } from '../../services/firebase';
+import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
 import { toast } from '../../services/toast';
 
 interface DataCleanupViewProps {
@@ -55,8 +57,7 @@ const buildAllSelections = (checked: boolean): Record<keyof SystemCleanupOptions
 
 export const DataCleanupView: React.FC<DataCleanupViewProps> = ({ onDataCleared }) => {
   const [dbState, setDbState] = useState(Database.getState());
-  const currentUser = Database.getCurrentUser();
-  const isAdmin = Database.isAdmin(currentUser);
+  const isExclusiveMasterAdmin = useExclusiveMasterAdmin();
 
   // Seleção de módulos a limpar (todos marcados por padrão)
   const [selections, setSelections] = useState<Record<keyof SystemCleanupOptions, boolean>>(() =>
@@ -112,8 +113,11 @@ export const DataCleanupView: React.FC<DataCleanupViewProps> = ({ onDataCleared 
   };
 
   const handleExecuteCleanup = async () => {
-    if (!isAdmin) {
-      toast.error('Apenas o usuário "Admin" possui autorização para executar esta ação.', 'Acesso Negado');
+    if (!isExclusiveMasterAdmin || !isExclusiveMasterAdminSession(Database.getCurrentUser())) {
+      toast.error(
+        `Apenas o usuário master (${MASTER_ADMIN_EMAIL}) possui autorização para executar esta ação.`,
+        'Acesso Negado'
+      );
       setIsConfirmModalOpen(false);
       return;
     }
@@ -155,16 +159,16 @@ export const DataCleanupView: React.FC<DataCleanupViewProps> = ({ onDataCleared 
     }
   };
 
-  // Se o usuário não for admin, bloqueia o acesso à tela
-  if (!isAdmin) {
+  // Bloqueio estrito: apenas romeujr.suporte@gmail.com pode visualizar ou usar a Limpeza de Dados
+  if (!isExclusiveMasterAdmin) {
     return (
-      <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center space-y-3 max-w-xl mx-auto shadow-xs mt-6">
-        <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto border border-amber-200">
+      <div className="bg-white p-8 rounded-2xl border border-rose-200 text-center space-y-3 max-w-xl mx-auto shadow-xs mt-6">
+        <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-200">
           <Lock size={26} />
         </div>
-        <h3 className="font-bold text-base text-slate-800">Acesso Restrito ao Administrador</h3>
+        <h3 className="font-bold text-base text-slate-800">Acesso Exclusivo do Administrador Master</h3>
         <p className="text-xs text-slate-500 leading-relaxed">
-          Apenas o usuário <strong className="text-slate-700">"Admin"</strong> (login: <code className="bg-slate-100 text-slate-800 px-1 py-0.5 rounded">admin</code>) possui permissão de segurança para acessar o recurso de limpeza e zeramento de dados do sistema.
+          Apenas o usuário <strong className="text-slate-700">{MASTER_ADMIN_EMAIL}</strong> possui permissão de segurança para acessar o recurso de limpeza e zeramento de dados do sistema.
         </p>
       </div>
     );
