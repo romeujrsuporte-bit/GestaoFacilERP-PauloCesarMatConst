@@ -818,8 +818,8 @@ export const PosView: React.FC<PosViewProps> = ({
     // Permite buscar todos os produtos ativos do catálogo
     const activeProducts = dbState.products.filter((p) => p.status === 'ativo');
 
-    // 1. Código de barras exato (EAN-13, EAN-8, Code 128)
-    let found = activeProducts.find((p) => p.barcode && p.barcode.trim() === clean);
+    // 1. Código de barras exato (EAN-13, EAN-8, UPC-A, UPC-E, Code 128)
+    let found = activeProducts.find((p) => p.barcode && p.barcode.trim().toLowerCase() === clean.toLowerCase());
     if (found) return found;
 
     // 2. Código de barras numérico (sem formatação ou espaços)
@@ -864,7 +864,7 @@ export const PosView: React.FC<PosViewProps> = ({
       (p) =>
         p.description.toLowerCase().includes(clean.toLowerCase()) ||
         p.code.toLowerCase().includes(clean.toLowerCase()) ||
-        (p.barcode && p.barcode.includes(clean))
+        (p.barcode && p.barcode.toLowerCase().includes(clean.toLowerCase()))
     );
 
     if (matches.length > 0) {

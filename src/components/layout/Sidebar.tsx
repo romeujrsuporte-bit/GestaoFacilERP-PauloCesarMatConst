@@ -32,6 +32,7 @@ import {
   LogOut,
   Tag,
   Activity,
+  ScanBarcode,
 } from 'lucide-react';
 import { Database } from '../../services/db';
 import { MonitoringClient } from '../../services/monitoringClient';
@@ -154,6 +155,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       defaultModule: 'products',
       subItems: [
         { id: 'products', label: 'Produtos & Insumos', shortcut: 'F4' },
+        { id: 'gestao_facil_scan', label: 'Gestão Fácil Scan', icon: <ScanBarcode size={12} /> },
         { id: 'customers', label: 'Clientes', shortcut: 'F8' },
         { id: 'suppliers', label: 'Fornecedores' },
         { id: 'stock_locations', label: 'Locais de Estoque' },

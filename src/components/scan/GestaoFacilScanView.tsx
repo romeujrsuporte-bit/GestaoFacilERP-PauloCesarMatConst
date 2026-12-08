@@ -1,0 +1,1110 @@
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Barcode,
+  Camera,
+  CheckCircle2,
+  CloudCheck,
+  CloudOff,
+  Keyboard,
+  Loader2,
+  Package,
+  RefreshCw,
+  ScanBarcode,
+  Search,
+  ShieldAlert,
+  Usb,
+  X,
+} from 'lucide-react';
+import { Database } from '../../services/db';
+import { formatCurrency, formatQuantity } from '../../services/pricingEngine';
+import { toast } from '../../services/toast';
+import {
+  BarcodeCaptureSource,
+  defaultBarcodeRepository,
+  normalizeBarcodeInput,
+  ProductBarcodeRepository,
+  ScanProductSummary,
+} from '../../services/barcodeScanService';
+import { CameraBarcodeScanner, CameraScanResult } from './CameraBarcodeScanner';
+
+interface GestaoFacilScanViewProps {
+  repository?: ProductBarcodeRepository;
+}
+
+interface SessionSavedRecord {
+  id: string;
+  productId: string;
+  productCode: string;
+  productDescription: string;
+  barcode: string;
+  previousBarcode: string;
+  format: string;
+  source: BarcodeCaptureSource;
+  syncState: 'confirmed' | 'pending_offline' | 'failed';
+  savedAt: string;
+}
+
+type CaptureTab = 'camera' | 'leitor_externo' | 'manual';
+type ProductFilterMode = 'all' | 'without_barcode' | 'with_barcode';
+
+export const GestaoFacilScanView: React.FC<GestaoFacilScanViewProps> = ({
+  repository = defaultBarcodeRepository,
+}) => {
+  const [repoVersion, setRepoVersion] = useState<number>(0);
+  const currentCompany = Database.getCurrentCompany();
+  const canEditBarcodes = repository.canCurrentUserEditBarcodes();
+
+  // Busca e seleção de produto
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [filterMode, setFilterMode] = useState<ProductFilterMode>('without_barcode');
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+
+  // Modo de captura de código de barras
+  const [captureTab, setCaptureTab] = useState<CaptureTab>('camera');
+  const [cameraActive, setCameraActive] = useState<boolean>(false);
+  const [keepCameraInContinuousMode, setKeepCameraInContinuousMode] = useState<boolean>(true);
+  const [manualInputMode, setManualInputMode] = useState<'numeric' | 'text'>('numeric');
+
+  // Código capturado / digitado para conferência
+  const [capturedBarcode, setCapturedBarcode] = useState<string>('');
+  const [captureSource, setCaptureSource] = useState<BarcodeCaptureSource>('camera');
+  const [detectedFormatHint, setDetectedFormatHint] = useState<string>('');
+  const [externalBufferInput, setExternalBufferInput] = useState<string>('');
+  const [confirmOverwrite, setConfirmOverwrite] = useState<boolean>(false);
+  const [allowCustomCode128, setAllowCustomCode128] = useState<boolean>(false);
+
+  // Estado de gravação e cadastro contínuo
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [lastSaveFeedback, setLastSaveFeedback] = useState<{
+    type: 'success_cloud' | 'success_offline' | 'error';
+    title: string;
+    detail: string;
+    barcode?: string;
+    productLabel?: string;
+  } | null>(null);
+  const [sessionHistory, setSessionHistory] = useState<SessionSavedRecord[]>([]);
+
+  // Refs para foco ergonômico e captura de leitor Bluetooth / USB (keyboard wedge)
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const externalInputRef = useRef<HTMLInputElement | null>(null);
+  const manualInputRef = useRef<HTMLInputElement | null>(null);
+  const capturePanelRef = useRef<HTMLDivElement | null>(null);
+  const wedgeBufferRef = useRef<string>('');
+  const wedgeLastKeyAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    const unsub = repository.subscribe(() => {
+      setRepoVersion((v) => v + 1);
+    });
+    return unsub;
+  }, [repository]);
+
+  const stats = useMemo(
+    () => repository.getCatalogStats(currentCompany.id),
+    [repository, currentCompany.id, repoVersion]
+  );
+
+  const searchResults = useMemo(
+    () =>
+      repository.searchProducts(searchQuery, currentCompany.id, {
+        filterMode,
+        limit: 80,
+      }),
+    [repository, searchQuery, currentCompany.id, filterMode, repoVersion]
+  );
+
+  const selectedProduct: ScanProductSummary | null = useMemo(() => {
+    if (!selectedProductId) return null;
+    return repository.getProductById(selectedProductId, currentCompany.id);
+  }, [repository, selectedProductId, currentCompany.id, repoVersion]);
+
+  const assignmentCheck = useMemo(() => {
+    if (!selectedProduct || !capturedBarcode.trim()) return null;
+    return repository.checkAssignment(selectedProduct.id, capturedBarcode, currentCompany.id, {
+      allowCustomCode128,
+      detectedFormatHint,
+    });
+  }, [
+    repository,
+    selectedProduct,
+    capturedBarcode,
+    currentCompany.id,
+    allowCustomCode128,
+    detectedFormatHint,
+    repoVersion,
+  ]);
+
+  // Foco automático no campo apropriado ao alternar abas de captura
+  useEffect(() => {
+    if (!selectedProduct) return;
+    if (captureTab === 'leitor_externo') {
+      const t = window.setTimeout(() => externalInputRef.current?.focus(), 60);
+      return () => window.clearTimeout(t);
+    }
+    if (captureTab === 'manual') {
+      const t = window.setTimeout(() => manualInputRef.current?.focus(), 60);
+      return () => window.clearTimeout(t);
+    }
+  }, [captureTab, selectedProduct]);
+
+  const applyCapturedCode = useCallback(
+    (rawCode: string, source: BarcodeCaptureSource, formatHint: string = '') => {
+      const normalized = normalizeBarcodeInput(rawCode);
+      if (!normalized) return;
+
+      setCapturedBarcode(normalized);
+      setCaptureSource(source);
+      setDetectedFormatHint(formatHint);
+      setConfirmOverwrite(false);
+      setAllowCustomCode128(false);
+      setLastSaveFeedback(null);
+    },
+    []
+  );
+
+  // Captura global de leitor Bluetooth/USB (keyboard wedge) quando a aba "Leitor Externo" está ativa
+  useEffect(() => {
+    if (!selectedProduct || captureTab !== 'leitor_externo') return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const activeEl = document.activeElement as HTMLElement | null;
+      // Se o foco já está no campo dedicado do leitor externo, deixa o input controlar
+      if (activeEl && activeEl === externalInputRef.current) return;
+      // Nunca intercepta digitação no campo de busca de produtos
+      if (activeEl && activeEl === searchInputRef.current) return;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT')
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+      if (now - wedgeLastKeyAtRef.current > 120) {
+        wedgeBufferRef.current = '';
+      }
+
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        const buffered = normalizeBarcodeInput(wedgeBufferRef.current);
+        wedgeBufferRef.current = '';
+        if (buffered.length >= 3) {
+          e.preventDefault();
+          applyCapturedCode(buffered, 'leitor_externo');
+          toast.info(`Código capturado pelo leitor externo: ${buffered}`, 'Leitor Externo');
+        }
+        return;
+      }
+
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        wedgeBufferRef.current += e.key;
+        wedgeLastKeyAtRef.current = now;
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedProduct, captureTab, applyCapturedCode]);
+
+  const handleSelectProduct = (prod: ScanProductSummary) => {
+    setSelectedProductId(prod.id);
+    setCapturedBarcode('');
+    setDetectedFormatHint('');
+    setExternalBufferInput('');
+    setConfirmOverwrite(false);
+    setAllowCustomCode128(false);
+    setLastSaveFeedback(null);
+
+    // No celular, rola suavemente para a área de leitura/conferência
+    window.setTimeout(() => {
+      if (window.innerWidth < 1024 && capturePanelRef.current) {
+        capturePanelRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 60);
+  };
+
+  const handleCameraDetected = useCallback(
+    (res: CameraScanResult) => {
+      applyCapturedCode(res.rawValue, 'camera', res.format);
+      toast.info(`Código lido pela câmera: ${res.rawValue}`, 'Leitura Realizada');
+    },
+    [applyCapturedCode]
+  );
+
+  const handleExternalSubmit = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cleaned = normalizeBarcodeInput(externalBufferInput);
+    if (!cleaned) return;
+    applyCapturedCode(cleaned, 'leitor_externo');
+    setExternalBufferInput('');
+  };
+
+  const handleClearCaptured = () => {
+    setCapturedBarcode('');
+    setDetectedFormatHint('');
+    setExternalBufferInput('');
+    setConfirmOverwrite(false);
+    setAllowCustomCode128(false);
+    setLastSaveFeedback(null);
+    if (captureTab === 'leitor_externo') {
+      window.setTimeout(() => externalInputRef.current?.focus(), 40);
+    } else if (captureTab === 'manual') {
+      window.setTimeout(() => manualInputRef.current?.focus(), 40);
+    }
+  };
+
+  const handleNextProductContinuous = () => {
+    setSelectedProductId(null);
+    setCapturedBarcode('');
+    setDetectedFormatHint('');
+    setExternalBufferInput('');
+    setConfirmOverwrite(false);
+    setAllowCustomCode128(false);
+    if (!keepCameraInContinuousMode) {
+      setCameraActive(false);
+    }
+    setSearchQuery('');
+    window.setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 60);
+  };
+
+  const handleSaveBarcode = async () => {
+    if (!selectedProduct || !assignmentCheck) return;
+    if (isSaving) return;
+
+    setIsSaving(true);
+    setLastSaveFeedback(null);
+
+    try {
+      const result = await repository.saveBarcode({
+        productId: selectedProduct.id,
+        barcode: assignmentCheck.validation.normalized,
+        companyId: currentCompany.id,
+        source: captureSource,
+        confirmOverwrite,
+        allowCustomCode128,
+        detectedFormatHint,
+      });
+
+      if (result.ok && result.savedBarcode) {
+        const entry: SessionSavedRecord = {
+          id: `${selectedProduct.id}-${Date.now()}`,
+          productId: selectedProduct.id,
+          productCode: selectedProduct.code,
+          productDescription: selectedProduct.description,
+          barcode: result.savedBarcode,
+          previousBarcode: result.previousBarcode || '',
+          format: assignmentCheck.validation.format,
+          source: captureSource,
+          syncState: result.syncState === 'confirmed' ? 'confirmed' : 'pending_offline',
+          savedAt: new Date().toLocaleTimeString('pt-BR', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
+        };
+
+        setSessionHistory((prev) => [entry, ...prev].slice(0, 20));
+        setLastSaveFeedback({
+          type: result.syncState === 'confirmed' ? 'success_cloud' : 'success_offline',
+          title:
+            result.syncState === 'confirmed'
+              ? 'Código de barras salvo e confirmado na nuvem'
+              : 'Código salvo localmente (pendente de sincronização)',
+          detail: result.message,
+          barcode: result.savedBarcode,
+          productLabel: `[${selectedProduct.code}] ${selectedProduct.description}`,
+        });
+
+        if (result.syncState === 'confirmed') {
+          toast.success(result.message, 'Gestão Fácil Scan');
+        } else {
+          toast.warning(result.message, 'Salvo Offline');
+        }
+
+        // Limpa código capturado atual e prepara para próximo item sem sair do módulo
+        setCapturedBarcode('');
+        setDetectedFormatHint('');
+        setExternalBufferInput('');
+        setConfirmOverwrite(false);
+        setAllowCustomCode128(false);
+        if (!keepCameraInContinuousMode) {
+          setCameraActive(false);
+        }
+      } else {
+        setLastSaveFeedback({
+          type: 'error',
+          title: 'Não foi possível concluir a gravação',
+          detail: result.message,
+        });
+        toast.error(result.message, 'Falha ao Salvar');
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const canConfirmSave =
+    Boolean(selectedProduct) &&
+    Boolean(assignmentCheck) &&
+    !isSaving &&
+    canEditBarcodes &&
+    (assignmentCheck?.status === 'ready_to_save' ||
+      (assignmentCheck?.status === 'will_replace_existing' && confirmOverwrite));
+
+  // Pausa a decodificação automática enquanto há um código aguardando conferência
+  const isCameraPausedForReview = Boolean(capturedBarcode.trim()) || isSaving || !selectedProduct;
+
+  if (!canEditBarcodes) {
+    return (
+      <div className="mx-auto max-w-2xl rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs">
+        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-50 text-amber-600 border border-amber-200">
+          <ShieldAlert size={28} />
+        </div>
+        <h1 className="text-lg font-bold text-slate-900">
+          Permissão necessária para editar códigos de barras
+        </h1>
+        <p className="mt-2 text-sm text-slate-600">
+          O módulo Gestão Fácil Scan está disponível apenas para perfis autorizados a manter o cadastro de produtos.
+          Solicite liberação ao administrador do sistema caso precise utilizar este recurso.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4 pb-8">
+      {/* Cabeçalho compacto com resumo real do catálogo */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white">
+                <ScanBarcode size={20} />
+              </div>
+              <div className="min-w-0">
+                <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 truncate">
+                  Gestão Fácil Scan
+                </h1>
+                <p className="text-xs text-slate-500">
+                  Empresa ativa: <span className="font-semibold text-slate-700">{currentCompany.tradeName || currentCompany.name}</span>
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  <span>Cadastro rápido de códigos de barras</span>
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Métricas enxutas com numerais tabulares */}
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 font-mono tabular-nums border-t border-slate-100 pt-2.5 sm:border-t-0 sm:pt-0">
+            <span>
+              <strong className="text-slate-900">{stats.totalActive}</strong> ativos
+            </span>
+            <span className="text-slate-300" aria-hidden="true">·</span>
+            <span>
+              <strong className="text-emerald-700">{stats.withBarcode}</strong> com código ({stats.coveragePercent}%)
+            </span>
+            <span className="text-slate-300" aria-hidden="true">·</span>
+            <span>
+              <strong className="text-amber-700">{stats.withoutBarcode}</strong> sem código
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Banner de confirmação do último cadastro contínuo */}
+      {lastSaveFeedback && (
+        <section
+          role="status"
+          className={`rounded-2xl border p-4 shadow-xs ${
+            lastSaveFeedback.type === 'success_cloud'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+              : lastSaveFeedback.type === 'success_offline'
+              ? 'border-amber-200 bg-amber-50 text-amber-950'
+              : 'border-rose-200 bg-rose-50 text-rose-950'
+          }`}
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              {lastSaveFeedback.type === 'success_cloud' ? (
+                <CloudCheck size={22} className="mt-0.5 shrink-0 text-emerald-600" />
+              ) : lastSaveFeedback.type === 'success_offline' ? (
+                <CloudOff size={22} className="mt-0.5 shrink-0 text-amber-600" />
+              ) : (
+                <AlertTriangle size={22} className="mt-0.5 shrink-0 text-rose-600" />
+              )}
+              <div className="min-w-0">
+                <p className="text-sm font-bold">{lastSaveFeedback.title}</p>
+                <p className="mt-0.5 text-xs opacity-90">{lastSaveFeedback.detail}</p>
+                {lastSaveFeedback.barcode && (
+                  <p className="mt-1 font-mono text-xs font-bold tabular-nums">
+                    Código gravado: {lastSaveFeedback.barcode}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {lastSaveFeedback.type !== 'error' && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleNextProductContinuous}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-700 cursor-pointer"
+                >
+                  <Search size={15} />
+                  Localizar Próximo Produto
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Grade principal responsiva: 1 coluna empilhada no celular Android, 2 colunas balanceadas no desktop */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
+        {/* COLUNA 1: LOCALIZAÇÃO DO PRODUTO */}
+        <section className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">1. Localizar Produto</h2>
+              <p className="text-xs text-slate-500">
+                Busque por código interno, descrição completa ou parte dela
+              </p>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-slate-500">
+              {searchResults.length} exibidos
+            </span>
+          </div>
+
+          {/* Campo de busca amplo para toque no celular */}
+          <div className="relative">
+            <Search
+              size={18}
+              className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400"
+            />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Ex.: PROD-438, mangueira 15mt, cola pvc..."
+              autoComplete="off"
+              className="min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 pl-10 pr-10 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:bg-white focus:outline-hidden"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  searchInputRef.current?.focus();
+                }}
+                aria-label="Limpar busca"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 flex h-10 w-10 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            )}
+          </div>
+
+          {/* Filtros funcionais segmentados */}
+          <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => setFilterMode('without_barcode')}
+              className={`min-h-[40px] rounded-lg px-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                filterMode === 'without_barcode'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Sem código ({stats.withoutBarcode})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('all')}
+              className={`min-h-[40px] rounded-lg px-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                filterMode === 'all'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Todos ({stats.totalActive})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('with_barcode')}
+              className={`min-h-[40px] rounded-lg px-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                filterMode === 'with_barcode'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Com código ({stats.withBarcode})
+            </button>
+          </div>
+
+          {/* Lista de resultados com informações completas para evitar seleção equivocada */}
+          <div className="max-h-[460px] lg:max-h-[600px] divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
+            {searchResults.length === 0 ? (
+              <div className="p-6 text-center">
+                <Package size={28} className="mx-auto text-slate-300" />
+                <p className="mt-2 text-sm font-semibold text-slate-700">
+                  Nenhum produto encontrado
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Tente outro termo ou mude o filtro para "Todos".
+                </p>
+              </div>
+            ) : (
+              searchResults.map((prod) => {
+                const isSelected = prod.id === selectedProductId;
+                return (
+                  <button
+                    key={prod.id}
+                    type="button"
+                    onClick={() => handleSelectProduct(prod)}
+                    className={`w-full px-3.5 py-3 text-left transition-colors cursor-pointer min-h-[68px] ${
+                      isSelected
+                        ? 'bg-emerald-50/90'
+                        : 'bg-white hover:bg-slate-50 active:bg-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <p
+                        className={`text-sm font-bold leading-snug ${
+                          isSelected ? 'text-emerald-950' : 'text-slate-900'
+                        }`}
+                      >
+                        {prod.description}
+                      </p>
+                      {isSelected && (
+                        <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-emerald-600" />
+                      )}
+                    </div>
+
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 font-mono tabular-nums">
+                      <span className="font-bold text-slate-700">{prod.code}</span>
+                      {prod.referenceCode && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Ref: {prod.referenceCode}</span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span>{prod.unit}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-sans text-slate-600">{prod.family}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-semibold text-slate-700">
+                        {formatCurrency(prod.companySalePrice)}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>Est: {formatQuantity(prod.companyAvailableStock)}</span>
+                    </div>
+
+                    <div className="mt-1 text-xs font-mono tabular-nums">
+                      {prod.barcode ? (
+                        <span className="text-emerald-700 font-semibold">
+                          Barras atual: {prod.barcode}
+                        </span>
+                      ) : (
+                        <span className="text-amber-700 font-medium font-sans">
+                          Sem código de barras cadastrado
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        {/* COLUNA 2: LEITURA DO CÓDIGO E CONFERÊNCIA / GRAVAÇÃO */}
+        <section
+          ref={capturePanelRef}
+          className="lg:col-span-7 space-y-4"
+        >
+          {!selectedProduct ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs">
+              <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
+                <Barcode size={28} />
+              </div>
+              <h2 className="text-base font-bold text-slate-900">
+                Selecione um produto na lista
+              </h2>
+              <p className="mx-auto mt-1 max-w-md text-xs text-slate-500 leading-relaxed">
+                Localize o produto por código interno ou descrição e toque sobre ele para ler o código de barras pela câmera, coletor Bluetooth/USB ou digitação manual.
+              </p>
+              {cameraActive && (
+                <p className="mt-3 text-xs font-semibold text-emerald-700">
+                  A câmera permanece preparada no modo contínuo assim que você selecionar o próximo produto.
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-5">
+              {/* Produto selecionado em destaque */}
+              <div className="flex flex-col gap-2 border-b border-slate-100 pb-4 sm:flex-row sm:items-start sm:justify-between">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-emerald-700">
+                    Produto selecionado
+                  </p>
+                  <h2 className="mt-0.5 text-base sm:text-lg font-bold text-slate-900 leading-snug">
+                    {selectedProduct.description}
+                  </h2>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 font-mono tabular-nums">
+                    <span className="font-bold text-slate-900">Cód: {selectedProduct.code}</span>
+                    {selectedProduct.referenceCode && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Ref: {selectedProduct.referenceCode}</span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span>{selectedProduct.unit}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-sans">{selectedProduct.family} / {selectedProduct.group}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-bold text-slate-800">
+                      {formatCurrency(selectedProduct.companySalePrice)}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>Estoque: {formatQuantity(selectedProduct.companyAvailableStock)}</span>
+                  </div>
+                  <div className="mt-2 text-xs">
+                    {selectedProduct.barcode ? (
+                      <span className="font-mono font-bold text-amber-800">
+                        Código atual cadastrado: {selectedProduct.barcode}
+                      </span>
+                    ) : (
+                      <span className="text-slate-500">
+                        Este produto ainda não possui código de barras cadastrado.
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleNextProductContinuous}
+                  className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 transition-colors hover:bg-slate-50 cursor-pointer"
+                >
+                  <ArrowLeft size={15} />
+                  Trocar produto
+                </button>
+              </div>
+
+              {/* Passo 2: Escolher modo de leitura */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    2. Capturar Código de Barras
+                  </h3>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={keepCameraInContinuousMode}
+                      onChange={(e) => setKeepCameraInContinuousMode(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 accent-emerald-600 cursor-pointer"
+                    />
+                    <span>Manter câmera ativa no modo contínuo</span>
+                  </label>
+                </div>
+
+                {/* Abas grandes de captura */}
+                <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setCaptureTab('camera')}
+                    className={`flex min-h-[46px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                      captureTab === 'camera'
+                        ? 'bg-white text-emerald-700 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Camera size={16} />
+                    <span>Câmera</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCaptureTab('leitor_externo');
+                      setCameraActive(false);
+                    }}
+                    className={`flex min-h-[46px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                      captureTab === 'leitor_externo'
+                        ? 'bg-white text-emerald-700 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Usb size={16} />
+                    <span>Leitor BT/USB</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCaptureTab('manual');
+                      setCameraActive(false);
+                    }}
+                    className={`flex min-h-[46px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                      captureTab === 'manual'
+                        ? 'bg-white text-emerald-700 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Keyboard size={16} />
+                    <span>Manual</span>
+                  </button>
+                </div>
+
+                {/* A) Câmera do celular */}
+                {captureTab === 'camera' && (
+                  <CameraBarcodeScanner
+                    active={cameraActive}
+                    paused={isCameraPausedForReview}
+                    onActiveChange={setCameraActive}
+                    onDetected={handleCameraDetected}
+                  />
+                )}
+
+                {/* B) Leitor externo (Bluetooth HID / USB) */}
+                {captureTab === 'leitor_externo' && (
+                  <form
+                    onSubmit={handleExternalSubmit}
+                    className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
+                        <Usb size={18} />
+                      </div>
+                      <div className="text-xs text-slate-600">
+                        <p className="font-bold text-slate-900">
+                          Pronto para coletor Bluetooth ou leitor USB
+                        </p>
+                        <p className="mt-0.5">
+                          Aponte o leitor para a etiqueta e pressione o gatilho. O código será capturado automaticamente ao receber Enter/Tab, preservando zeros à esquerda.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        ref={externalInputRef}
+                        type="text"
+                        inputMode="text"
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={externalBufferInput}
+                        onChange={(e) => setExternalBufferInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Tab' && externalBufferInput.trim().length >= 3) {
+                            e.preventDefault();
+                            handleExternalSubmit();
+                          }
+                        }}
+                        placeholder="Aguardando leitura do coletor Bluetooth / USB..."
+                        className="min-h-[52px] flex-1 rounded-xl border border-slate-300 bg-white px-4 font-mono text-base font-bold tracking-wide text-slate-900 placeholder:font-sans placeholder:text-sm placeholder:font-normal placeholder:text-slate-400 focus:border-emerald-500 focus:outline-hidden tabular-nums"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!externalBufferInput.trim()}
+                        className="min-h-[52px] rounded-xl bg-slate-900 px-5 text-xs font-bold text-white transition-colors hover:bg-slate-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                      >
+                        Capturar
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {/* C) Digitação manual (preservando zeros à esquerda) */}
+                {captureTab === 'manual' && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-slate-700">
+                        Digite o código exatamente como impresso (zeros à esquerda são preservados)
+                      </p>
+                      <div className="flex items-center gap-1 rounded-lg bg-slate-200/80 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setManualInputMode('numeric')}
+                          className={`min-h-[34px] rounded-md px-2.5 text-xs font-bold transition-colors cursor-pointer ${
+                            manualInputMode === 'numeric'
+                              ? 'bg-white text-slate-900 shadow-2xs'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          123 Numérico
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setManualInputMode('text')}
+                          className={`min-h-[34px] rounded-md px-2.5 text-xs font-bold transition-colors cursor-pointer ${
+                            manualInputMode === 'text'
+                              ? 'bg-white text-slate-900 shadow-2xs'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          ABC Code 128
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="relative">
+                      <input
+                        ref={manualInputRef}
+                        type="text"
+                        inputMode={manualInputMode}
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={capturedBarcode}
+                        onChange={(e) => {
+                          setCapturedBarcode(e.target.value);
+                          setCaptureSource('manual');
+                          setDetectedFormatHint('');
+                          setConfirmOverwrite(false);
+                          setAllowCustomCode128(false);
+                          setLastSaveFeedback(null);
+                        }}
+                        placeholder="Ex.: 0789123456789 ou 7891000100103"
+                        className="min-h-[54px] w-full rounded-xl border border-slate-300 bg-white px-4 pr-20 font-mono text-lg font-bold tracking-wider text-slate-900 placeholder:font-sans placeholder:text-sm placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:border-emerald-500 focus:outline-hidden tabular-nums"
+                      />
+                      <span className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 font-mono text-xs font-semibold text-slate-400 tabular-nums">
+                        {normalizeBarcodeInput(capturedBarcode).length} car.
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Passo 3: Conferência obrigatória antes da gravação */}
+              {capturedBarcode.trim() && assignmentCheck && (
+                <div className="space-y-4 border-t border-slate-200 pt-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      3. Conferência Antes da Gravação
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={handleClearCaptured}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                    >
+                      <RefreshCw size={14} />
+                      Ler / digitar outro
+                    </button>
+                  </div>
+
+                  {/* Resumo limpo da associação a ser gravada */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-xs text-slate-500">Produto</span>
+                      <span className="text-sm font-bold text-slate-900">
+                        [{selectedProduct.code}] {selectedProduct.description}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col gap-0.5 border-t border-slate-200/80 pt-2.5">
+                      <span className="text-xs text-slate-500">
+                        Código de barras identificado · {assignmentCheck.validation.format} ·{' '}
+                        {captureSource === 'camera'
+                          ? 'Câmera'
+                          : captureSource === 'leitor_externo'
+                          ? 'Leitor Externo'
+                          : 'Manual'}
+                      </span>
+                      <span className="font-mono text-xl sm:text-2xl font-extrabold tracking-wider text-slate-950 break-all tabular-nums">
+                        {assignmentCheck.validation.normalized || capturedBarcode}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Avisos e bloqueios de validação / duplicidade */}
+                  {assignmentCheck.status === 'invalid' && (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-rose-900 space-y-2.5">
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle size={18} className="mt-0.5 shrink-0 text-rose-600" />
+                        <div className="text-xs leading-relaxed">
+                          <p className="font-bold">Código inválido para gravação</p>
+                          <p className="mt-0.5">{assignmentCheck.message}</p>
+                        </div>
+                      </div>
+
+                      {assignmentCheck.validation.canAcceptAsCustomCode128 && (
+                        <label className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-white/80 p-3 text-xs text-slate-800 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={allowCustomCode128}
+                            onChange={(e) => setAllowCustomCode128(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-emerald-600 cursor-pointer"
+                          />
+                          <span>
+                            Este rótulo usa um código interno personalizado (Code 128) sem dígito verificador EAN/UPC. Aceitar mesmo assim.
+                          </span>
+                        </label>
+                      )}
+                    </div>
+                  )}
+
+                  {assignmentCheck.status === 'already_assigned_same_product' && (
+                    <div className="flex items-start gap-2.5 rounded-xl border border-sky-200 bg-sky-50 p-4 text-sky-900">
+                      <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-sky-600" />
+                      <div className="text-xs leading-relaxed">
+                        <p className="font-bold">Código já cadastrado neste produto</p>
+                        <p className="mt-0.5">{assignmentCheck.message}</p>
+                      </div>
+                    </div>
+                  )}
+
+                  {assignmentCheck.status === 'conflict_other_product' && (
+                    <div className="rounded-xl border border-rose-300 bg-rose-50 p-4 text-rose-950 space-y-2">
+                      <div className="flex items-start gap-2.5">
+                        <ShieldAlert size={20} className="mt-0.5 shrink-0 text-rose-600" />
+                        <div className="text-xs leading-relaxed">
+                          <p className="font-bold text-sm text-rose-800">
+                            Duplicidade detectada — gravação bloqueada
+                          </p>
+                          <p className="mt-1">{assignmentCheck.message}</p>
+                          {assignmentCheck.conflictProduct && (
+                            <p className="mt-1.5 font-mono text-xs text-rose-800">
+                              Conflito com: <strong>{assignmentCheck.conflictProduct.code}</strong> ·{' '}
+                              {assignmentCheck.conflictProduct.description} (
+                              {assignmentCheck.conflictProduct.status})
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {assignmentCheck.status === 'will_replace_existing' && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-950 space-y-3">
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-600" />
+                        <div className="text-xs leading-relaxed">
+                          <p className="font-bold text-sm">
+                            Este produto já possui código de barras cadastrado
+                          </p>
+                          <p className="mt-1">
+                            Código atual:{' '}
+                            <strong className="font-mono">{assignmentCheck.existingProductBarcode}</strong>
+                            {' → '}
+                            Novo código:{' '}
+                            <strong className="font-mono">{assignmentCheck.validation.normalized}</strong>
+                          </p>
+                        </div>
+                      </div>
+
+                      <label className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-white p-3 text-xs font-semibold text-slate-800 cursor-pointer min-h-[44px]">
+                        <input
+                          type="checkbox"
+                          checked={confirmOverwrite}
+                          onChange={(e) => setConfirmOverwrite(e.target.checked)}
+                          className="mt-0.5 h-5 w-5 rounded border-slate-300 accent-amber-600 cursor-pointer"
+                        />
+                        <span>
+                          Confirmo que conferi o produto e desejo substituir o código de barras atual.
+                        </span>
+                      </label>
+                    </div>
+                  )}
+
+                  {assignmentCheck.status === 'ready_to_save' && (
+                    <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-emerald-900">
+                      <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-emerald-600" />
+                      <div className="text-xs leading-relaxed">
+                        <p className="font-bold">Pronto para gravar</p>
+                        <p className="mt-0.5">
+                          {assignmentCheck.validation.warning || assignmentCheck.message}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Botões de ação ergonômicos (>= 48px) */}
+                  <div className="flex flex-col-reverse gap-2.5 sm:flex-row sm:items-center sm:justify-end">
+                    <button
+                      type="button"
+                      onClick={handleClearCaptured}
+                      disabled={isSaving}
+                      className="min-h-[48px] rounded-xl border border-slate-300 bg-white px-5 text-sm font-bold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                    >
+                      Cancelar / Corrigir
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleSaveBarcode}
+                      disabled={!canConfirmSave}
+                      className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-xl bg-emerald-600 px-6 text-sm font-bold text-white shadow-xs transition-colors hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {isSaving ? (
+                        <>
+                          <Loader2 size={18} className="animate-spin" />
+                          Salvando e confirmando...
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 size={18} />
+                          {assignmentCheck.status === 'will_replace_existing'
+                            ? 'Confirmar Substituição'
+                            : 'Salvar Código de Barras'}
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Histórico recente desta sessão de cadastro contínuo */}
+          {sessionHistory.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold text-slate-800">
+                  Cadastros realizados nesta sessão ({sessionHistory.length})
+                </h3>
+                <span className="text-xs text-slate-400">
+                  Disponíveis imediatamente no PDV, Pedidos e Venda Mobile
+                </span>
+              </div>
+
+              <div className="divide-y divide-slate-100">
+                {sessionHistory.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex flex-col gap-1 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900 truncate">
+                        [{item.productCode}] {item.productDescription}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500 font-mono tabular-nums">
+                        {item.barcode} · {item.format} · {item.savedAt}
+                      </p>
+                    </div>
+                    <span
+                      className={`text-xs font-semibold shrink-0 ${
+                        item.syncState === 'confirmed'
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {item.syncState === 'confirmed'
+                        ? 'Confirmado na nuvem'
+                        : 'Salvo localmente'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+};

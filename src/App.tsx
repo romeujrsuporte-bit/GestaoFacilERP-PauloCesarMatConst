@@ -9,6 +9,7 @@ import { OrdersView } from './components/orders/OrdersView';
 import { SalesReportsView } from './components/orders/SalesReportsView';
 import { SalesReturnsView } from './components/sales/SalesReturnsView';
 import { ProductsView } from './components/products/ProductsView';
+import { GestaoFacilScanView } from './components/scan/GestaoFacilScanView';
 import { CrmView } from './components/crm/CrmView';
 import { StockLocationsView } from './components/stock/StockLocationsView';
 import { ProductionView } from './components/production/ProductionView';
@@ -899,6 +900,8 @@ export default function App() {
         return <SalesReportsView />;
       case 'products':
         return <ProductsView />;
+      case 'gestao_facil_scan':
+        return <GestaoFacilScanView />;
       case 'customers':
         return <CrmView initialSubTab="clientes" />;
       case 'suppliers':

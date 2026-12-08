@@ -221,6 +221,7 @@ const SUB_ITEM_TO_WRITABLE_STATE_KEYS: Record<string, (keyof DatabaseState)[]> =
   external_sales: ['orders', 'customers', 'products', 'stockBalances', 'stockMovements', 'accountsReceivable', 'customerVouchers', 'salesReturns'],
   sales_returns: ['salesReturns', 'orders', 'customers', 'products', 'stockBalances', 'stockMovements', 'accountsReceivable', 'customerVouchers', 'cashRegisters'],
   products: ['products', 'components', 'stockBalances', 'stockMovements', 'stockLocations', 'supplierProductMappings'],
+  gestao_facil_scan: ['products', 'auditLogs'],
   customers: ['customers', 'accountsReceivable', 'customerVouchers', 'deliveryRoutes', 'marketAreas', 'states', 'cities', 'neighborhoods'],
   suppliers: ['suppliers', 'supplierProductMappings'],
   stock_locations: ['stockLocations', 'stockBalances', 'stockMovements', 'transferOrders', 'companyStockTransfers', 'inventoryCounts'],

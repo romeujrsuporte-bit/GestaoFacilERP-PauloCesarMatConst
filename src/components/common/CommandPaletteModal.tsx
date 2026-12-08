@@ -20,6 +20,7 @@ import {
   Scale,
   Printer,
   Trash2,
+  ScanBarcode,
 } from 'lucide-react';
 import { Database } from '../../services/db';
 import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
@@ -116,6 +117,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       targetModule: 'products',
       icon: <Package size={16} className="text-indigo-600" />,
       keywords: ['produtos', 'itens', 'mercadorias', 'estoque', 'f4', 'precos'],
+    },
+    {
+      id: 'gestao-facil-scan',
+      title: 'Gestão Fácil Scan — Cadastro de Códigos de Barras',
+      category: 'Produtos & Estoque',
+      targetModule: 'gestao_facil_scan',
+      icon: <ScanBarcode size={16} className="text-emerald-600" />,
+      keywords: ['scan', 'codigo de barras', 'ean', 'upc', 'code 128', 'camera', 'leitor', 'bluetooth', 'usb', 'bipar'],
     },
     {
       id: 'stock-locations',

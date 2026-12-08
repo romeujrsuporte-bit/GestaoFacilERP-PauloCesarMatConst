@@ -1127,6 +1127,7 @@ export const DEFAULT_ROLE_SUB_ITEMS: Record<UserRole, string[]> = {
     'orders_history',
     'sales_reports',
     'products',
+    'gestao_facil_scan',
     'customers',
     'suppliers',
     'stock_locations',
@@ -1175,6 +1176,7 @@ export const DEFAULT_ROLE_SUB_ITEMS: Record<UserRole, string[]> = {
     'orders_history',
     'sales_reports',
     'products',
+    'gestao_facil_scan',
     'customers',
     'suppliers',
     'stock_locations',
@@ -1216,6 +1218,7 @@ export const DEFAULT_ROLE_SUB_ITEMS: Record<UserRole, string[]> = {
     'orders_quotes',
     'orders_history',
     'products',
+    'gestao_facil_scan',
     'customers',
   ],
   vendedor_externo: [
@@ -6094,6 +6097,29 @@ export class Database {
     // Regra: Balconista de PDV tem como tela inicial o PDV Balcão e NÃO pode visualizar/acessar o Dashboard com indicadores
     if (subItemId === 'dashboard' && this.isBalconista(user)) {
       return false;
+    }
+
+    // Regra: Gestão Fácil Scan exige permissão de edição de produtos (nunca concede privilégios adicionais)
+    if (subItemId === 'gestao_facil_scan') {
+      if (!user.permissions?.canEditProducts) {
+        return false;
+      }
+      if (Array.isArray(user.permissions.allowedSubItems)) {
+        if (user.permissions.allowedSubItems.includes('gestao_facil_scan')) {
+          return true;
+        }
+        const role = user.role || 'balconista';
+        if (
+          (role === 'gerente' || role === 'balconista') &&
+          user.permissions.allowedSubItems.includes('products')
+        ) {
+          return true;
+        }
+        return false;
+      }
+      const role = user.role || 'balconista';
+      const roleDefaults = DEFAULT_ROLE_SUB_ITEMS[role];
+      return roleDefaults ? roleDefaults.includes('gestao_facil_scan') : false;
     }
 
     if (Array.isArray(user.permissions.allowedSubItems)) {

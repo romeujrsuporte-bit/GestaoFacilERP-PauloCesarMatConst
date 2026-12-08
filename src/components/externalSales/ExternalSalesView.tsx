@@ -252,7 +252,7 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
         const matchesSearch =
           p.description.toLowerCase().includes(q) ||
           p.code.toLowerCase().includes(q) ||
-          (p.barcode && p.barcode.includes(q));
+          (p.barcode && p.barcode.toLowerCase().includes(q));
         const matchesCategory = selectedCategory === 'todos' || p.family === selectedCategory;
         return StockEngine.getProductPriceForCompany(p, currentCompany.id) > 0 && matchesSearch && matchesCategory;
       });

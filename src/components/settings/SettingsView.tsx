@@ -151,6 +151,7 @@ export const MENU_SECTIONS_CATALOG: MenuCatalogItem[] = [
     iconName: 'folder-open',
     subItems: [
       { id: 'products', label: 'Produtos & Insumos', description: 'Catálogo de itens para revenda, fabricados e insumos', shortcut: 'F4' },
+      { id: 'gestao_facil_scan', label: 'Gestão Fácil Scan', description: 'Cadastro rápido de códigos de barras em produtos por câmera, leitor Bluetooth/USB ou digitação manual' },
       { id: 'customers', label: 'Clientes', description: 'Cadastro de clientes, crédito e histórico comercial', shortcut: 'F8' },
       { id: 'suppliers', label: 'Fornecedores', description: 'Cadastro de fornecedores de mercadorias e matéria-prima' },
       { id: 'stock_locations', label: 'Locais de Estoque', description: 'Gestão de almoxarifados, lojas e depósitos' },

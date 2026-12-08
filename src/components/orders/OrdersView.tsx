@@ -405,7 +405,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       (p) => p.status === 'ativo' && StockEngine.getProductPriceForCompany(p, currentCompany.id) > 0
     );
 
-    let found = activeProducts.find((p) => p.barcode && p.barcode.trim() === clean);
+    let found = activeProducts.find((p) => p.barcode && p.barcode.trim().toLowerCase() === clean.toLowerCase());
     if (found) return found;
 
     if (cleanDigits.length >= 4) {
@@ -441,7 +441,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       (p) =>
         p.description.toLowerCase().includes(clean.toLowerCase()) ||
         p.code.toLowerCase().includes(clean.toLowerCase()) ||
-        (p.barcode && p.barcode.includes(clean))
+        (p.barcode && p.barcode.toLowerCase().includes(clean.toLowerCase()))
     );
 
     if (matches.length > 0) {
