@@ -502,6 +502,17 @@ export function registerRemotePullObserver(observer: RemotePullObserver) {
   remotePullObserver = observer;
 }
 
+type PreLogoutSyncHandler = (options?: {
+  timeoutMs?: number;
+  reason?: string;
+}) => Promise<unknown>;
+
+let preLogoutSyncHandler: PreLogoutSyncHandler | null = null;
+
+export function registerPreLogoutSyncHandler(handler: PreLogoutSyncHandler) {
+  preLogoutSyncHandler = handler;
+}
+
 async function pullRemoteStateDirectly(): Promise<{
   ok: boolean;
   permissionDenied?: boolean;
@@ -1744,8 +1755,7 @@ export async function loginWithSystemCredentials(
     'LOGIN_SISTEMA',
     'AUTENTICACAO',
     targetUser.id,
-    `Usuário ${targetUser.name} (@${targetUser.login}) autenticado com sucesso no sistema (Perfil: ${targetUser.role.toUpperCase()}).`,
-    true
+    `Usuário ${targetUser.name} (@${targetUser.login}) autenticado com sucesso no sistema (Perfil: ${targetUser.role.toUpperCase()}).`
   );
 
   return targetUser;
@@ -1959,14 +1969,34 @@ export async function deleteUserProfileInFirestore(targetUserId: string, firebas
 /**
  * Realiza o encerramento da sessão (Logout)
  */
-export async function logoutFirebase(): Promise<void> {
+export async function logoutFirebase(options?: {
+  skipPreSignOutSync?: boolean;
+  auditAlreadyRecorded?: boolean;
+}): Promise<void> {
+  // 1. Registra o evento de auditoria de logout ANTES de encerrar a autenticação no Firebase
+  //    para que possa ser sincronizado e confirmado na nuvem sem ficar órfão na próxima sessão.
+  if (!options?.auditAlreadyRecorded) {
+    Database.recordLogoutAuditLog();
+  }
+
+  // 2. Tenta sincronizar pendências finais (incluindo LOGOUT_EFETUADO) enquanto o token ainda é válido.
+  //    Se estiver offline ou ocorrer erro de rede, preserva integralmente os dados locais e a fila.
+  const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+  if (!options?.skipPreSignOutSync && preLogoutSyncHandler && auth.currentUser && isOnline) {
+    try {
+      await preLogoutSyncHandler({ timeoutMs: 8000, reason: 'logout_final' });
+    } catch (err) {
+      console.warn('Aviso ao sincronizar auditoria final antes do signOut:', err);
+    }
+  }
+
   clearCachedFirestoreUserProfile();
   try {
     await signOut(auth);
   } catch (err) {
     console.warn("Erro ao fazer signOut no Firebase:", err);
   }
-  Database.logout();
+  Database.logout({ skipAuditLog: true });
 }
 
 /**

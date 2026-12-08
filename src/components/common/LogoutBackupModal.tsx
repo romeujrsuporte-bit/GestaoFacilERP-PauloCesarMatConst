@@ -19,6 +19,7 @@ import {
   GeneratedBackupResult,
   triggerBackupZipDownload,
 } from '../../services/firebaseBackup';
+import { FirebaseSyncService, LogoutSyncFlushResult } from '../../services/firebaseSync';
 
 interface LogoutBackupModalProps {
   isOpen: boolean;
@@ -27,8 +28,17 @@ interface LogoutBackupModalProps {
 }
 
 type ModalPhase = 'running' | 'success' | 'error' | 'confirm_skip';
+type LogoutStepId = 'syncing' | BackupStepId;
 
-const ORDERED_STEPS: Array<{ id: BackupStepId; label: string }> = [
+interface LogoutProgressState {
+  step: LogoutStepId;
+  stepLabel: string;
+  percent: number;
+  detail?: string;
+}
+
+const ORDERED_STEPS: Array<{ id: LogoutStepId; label: string }> = [
+  { id: 'syncing', label: 'Sincronizando alterações pendentes' },
   { id: 'preparing', label: 'Preparando backup' },
   { id: 'exporting', label: 'Exportando dados' },
   { id: 'compressing', label: 'Compactando arquivos' },
@@ -50,12 +60,13 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
   onCancel,
 }) => {
   const [phase, setPhase] = useState<ModalPhase>('running');
-  const [progress, setProgress] = useState<BackupProgressState>({
-    step: 'preparing',
-    stepLabel: 'Preparando backup',
+  const [progress, setProgress] = useState<LogoutProgressState>({
+    step: 'syncing',
+    stepLabel: 'Sincronizando alterações pendentes',
     percent: 5,
   });
   const [backupResult, setBackupResult] = useState<GeneratedBackupResult | null>(null);
+  const [syncFlushResult, setSyncFlushResult] = useState<LogoutSyncFlushResult | null>(null);
   const [errorDetail, setErrorDetail] = useState<string>('');
   const [downloadWarning, setDownloadWarning] = useState<string>('');
   const [isLoggingOut, setIsLoggingOut] = useState<boolean>(false);
@@ -110,21 +121,50 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
 
     setPhase('running');
     setBackupResult(null);
+    setSyncFlushResult(null);
     setErrorDetail('');
     setDownloadWarning('');
     setIsLoggingOut(false);
     isLoggingOutRef.current = false;
     setProgress({
-      step: 'preparing',
-      stepLabel: 'Preparando backup',
-      percent: 5,
-      detail: 'Verificando estado local e pendências de sincronização...',
+      step: 'syncing',
+      stepLabel: 'Sincronizando alterações pendentes',
+      percent: 6,
+      detail: 'Verificando e enviando alterações pendentes ao Firebase...',
     });
 
     try {
-      const result = await createLocalDatabaseBackupZip((nextProgress) => {
+      // Etapa 1: Tenta sincronizar todas as alterações pendentes (incluindo auditLogs)
+      // e aguarda confirmação efetiva do Firebase ANTES de gerar o backup local.
+      const flushRes = await FirebaseSyncService.flushPendingSyncBeforeLogout({
+        timeoutMs: 15000,
+        reason: 'pre_logout_backup',
+      });
+      if (activeRunIdRef.current !== runId) return;
+      setSyncFlushResult(flushRes);
+
+      setProgress({
+        step: 'preparing',
+        stepLabel: 'Preparando backup',
+        percent: 16,
+        detail: flushRes.confirmedInCloud
+          ? 'Alterações confirmadas na nuvem. Gerando backup local...'
+          : 'Gerando backup local preservando todas as alterações pendentes...',
+      });
+
+      // Etapa 2: Gera o backup local ZIP já refletindo o resultado real da sincronização
+      const result = await createLocalDatabaseBackupZip((nextProgress: BackupProgressState) => {
         if (activeRunIdRef.current !== runId) return;
-        setProgress(nextProgress);
+        const scaledPercent =
+          nextProgress.step === 'completed'
+            ? 100
+            : Math.min(99, Math.max(16, Math.round(14 + nextProgress.percent * 0.86)));
+        setProgress({
+          step: nextProgress.step,
+          stepLabel: nextProgress.stepLabel,
+          percent: scaledPercent,
+          detail: nextProgress.detail,
+        });
       });
 
       if (activeRunIdRef.current !== runId) return;
@@ -165,6 +205,7 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
       isLoggingOutRef.current = false;
       clearLogoutTimer();
       setBackupResult(null);
+      setSyncFlushResult(null);
       setErrorDetail('');
       setDownloadWarning('');
       setIsLoggingOut(false);
@@ -265,7 +306,9 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
               <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 text-xs text-blue-950 font-medium leading-relaxed flex items-start gap-2.5">
                 <Loader2 size={18} className="text-blue-600 shrink-0 mt-0.5 animate-spin" />
                 <span>
-                  Preparando backup local dos dados do Gestão Fácil ERP. Aguarde enquanto geramos e baixamos o arquivo ZIP antes de encerrar sua sessão.
+                  {progress.step === 'syncing'
+                    ? 'Sincronizando alterações locais pendentes com a nuvem e aguardando confirmação do Firebase antes de gerar o backup local.'
+                    : 'Preparando backup local dos dados do Gestão Fácil ERP. Aguarde enquanto geramos e baixamos o arquivo ZIP antes de encerrar sua sessão.'}
                 </span>
               </div>
 
@@ -360,6 +403,11 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
                       : ''}
                     Todas essas alterações foram incluídas no ZIP e a fila de sincronização <strong>não foi apagada</strong>.
                   </p>
+                  {(syncInfo.ultimoErroMensagem || (syncFlushResult && !syncFlushResult.synced && syncFlushResult.message)) && (
+                    <p className="text-[11px] text-amber-900/90 bg-white/70 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      {syncInfo.ultimoErroMensagem || syncFlushResult?.message}
+                    </p>
+                  )}
                   <p className="text-[11px] font-bold text-amber-900">
                     Importante: este backup local não confirma que os dados pendentes já estão salvos na nuvem.
                   </p>
@@ -416,7 +464,18 @@ export const LogoutBackupModal: React.FC<LogoutBackupModalProps> = ({
                   </button>
                 )}
 
-                <div className="flex items-center gap-2 ml-auto">
+                <div className="flex flex-wrap items-center gap-2 ml-auto">
+                  {hasPendingOrOffline && syncInfo?.dispositivoOnline && (
+                    <button
+                      type="button"
+                      disabled={isLoggingOut}
+                      onClick={startBackupProcess}
+                      className="px-3 py-2 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw size={14} />
+                      <span>Tentar Sincronizar</span>
+                    </button>
+                  )}
                   {hasPendingOrOffline && (
                     <button
                       type="button"

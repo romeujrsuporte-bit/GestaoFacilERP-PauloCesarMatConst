@@ -14,6 +14,7 @@ import {
   OperationType,
   testFirestoreConnection,
   registerRemotePullObserver,
+  registerPreLogoutSyncHandler,
   getCachedFirestoreUserProfile,
   fetchFirestoreUserProfile,
 } from './firebase';
@@ -68,6 +69,15 @@ export interface FirebaseSyncStatus {
   documentSizeWarning: boolean;
   clientInstanceId: string;
   queue: SyncOperationItem[];
+}
+
+export interface LogoutSyncFlushResult {
+  attempted: boolean;
+  synced: boolean;
+  confirmedInCloud: boolean;
+  reason: 'already_synced' | 'synced' | 'offline' | 'auth_required' | 'timeout' | 'error' | 'still_pending';
+  message: string;
+  metadata: ReturnType<typeof FirebaseSyncService.getLocalBackupSyncMetadata>;
 }
 
 const SYNC_QUEUE_STORAGE_KEY = 'omni_erp_sync_queue_v1';
@@ -601,6 +611,22 @@ export function classifyFirestoreError(err: unknown): { code: SyncErrorCode; mes
  * 3) Envio diferencial (somente módulos alterados) tanto para Admin quanto para operadores,
  *    reduzindo drasticamente latência multi-computador e consumo de cota no Firestore.
  */
+function canonicalizeAuditLogs<T extends Record<string, any>>(
+  logs: T[] | undefined | null,
+  maxItems?: number
+): T[] {
+  if (!Array.isArray(logs)) return [];
+  const sorted = [...logs]
+    .filter((item) => item && typeof item === 'object')
+    .sort((a, b) => {
+      const ta = typeof a.timestamp === 'string' ? a.timestamp : '';
+      const tb = typeof b.timestamp === 'string' ? b.timestamp : '';
+      if (ta !== tb) return tb.localeCompare(ta);
+      return String(b.id || '').localeCompare(String(a.id || ''));
+    });
+  return typeof maxItems === 'number' ? sorted.slice(0, maxItems) : sorted;
+}
+
 export function prepareErpSyncPayload(params: {
   rawState: DatabaseState;
   companyId: string;
@@ -667,7 +693,7 @@ export function prepareErpSyncPayload(params: {
       ...rawState,
       companies: orderedCompanies,
       users: sanitizedUsers,
-      auditLogs: (rawState.auditLogs || []).slice(0, maxAuditLogs),
+      auditLogs: canonicalizeAuditLogs(rawState.auditLogs, maxAuditLogs),
       stockMovements: (rawState.stockMovements || []).slice(0, maxStockMovements),
     };
     finalState = sanitizeStateKeysForFirestore(cleanState);
@@ -683,19 +709,20 @@ export function prepareErpSyncPayload(params: {
       if (EPHEMERAL_LOCAL_STATE_KEYS.has(key)) continue;
 
       let nextRawVal: any = (rawState as Record<string, any>)[key];
+      let remoteVal: any = lastRemoteStateSnapshot[key];
       if (key === 'companies') {
         nextRawVal = orderedCompanies;
       } else if (key === 'users') {
         nextRawVal = sanitizedUsers;
       } else if (key === 'auditLogs') {
-        nextRawVal = (rawState.auditLogs || []).slice(0, maxAuditLogs);
+        nextRawVal = canonicalizeAuditLogs(rawState.auditLogs, maxAuditLogs);
+        remoteVal = Array.isArray(remoteVal) ? canonicalizeAuditLogs(remoteVal, maxAuditLogs) : remoteVal;
       } else if (key === 'stockMovements') {
         nextRawVal = (rawState.stockMovements || []).slice(0, maxStockMovements);
       }
 
       if (nextRawVal !== undefined && nextRawVal !== null) {
         const sanitizedNext = sanitizeForFirestore(nextRawVal);
-        const remoteVal = lastRemoteStateSnapshot[key];
         const prevSerialized = JSON.stringify(
           remoteVal !== undefined && remoteVal !== null ? sanitizeForFirestore(remoteVal) : null
         );
@@ -715,7 +742,7 @@ export function prepareErpSyncPayload(params: {
       ...rawState,
       companies: orderedCompanies,
       users: sanitizedUsers,
-      auditLogs: (rawState.auditLogs || []).slice(0, maxAuditLogs),
+      auditLogs: canonicalizeAuditLogs(rawState.auditLogs, maxAuditLogs),
       stockMovements: (rawState.stockMovements || []).slice(0, maxStockMovements),
     };
     finalState = sanitizeStateKeysForFirestore(cleanState);
@@ -731,15 +758,16 @@ export function prepareErpSyncPayload(params: {
 
     for (const key of writableKeys) {
       let nextRawVal: any = (rawState as Record<string, any>)[key];
+      let remoteVal: any = lastRemoteStateSnapshot[key];
       if (key === 'auditLogs') {
-        nextRawVal = (rawState.auditLogs || []).slice(0, maxAuditLogs);
+        nextRawVal = canonicalizeAuditLogs(rawState.auditLogs, maxAuditLogs);
+        remoteVal = Array.isArray(remoteVal) ? canonicalizeAuditLogs(remoteVal, maxAuditLogs) : remoteVal;
       } else if (key === 'stockMovements') {
         nextRawVal = (rawState.stockMovements || []).slice(0, maxStockMovements);
       }
 
       if (nextRawVal !== undefined && nextRawVal !== null) {
         const sanitizedNext = sanitizeForFirestore(nextRawVal);
-        const remoteVal = lastRemoteStateSnapshot[key];
         const prevSerialized = JSON.stringify(
           remoteVal !== undefined && remoteVal !== null ? sanitizeForFirestore(remoteVal) : null
         );
@@ -1337,16 +1365,26 @@ export class FirebaseSyncService {
               ? ensureMatrizFirstInCompanies(remoteVal, rootCompanyIdForCompare)
               : remoteVal;
           } else if (key === 'auditLogs') {
-            // prepareErpSyncPayload trunca auditLogs (máx. 30, ou 15 sob limite de tamanho);
-            // compara a janela sincronizada no topo (unshift) para evitar falso-positivo por histórico local maior
+            // prepareErpSyncPayload trunca auditLogs (máx. 30, ou 15 sob limite de tamanho).
+            // Evita falso-positivo tanto quando o remoto é o prefixo truncado (ex.: relógios divergentes entre PCs)
+            // quanto quando os mesmos registros estão em ordem diferente, mantendo detecção estrita de qualquer
+            // registro novo ou alterado ainda não confirmado na nuvem.
             const isRemoteCapped =
               Array.isArray(remoteVal) &&
               (remoteVal.length === 30 || remoteVal.length === 15) &&
               Array.isArray(localVal) &&
               localVal.length > remoteVal.length;
             const compareLimit = isRemoteCapped ? remoteVal.length : 30;
-            cleanLocal = Array.isArray(localVal) ? localVal.slice(0, compareLimit) : localVal;
-            cleanRemote = Array.isArray(remoteVal) ? remoteVal.slice(0, compareLimit) : remoteVal;
+            const rawLocalSlice = Array.isArray(localVal) ? localVal.slice(0, compareLimit) : localVal;
+            const rawRemoteSlice = Array.isArray(remoteVal) ? remoteVal.slice(0, compareLimit) : remoteVal;
+            const rawEqual =
+              JSON.stringify(sanitizeForFirestore(rawLocalSlice ?? null)) ===
+              JSON.stringify(sanitizeForFirestore(rawRemoteSlice ?? null));
+            if (rawEqual) {
+              continue;
+            }
+            cleanLocal = Array.isArray(localVal) ? canonicalizeAuditLogs(localVal, compareLimit) : localVal;
+            cleanRemote = Array.isArray(remoteVal) ? canonicalizeAuditLogs(remoteVal, compareLimit) : remoteVal;
           } else if (key === 'stockMovements') {
             // prepareErpSyncPayload trunca stockMovements (máx. 150, ou 100 sob limite de tamanho)
             const isRemoteCapped =
@@ -1442,6 +1480,7 @@ export class FirebaseSyncService {
     registerRemotePullObserver((remoteState, remoteRegisteredCompanyIds, remoteMeta) => {
       this.primeRemoteSnapshotCache(remoteState, remoteRegisteredCompanyIds, remoteMeta);
     });
+    registerPreLogoutSyncHandler((opts) => this.flushPendingSyncBeforeLogout(opts));
 
     // Escuta estado de autenticação
     this.authUnsubscribe = onAuthStateChanged(auth, (user) => {
@@ -1936,6 +1975,138 @@ export class FirebaseSyncService {
   }
 
   /**
+   * Garante tentativa confiável de sincronização antes do backup local e encerramento de sessão.
+   * - Aguarda qualquer sincronização já em andamento (inFlightSyncPromise).
+   * - Se não houver pendências reais (fila, debounce agendado ou diff local), retorna imediatamente sem gravar nada.
+   * - Se houver pendências e o dispositivo estiver online e autenticado, cancela o debounce e aguarda confirmação real do Firestore.
+   * - Nunca apaga registros pendentes nem limpa a fila de sincronização em caso de offline/falha.
+   */
+  public static async flushPendingSyncBeforeLogout(options?: {
+    timeoutMs?: number;
+    reason?: string;
+  }): Promise<LogoutSyncFlushResult> {
+    const timeoutMs = Math.max(2000, options?.timeoutMs ?? 15000);
+    const deadlineAt = Date.now() + timeoutMs;
+
+    const raceWithRemainingTimeout = async <T>(
+      promise: Promise<T>
+    ): Promise<{ timedOut: boolean; value?: T }> => {
+      const remaining = Math.max(250, deadlineAt - Date.now());
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          promise.then((value) => ({ timedOut: false, value })),
+          new Promise<{ timedOut: boolean }>((resolve) => {
+            timer = setTimeout(() => resolve({ timedOut: true }), remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    // 1. Aguarda eventual sincronização já em voo antes de inspecionar o estado final
+    if (this.inFlightSyncPromise) {
+      const waited = await raceWithRemainingTimeout(
+        this.inFlightSyncPromise.catch(() => false)
+      );
+      if (waited.timedOut) {
+        const meta = this.getLocalBackupSyncMetadata(Database.getState());
+        return {
+          attempted: true,
+          synced: false,
+          confirmedInCloud: meta.confirmedInCloud,
+          reason: 'timeout',
+          message:
+            'Tempo limite atingido ao aguardar a sincronização em andamento. As alterações pendentes foram mantidas localmente.',
+          metadata: meta,
+        };
+      }
+    }
+
+    const initialMeta = this.getLocalBackupSyncMetadata(Database.getState());
+
+    // 2. Se já está tudo sincronizado e sem debounce/fila/diff pendente, evita gravações desnecessárias
+    if (!initialMeta.hasPendingSync) {
+      return {
+        attempted: false,
+        synced: true,
+        confirmedInCloud: initialMeta.confirmedInCloud,
+        reason: 'already_synced',
+        message: 'Todos os dados locais já estão sincronizados na nuvem.',
+        metadata: initialMeta,
+      };
+    }
+
+    // 3. Offline: não limpa fila nem descarta pendências; informa claramente para permitir saída segura
+    if (!initialMeta.isOnline) {
+      return {
+        attempted: false,
+        synced: false,
+        confirmedInCloud: false,
+        reason: 'offline',
+        message:
+          'Sem conexão com a internet. As alterações pendentes foram preservadas localmente e incluídas no backup.',
+        metadata: initialMeta,
+      };
+    }
+
+    // 4. Sessão Firebase ausente/expirada: preserva pendências intactas
+    if (!auth.currentUser) {
+      return {
+        attempted: false,
+        synced: false,
+        confirmedInCloud: false,
+        reason: 'auth_required',
+        message:
+          'Sessão do Firebase Authentication não está ativa. As alterações pendentes foram mantidas localmente.',
+        metadata: initialMeta,
+      };
+    }
+
+    // 5. Dispara envio efetivo imediato (cancelando debounce pendente) e aguarda confirmação real do Firestore
+    const syncOutcome = await raceWithRemainingTimeout(
+      this.syncToFirebase(Database.getState(), false, { bypassQuotaPause: true }).catch(() => false)
+    );
+
+    const finalMeta = this.getLocalBackupSyncMetadata(Database.getState());
+
+    if (syncOutcome.timedOut) {
+      return {
+        attempted: true,
+        synced: false,
+        confirmedInCloud: finalMeta.confirmedInCloud,
+        reason: 'timeout',
+        message:
+          'Tempo limite atingido ao aguardar confirmação do Firebase. As alterações pendentes foram preservadas localmente e na fila.',
+        metadata: finalMeta,
+      };
+    }
+
+    if (syncOutcome.value === true && !finalMeta.hasPendingSync) {
+      return {
+        attempted: true,
+        synced: true,
+        confirmedInCloud: finalMeta.confirmedInCloud,
+        reason: 'synced',
+        message: 'Alterações pendentes enviadas e confirmadas no Firebase com sucesso.',
+        metadata: finalMeta,
+      };
+    }
+
+    return {
+      attempted: true,
+      synced: false,
+      confirmedInCloud: finalMeta.confirmedInCloud,
+      reason: finalMeta.lastErrorCode ? 'error' : 'still_pending',
+      message:
+        finalMeta.lastError ||
+        'Nem todas as alterações locais puderam ser confirmadas na nuvem neste momento. A fila de sincronização foi preservada.',
+      metadata: finalMeta,
+    };
+  }
+
+  /**
    * Sincroniza o estado atual do ERP diretamente para o Firebase Firestore,
    * com envio diferencial rápido entre computadores, proteção contra concorrência,
    * eliminação de gravações sem alteração (no-op) e disjuntor de cota diária.
@@ -2046,6 +2217,12 @@ export class FirebaseSyncService {
 
         // 1) Pré-verificação local rápida (0 leituras e 0 gravações no Firestore quando não há alteração real)
         if (!overwriteAll && this.lastRemoteStateSnapshot) {
+          const remoteAuditLen = Array.isArray(this.lastRemoteStateSnapshot.auditLogs)
+            ? this.lastRemoteStateSnapshot.auditLogs.length
+            : 0;
+          const remoteMovLen = Array.isArray(this.lastRemoteStateSnapshot.stockMovements)
+            ? this.lastRemoteStateSnapshot.stockMovements.length
+            : 0;
           const quickCheck = prepareErpSyncPayload({
             rawState: localSnapshotBeforeTx,
             companyId,
@@ -2058,6 +2235,8 @@ export class FirebaseSyncService {
             lastRemoteStateSnapshot: this.lastRemoteStateSnapshot,
             lastRemoteUsersSnapshot: this.lastRemoteUsersSnapshot,
             lastRemoteRegisteredCompanyIds: this.lastRemoteRegisteredCompanyIds,
+            maxAuditLogs: remoteAuditLen === 15 ? 15 : 30,
+            maxStockMovements: remoteMovLen === 100 ? 100 : 150,
           });
           if (!quickCheck.hasWritableChanges) {
             this.markProcessingItemsConfirmed();
@@ -2435,8 +2614,17 @@ export class FirebaseSyncService {
         Database.clearPendingFactoryReset();
         Database.markRemoteSynced(txResult.updatedAt, txResult.committedFullState, syncStartCutoffIso);
 
-        // Se a transação incorporou alterações mais novas de outro computador, reflete localmente sem perder edições feitas em voo
-        if (txResult.hadRemoteMerge) {
+        // Se a transação incorporou alterações mais novas de outro computador ou ordenação canônica de auditLogs,
+        // reflete localmente sob isRemoteApplying = true (sem disparar nova fila de sincronização)
+        const auditLogsAlignedInTx =
+          JSON.stringify(
+            sanitizeForFirestore((txResult.committedFullState.auditLogs || []).slice(0, 30))
+          ) !==
+          JSON.stringify(
+            sanitizeForFirestore((localSnapshotBeforeTx.auditLogs || []).slice(0, 30))
+          );
+
+        if (txResult.hadRemoteMerge || auditLogsAlignedInTx) {
           try {
             this.isRemoteApplying = true;
             Database.reconcileWithRemote(txResult.committedFullState, txResult.updatedAt, {

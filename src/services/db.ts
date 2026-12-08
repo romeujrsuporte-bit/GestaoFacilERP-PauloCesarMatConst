@@ -3107,9 +3107,14 @@ export class Database {
   }
 
   private static lastPersistTimestampMs = 0;
+  private static persistTickActive = false;
 
   public static persist() {
     this.lastPersistTimestampMs = Date.now();
+    this.persistTickActive = true;
+    queueMicrotask(() => {
+      this.persistTickActive = false;
+    });
     if (this.state) {
       this.trackLocalChangesOnPersist(this.state);
     }
@@ -5286,12 +5291,44 @@ export class Database {
       accountsReceivable: mergeArrays(local.accountsReceivable, remoteState.accountsReceivable, 'accountsReceivable'),
       accountsPayable: mergeArrays(local.accountsPayable, remoteState.accountsPayable, 'accountsPayable'),
       cashRegisters: mergeArrays(local.cashRegisters, remoteState.cashRegisters, 'cashRegisters'),
-      auditLogs: mergeArrays(
-        filterClearedLogs(local.auditLogs),
-        filterClearedLogs(remoteState.auditLogs),
-        'auditLogs',
-        false
-      ).slice(0, 60),
+      auditLogs: (() => {
+        const localFiltered = filterClearedLogs(local.auditLogs);
+        const remoteFiltered = filterClearedLogs(remoteState.auditLogs);
+        const remoteIdSet = new Set<string>(
+          remoteFiltered.filter((l) => Boolean(l?.id)).map((l) => l.id)
+        );
+        const byId = new Map<string, AuditLog>();
+        for (const rLog of remoteFiltered) {
+          if (rLog && rLog.id) byId.set(rLog.id, rLog);
+        }
+        for (const lLog of localFiltered) {
+          if (lLog && lLog.id && !byId.has(lLog.id)) {
+            byId.set(lLog.id, lLog);
+          }
+        }
+        const mergedLogs = Array.from(byId.values())
+          .sort((a, b) => {
+            const ta = a.timestamp || '';
+            const tb = b.timestamp || '';
+            if (ta !== tb) return tb.localeCompare(ta);
+            return (b.id || '').localeCompare(a.id || '');
+          })
+          .slice(0, 60);
+
+        // Marca pendência real SOMENTE se houver log local novo dentro da janela sincronizada no servidor
+        // (evita ping-pong infinito quando o Firestore trunca auditLogs em 30 ou 15 registros)
+        const remoteSyncWindow =
+          remoteFiltered.length === 15 || remoteFiltered.length === 30
+            ? remoteFiltered.length
+            : 30;
+        const hasNewLocalAuditLogInSyncWindow = mergedLogs
+          .slice(0, remoteSyncWindow)
+          .some((log) => Boolean(log?.id) && !remoteIdSet.has(log.id));
+        if (hasNewLocalAuditLogInSyncWindow) {
+          hasLocalUnsynced = true;
+        }
+        return mergedLogs;
+      })(),
       ...(effectiveAuditClearedAt ? { auditLogsClearedAt: effectiveAuditClearedAt } : {}),
       stockBalances: mergedStockBalances,
       stockMovements: mergeArrays(local.stockMovements, remoteState.stockMovements, 'stockMovements', false).slice(0, 150),
@@ -5872,10 +5909,22 @@ export class Database {
     return { success: true, deletedUser: targetUser };
   }
 
-  public static logout() {
+  public static recordLogoutAuditLog(): void {
     const user = this.getCurrentUser();
     if (user) {
-      this.addAuditLog('LOGOUT_EFETUADO', 'SEGURANCA', user.id, `Usuário ${user.name} desconectou do sistema.`, true);
+      this.addAuditLog(
+        'LOGOUT_EFETUADO',
+        'SEGURANCA',
+        user.id,
+        `Usuário ${user.name} desconectou do sistema.`,
+        true
+      );
+    }
+  }
+
+  public static logout(options?: { skipAuditLog?: boolean }) {
+    if (!options?.skipAuditLog) {
+      this.recordLogoutAuditLog();
     }
     this.setSessionAuthenticated(false);
     this.notify();
@@ -6211,9 +6260,10 @@ export class Database {
     if (s.auditLogs.length > 60) {
       s.auditLogs = s.auditLogs.slice(0, 60);
     }
-    // Evita gravação duplicada no Firestore quando um persist() da operação principal acabou de ocorrer
-    const recentlyPersisted = Date.now() - this.lastPersistTimestampMs < 2500;
-    if (!skipPersist && !recentlyPersisted) {
+    if (!skipPersist && !this.persistTickActive) {
+      // Aciona persist() para enfileirar na sincronização. Coalesce apenas chamadas síncronas
+      // no mesmo tick de um persist() recém-disparado (evitando 2 eventos para 1 operação),
+      // sem jamais descartar logs após operações assíncronas (commitCriticalOperation, login, etc.).
       this.persist();
     } else {
       this.writeStateToLocalStorage();
