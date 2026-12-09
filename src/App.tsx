@@ -18,6 +18,7 @@ import { PurchasesView } from './components/purchases/PurchasesView';
 import { FinancialView } from './components/financial/FinancialView';
 import { ExcelToolsView } from './components/excel/ExcelToolsView';
 import { ReportsView } from './components/reports/ReportsView';
+import { ManagerialResultAnalysisView } from './components/reports/ManagerialResultAnalysisView';
 import { ExpeditionView } from './components/expedition/ExpeditionView';
 import { SettingsView } from './components/settings/SettingsView';
 import { GlobalShortcutsModal } from './components/common/GlobalShortcutsModal';
@@ -252,6 +253,24 @@ export default function App() {
       return;
     }
 
+    // Regra de segurança exclusiva: Análise de Resultado e Despesas Fixas é exclusiva do Administrador Geral
+    if (targetModule === 'managerial_result_analysis' && !Database.isGeneralAdminAuthorized()) {
+      toast.error(
+        'Acesso restrito: Análise de Resultado e Despesas Fixas é exclusiva do Administrador Geral.',
+        'Acesso Negado'
+      );
+      return;
+    }
+
+    // Controle administrativo de visibilidade: bloqueia acesso direto ao Dashboard quando desabilitado
+    if (targetModule === 'dashboard' && !Database.isDashboardButtonEnabledForUser()) {
+      toast.error(
+        'Acesso restrito: o módulo Dashboard está desabilitado para o seu usuário pelo Administrador Geral.',
+        'Dashboard Bloqueado'
+      );
+      return;
+    }
+
     // Regra solicitada: Menus do Sistema é exclusivo do usuário 'admin'; Configurações ('settings') também é acessível ao Gerente Geral
     if (!Database.isAdmin() && targetModule === 'settings_menus') {
       toast.error(
@@ -411,7 +430,7 @@ export default function App() {
       for (let i = stack.length - 2; i >= 0; i--) {
         const candidate = stack[i];
         if (!candidate || candidate === activeMod) continue;
-        if ((Database.isExternalSeller() || Database.isBalconista()) && candidate === 'dashboard') continue;
+        if (candidate === 'dashboard' && !Database.isDashboardButtonEnabledForUser()) continue;
         prevMod = candidate;
         break;
       }
@@ -457,9 +476,12 @@ export default function App() {
       setIsAuthenticated(authenticated);
       if (authenticated && Database.isExternalSeller()) {
         setCurrentModule((prev) => (prev === 'dashboard' ? 'external_sales' : prev));
-      }
-      if (authenticated && Database.isBalconista()) {
+      } else if (authenticated && Database.isBalconista()) {
         setCurrentModule((prev) => (prev === 'dashboard' ? 'pos' : prev));
+      } else if (authenticated && !Database.isDashboardButtonEnabledForUser()) {
+        setCurrentModule((prev) =>
+          prev === 'dashboard' ? Database.getDefaultModuleForCurrentUser() : prev
+        );
       }
       if (authenticated && Database.isAdmin() && Database.isNeedsMatrizSetup()) {
         setShowMatrizSetupModal(true);
@@ -476,11 +498,37 @@ export default function App() {
           setCurrentModule('pos');
           setSidebarMinimized(true);
           setHideDashboardKpis(true);
+        } else if (!Database.isDashboardButtonEnabledForUser(user)) {
+          setCurrentModule(Database.getDefaultModuleForCurrentUser(user));
         }
       } else {
         setIsAuthenticated(false);
       }
     });
+
+    // Proteção contra acesso direto via URL/hash (#dashboard, ?module=dashboard, /dashboard)
+    const enforceDashboardUrlGuard = () => {
+      if (!Database.isSessionAuthenticated()) return;
+      if (Database.isDashboardButtonEnabledForUser()) return;
+      const hashLower = (window.location.hash || '').toLowerCase();
+      const searchLower = (window.location.search || '').toLowerCase();
+      const pathLower = (window.location.pathname || '').toLowerCase();
+      if (
+        hashLower.includes('dashboard') ||
+        searchLower.includes('module=dashboard') ||
+        pathLower.endsWith('/dashboard')
+      ) {
+        const fallback = Database.getDefaultModuleForCurrentUser();
+        setCurrentModule(fallback);
+        try {
+          window.history.replaceState(window.history.state, '', '/');
+        } catch {
+          // ignore history errors in sandboxed iframes
+        }
+      }
+    };
+    enforceDashboardUrlGuard();
+    window.addEventListener('hashchange', enforceDashboardUrlGuard);
 
     // Inicialização da sincronização centralizada em tempo real com o Firebase Firestore
     // Conecta Realtime onSnapshot, reconcilia dados e sincroniza alterações em nuvem
@@ -547,6 +595,7 @@ export default function App() {
       unsubscribeAuth();
       unsubscribeMonitoringAuth();
       cleanupFirebaseSync();
+      window.removeEventListener('hashchange', enforceDashboardUrlGuard);
       window.removeEventListener('error', handleWindowError);
       window.removeEventListener('unhandledrejection', handleUnhandledRejection);
     };
@@ -716,6 +765,31 @@ export default function App() {
       );
     }
 
+    // Controle administrativo de visibilidade: bloqueia renderização do Dashboard quando desabilitado
+    if (currentModule === 'dashboard' && !Database.isDashboardButtonEnabledForUser()) {
+      const fallbackMod = Database.getDefaultModuleForCurrentUser();
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-50 min-h-[60vh]">
+          <div className="w-14 h-14 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mb-3 border border-slate-200">
+            <Lock size={26} />
+          </div>
+          <h2 className="text-base font-bold text-slate-800">
+            Dashboard Desabilitado para este Usuário
+          </h2>
+          <p className="text-xs text-slate-500 max-w-md mt-1 mb-4">
+            O acesso ao Dashboard foi desabilitado pelo Administrador Geral no Controle de Visibilidade da Interface.
+          </p>
+          <button
+            type="button"
+            onClick={() => setCurrentModule(fallbackMod)}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
+          >
+            Ir para Tela Permitida
+          </button>
+        </div>
+      );
+    }
+
     // Verificação de segurança exclusiva: Central de Monitoramento bloqueada para todos os usuários (inclusive admins de empresas clientes) sem validação no backend
     if (currentModule === 'settings_monitoring' && !isPlatformOwnerVerified) {
       return (
@@ -784,6 +858,26 @@ export default function App() {
               {currentModule === 'settings_menus'
                 ? 'Apenas o usuário "admin" tem autorização para acessar Menus do Sistema.'
                 : 'Apenas o usuário "admin" ou "Gerente Geral" tem autorização para acessar as configurações de empresas, usuários e auditoria.'}
+            </p>
+            <button
+              onClick={() => setCurrentModule(Database.getDefaultModuleForCurrentUser())}
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
+            >
+              Voltar ao Início
+            </button>
+          </div>
+        );
+      }
+
+      if (currentModule === 'managerial_result_analysis' && !Database.isGeneralAdminAuthorized()) {
+        return (
+          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-50 min-h-[60vh]">
+            <div className="w-14 h-14 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mb-3 border border-slate-200">
+              <Lock size={26} />
+            </div>
+            <h2 className="text-base font-bold text-slate-800">Acesso Exclusivo do Administrador Geral</h2>
+            <p className="text-xs text-slate-500 max-w-md mt-1 mb-4">
+              O módulo Análise de Resultado e Despesas Fixas está disponível exclusivamente para o perfil Administrador Geral.
             </p>
             <button
               onClick={() => setCurrentModule(Database.getDefaultModuleForCurrentUser())}
@@ -982,6 +1076,12 @@ export default function App() {
         return <ExcelToolsView onNavigateHome={() => navigateTo(Database.getDefaultModuleForCurrentUser())} />;
       case 'reports':
         return <ReportsView />;
+      case 'managerial_result_analysis':
+        return Database.isGeneralAdminAuthorized() ? (
+          <ManagerialResultAnalysisView />
+        ) : (
+          <DashboardView onNavigate={navigateTo} />
+        );
       case 'settings':
         return <SettingsView initialTab="empresas" />;
       case 'settings_menus':

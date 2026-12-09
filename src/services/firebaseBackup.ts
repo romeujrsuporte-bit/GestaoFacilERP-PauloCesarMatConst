@@ -222,6 +222,7 @@ const CONFIG_STATE_KEYS = new Set<string>([
   'hideOverdueAlert',
   'stockControlConfig',
   'sidebarMenuConfig',
+  'userDashboardPreferences',
 ]);
 
 const ADMIN_ONLY_CONFIG_KEYS = new Set<string>([
@@ -232,6 +233,8 @@ const ADMIN_ONLY_CONFIG_KEYS = new Set<string>([
 const KNOWN_STATE_KEYS = new Set<string>([
   ...COLLECTION_EXPORT_MAP.map((c) => String(c.stateKey)),
   ...Array.from(CONFIG_STATE_KEYS),
+  'fixedExpenses',
+  'fixedExpenseAccrualSummary',
 ]);
 
 const FINANCEIRO_BASE_COLLECTIONS = new Set<keyof DatabaseState>([
@@ -824,6 +827,7 @@ async function assembleAndCompressBackupZip(params: {
   compressionTimeoutMs: number;
   skipDownload: boolean;
   emitProgress: (step: BackupStepId, stepLabel: string, percent: number, detail?: string) => void;
+  managerialFixedExpensesOverride?: any[];
 }): Promise<GeneratedBackupResult> {
   const {
     sourceMode,
@@ -842,6 +846,7 @@ async function assembleAndCompressBackupZip(params: {
     compressionTimeoutMs,
     skipDownload,
     emitProgress,
+    managerialFixedExpensesOverride,
   } = params;
 
   const zip = new JSZip();
@@ -940,7 +945,16 @@ async function assembleAndCompressBackupZip(params: {
     const configFields: Record<string, any> = {};
     for (const key of CONFIG_STATE_KEYS) {
       if (key in stateObj && scope.allowedConfigKeys.has(key)) {
-        configFields[key] = sanitizeBackupValue(stateObj[key]);
+        if (key === 'userDashboardPreferences' && !scope.isFullAdmin) {
+          const allPrefs = stateObj[key];
+          if (allPrefs && typeof allPrefs === 'object' && currentUser.id in allPrefs) {
+            configFields[key] = sanitizeBackupValue({
+              [currentUser.id]: allPrefs[currentUser.id],
+            });
+          }
+        } else {
+          configFields[key] = sanitizeBackupValue(stateObj[key]);
+        }
       }
     }
 
@@ -967,6 +981,35 @@ async function assembleAndCompressBackupZip(params: {
   });
   countsMap['configuracoes'] = configurationsPayload.length;
   totalGeralRegistros += configurationsPayload.length;
+
+  // 3b. Despesas Fixas Gerenciais (exportação estritamente exclusiva do Administrador Geral)
+  if (scope.isFullAdmin) {
+    const fixedRecords: any[] = [];
+    const fixedSeen = new Set<string>();
+    if (Array.isArray(managerialFixedExpensesOverride) && managerialFixedExpensesOverride.length > 0) {
+      appendUniqueItems(fixedRecords, fixedSeen, managerialFixedExpensesOverride, 'remote', 'fixedExpenses');
+    } else {
+      for (const erpDoc of erpSyncDocs) {
+        const arr = erpDoc.data?.state?.fixedExpenses;
+        if (Array.isArray(arr) && arr.length > 0) {
+          appendUniqueItems(fixedRecords, fixedSeen, arr, erpDoc.id, 'fixedExpenses');
+        }
+      }
+    }
+    if (fixedRecords.length > 0 || managerialFixedExpensesOverride !== undefined) {
+      rootFolder.file('despesas_fixas_gerenciais.json', JSON.stringify(fixedRecords, null, 2));
+      exportedCollections.push({
+        colecao: 'despesas_fixas_gerenciais',
+        arquivo: 'despesas_fixas_gerenciais.json',
+        quantidadeRegistros: fixedRecords.length,
+        incluidaPorPermissao: true,
+      });
+      countsMap['despesas_fixas_gerenciais'] = fixedRecords.length;
+      totalGeralRegistros += fixedRecords.length;
+    }
+  } else {
+    restrictedCollections.push('despesas_fixas_gerenciais');
+  }
 
   // 4. Compatibilidade futura: coleções adicionais não mapeadas dentro de state
   const extraCollectionsByDoc: Record<string, Record<string, any>> = {};
@@ -1427,6 +1470,32 @@ export async function createRemoteDatabaseBackupZip(
     );
   }
 
+  let remoteFixedExpenses: any[] = [];
+  const remoteCollectionsQueried = ['erp_sync', 'users'];
+  try {
+    const fixedDocSnap = await withTimeout(
+      getDocFromServer(doc(db, 'managerial_fixed_expenses', rootCompanyId)),
+      DEFAULT_REMOTE_READ_TIMEOUT_MS,
+      'Tempo esgotado ao consultar despesas fixas gerenciais no Firestore.'
+    );
+    readsCount += 1;
+    remoteCollectionsQueried.push('managerial_fixed_expenses');
+    if (fixedDocSnap.exists()) {
+      const fData = fixedDocSnap.data() as Record<string, any>;
+      if (Array.isArray(fData?.items)) {
+        remoteFixedExpenses = fData.items;
+      }
+      firestoreDocsReadMeta.push({
+        colecao: 'managerial_fixed_expenses',
+        documentoId: fixedDocSnap.id,
+        updatedAt: typeof fData?.updatedAt === 'string' ? fData.updatedAt : undefined,
+        version: typeof fData?.version === 'number' ? fData.version : undefined,
+      });
+    }
+  } catch {
+    // Documento de despesas fixas gerenciais ainda não criado na nuvem
+  }
+
   const currentCompany = Database.getCurrentCompany();
   const scope = resolveBackupScopeForUser(currentUser, true);
   const syncMeta = FirebaseSyncService.getLocalBackupSyncMetadata(localState);
@@ -1473,7 +1542,7 @@ export async function createRemoteDatabaseBackupZip(
       erpSyncDocs,
       firestoreUsersDocs,
       firestoreDocsReadMeta,
-      firestoreCollectionsQueried: ['erp_sync', 'users'],
+      firestoreCollectionsQueried: remoteCollectionsQueried,
       firestoreReadsCount: readsCount,
       firestoreReadsDetail: `Leitura sob demanda executada pelo Administrador (${readsCount} documento(s) lido(s) diretamente do servidor Firestore).`,
       currentUser,
@@ -1485,6 +1554,7 @@ export async function createRemoteDatabaseBackupZip(
       compressionTimeoutMs: options?.compressionTimeoutMs ?? DEFAULT_ZIP_COMPRESSION_TIMEOUT_MS,
       skipDownload: Boolean(options?.skipDownload),
       emitProgress,
+      managerialFixedExpensesOverride: remoteFixedExpenses,
     });
     if (readsCount > 0) {
       MonitoringClient.recordFirebaseOps({ reads: readsCount });

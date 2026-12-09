@@ -174,7 +174,9 @@ export const Header: React.FC<HeaderProps> = ({
               ? 'Ir para Vendas Mobile (Tela Inicial)'
               : currentUser.role === 'balconista'
               ? 'Ir para o PDV Balcão (Tela Inicial)'
-              : 'Ir para o Painel Inicial'
+              : Database.isDashboardButtonEnabledForUser(currentUser)
+              ? 'Ir para o Painel Inicial (Dashboard)'
+              : 'Ir para a Tela Inicial Permitida'
           }
         >
           <GestaoFacilLogo size={36} showSlogan={true} />

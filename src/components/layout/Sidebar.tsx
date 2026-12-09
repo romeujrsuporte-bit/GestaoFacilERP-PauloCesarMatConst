@@ -250,6 +250,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       subItems: [
         { id: 'reports', label: 'Relatórios Gerenciais' },
         { id: 'dre_gerencial', label: 'DRE Gerencial' },
+        ...(Database.isGeneralAdminAuthorized(currentUser)
+          ? [{ id: 'managerial_result_analysis', label: 'Análise de Resultado e Despesas Fixas' }]
+          : []),
       ],
     },
     {
@@ -296,6 +299,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         if (section.id === 'importacao') {
           return isExclusiveMasterAdmin;
         }
+        // Controle administrativo de visibilidade: oculta completamente o botão Dashboard quando desabilitado
+        if (section.defaultModule === 'dashboard' && !Database.isDashboardButtonEnabledForUser(currentUser)) {
+          return false;
+        }
         // Seção oculta nas preferências do sistema
         if (section.id !== 'configuracoes' && menuConfig.hiddenSections.includes(section.id)) {
           return false;
@@ -320,6 +327,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
           // Planilhas Excel e Limpeza de Dados são estritamente exclusivos de romeujr.suporte@gmail.com (bloqueado inclusive para outros admins)
           if (sub.id === 'excel_tools' || sub.id === 'settings_cleanup') {
             return isExclusiveMasterAdmin;
+          }
+          // Análise de Resultado e Despesas Fixas é estritamente exclusiva do Administrador Geral
+          if (sub.id === 'managerial_result_analysis') {
+            return Database.isGeneralAdminAuthorized(currentUser);
           }
           // Menus do Sistema é exclusivo do usuário "admin" (oculto inclusive para Gerente Geral)
           if (!isAdmin && sub.id === 'settings_menus') {

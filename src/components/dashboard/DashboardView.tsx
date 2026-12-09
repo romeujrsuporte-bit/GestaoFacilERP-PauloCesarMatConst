@@ -52,6 +52,10 @@ import { FirebaseSyncService } from '../../services/firebaseSync';
 import { processLogoFile } from '../../services/imageUtils';
 import { isBillableSaleOrder } from '../../utils/orderUtils';
 import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
+import {
+  calculateManagerialOperatingResult,
+  resolveManagerialPeriodRange,
+} from '../../services/managerialResultEngine';
 
 export interface DashboardNavigateOptions {
   onlyCriticalStock?: boolean;
@@ -142,6 +146,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         >
           <CashRegister size={16} />
           <span>Abrir PDV Balcão</span>
+        </button>
+      </div>
+    );
+  }
+
+  // Guarda administrativa: bloqueia acesso direto ao Dashboard quando desabilitado para o usuário
+  if (!Database.isDashboardButtonEnabledForUser(currentUser)) {
+    const fallbackModule = Database.getDefaultModuleForCurrentUser(currentUser);
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-50 min-h-[70vh]">
+        <div className="w-16 h-16 rounded-2xl bg-slate-100 text-slate-500 border border-slate-200 flex items-center justify-center mb-4 shadow-xs">
+          <Lock size={28} />
+        </div>
+        <h2 className="text-lg font-extrabold text-slate-800">Dashboard Indisponível para este Usuário</h2>
+        <p className="text-xs text-slate-600 max-w-md mt-2 mb-5 leading-relaxed">
+          O acesso ao módulo <strong>Dashboard</strong> foi desabilitado pelo <strong>Administrador Geral</strong> nas configurações de visibilidade da interface para a sua conta.
+        </p>
+        <button
+          type="button"
+          onClick={() => onNavigate(fallbackModule)}
+          className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-2"
+        >
+          <ArrowRight size={15} />
+          <span>Ir para Tela Permitida</span>
         </button>
       </div>
     );
@@ -301,6 +329,52 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const salesNetTotal = periodOrders.reduce((sum, o) => sum + o.total, 0);
   const salesCount = periodOrders.length;
   const avgTicket = salesCount > 0 ? salesNetTotal / salesCount : 0;
+
+  // Autorização administrativa + preferência individual para a linha complementar "Lucro Líquido Estimado"
+  const shouldShowEstimatedNetProfit = Database.shouldShowEstimatedNetProfitOnDashboard(currentUser);
+  const estimatedNetProfitResult = useMemo(() => {
+    if (!shouldShowEstimatedNetProfit) return null;
+    const [yStr, mStr] = selectedMonthKey.split('-');
+    const year = Number(yStr) || new Date().getFullYear();
+    const month = Number(mStr) || new Date().getMonth() + 1;
+    const range = resolveManagerialPeriodRange({
+      mode: periodFilter === 'hoje' ? 'dia' : 'mes',
+      dateIso: todayIso,
+      month,
+      year,
+      todayIso,
+    });
+    const isAdminViewer = Database.isGeneralAdminAuthorized(currentUser);
+    return calculateManagerialOperatingResult({
+      orders: dbState.orders || [],
+      salesReturns: dbState.salesReturns || [],
+      products: dbState.products || [],
+      paymentMethods: dbState.paymentMethods || [],
+      users: dbState.users || [],
+      companies: dbState.companies || [],
+      fixedExpenses: isAdminViewer ? Database.getFixedExpenses() : [],
+      fixedExpenseSummarySegments: isAdminViewer
+        ? undefined
+        : Database.getFixedExpenseAccrualSummary(currentUser),
+      companyFilter: currentCompany.id,
+      range,
+    });
+  }, [
+    shouldShowEstimatedNetProfit,
+    selectedMonthKey,
+    periodFilter,
+    todayIso,
+    currentUser,
+    currentCompany.id,
+    dbState.orders,
+    dbState.salesReturns,
+    dbState.products,
+    dbState.paymentMethods,
+    dbState.users,
+    dbState.companies,
+    dbState.fixedExpenses,
+    dbState.fixedExpenseAccrualSummary,
+  ]);
   // ITENS COMERCIALIZADOS: Quantidade de produtos distintos do catálogo vendidos no período
   // (Ex: 1 vassoura + 2 rodos + 3 panos = 3 produtos do catálogo vendidos)
   const distinctCatalogProducts = new Set<string>();
@@ -1152,6 +1226,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="text-[10px] text-slate-500 mt-1">
               Descontos: <strong className="text-rose-600 font-mono">{formatCurrency(salesDiscountsTotal)}</strong> ({discountRatePercent.toFixed(1)}%)
             </div>
+            {shouldShowEstimatedNetProfit && estimatedNetProfitResult && (
+              <div
+                className="mt-2 pt-1.5 border-t border-slate-200/70 flex items-baseline justify-between gap-2"
+                title={`Estimativa gerencial no período (${estimatedNetProfitResult.range.daysCount} ${
+                  estimatedNetProfitResult.range.daysCount === 1 ? 'dia' : 'dias'
+                }): Fat. Líq. ${formatCurrency(estimatedNetProfitResult.netRevenue)} - CMV ${formatCurrency(
+                  estimatedNetProfitResult.cmv
+                )} - Desp. Variáveis ${formatCurrency(
+                  estimatedNetProfitResult.variableExpenses
+                )} - Desp. Fixas Competência ${formatCurrency(
+                  estimatedNetProfitResult.accruedFixedExpenses
+                )}. Não substitui apuração contábil/fiscal.`}
+              >
+                <span className="text-[10.5px] font-medium text-slate-500 leading-tight">
+                  Lucro Líquido Estimado
+                </span>
+                <span
+                  className={`text-[11px] font-semibold font-mono tabular-nums whitespace-nowrap ${
+                    estimatedNetProfitResult.estimatedNetProfit >= 0
+                      ? 'text-emerald-700'
+                      : 'text-rose-700'
+                  }`}
+                >
+                  {formatCurrency(estimatedNetProfitResult.estimatedNetProfit)}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200/80">

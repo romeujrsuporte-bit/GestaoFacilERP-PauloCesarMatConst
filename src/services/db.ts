@@ -57,6 +57,13 @@ import {
   CustomerVoucherOrigin,
   CustomerVoucherUsage,
   DiscountAuthorizationRecord,
+  UserDashboardPreference,
+  UserInterfaceVisibility,
+  FixedExpenseAccrualSummarySegment,
+  FixedExpenseCategory,
+  FixedExpensePeriodicity,
+  FixedExpenseValueHistoryEntry,
+  ManagerialFixedExpense,
 } from '../types';
 import { DEFAULT_CHART_OF_ACCOUNTS } from './defaultChartOfAccounts';
 import {
@@ -64,6 +71,7 @@ import {
   formatDiscountAuthorizationAuditDetails,
   validateOrderDiscounts,
 } from './discountControl';
+import { buildAnonymousFixedExpenseAccrualSummary } from './managerialResultEngine';
 
 export const DEFAULT_STOCK_CONTROL_CONFIG: StockControlConfig = {
   enableStockControl: true,
@@ -151,6 +159,12 @@ export interface DatabaseState {
   supplierProductMappings?: SupplierProductMapping[];
   salesReturns?: SalesReturn[];
   customerVouchers?: CustomerVoucher[];
+  /** Preferências individuais por usuário para exibição de indicadores no Dashboard */
+  userDashboardPreferences?: Record<string, UserDashboardPreference>;
+  /** Cadastro exclusivamente gerencial de despesas fixas por competência (acesso exclusivo Administrador Geral) */
+  fixedExpenses?: ManagerialFixedExpense[];
+  /** Resumo agregado anônimo de apropriação de despesas fixas (usado apenas no Dashboard por usuários explicitamente autorizados pelo Admin) */
+  fixedExpenseAccrualSummary?: FixedExpenseAccrualSummarySegment[];
 }
 
 export const DEFAULT_PAYMENT_METHODS: PaymentMethodRecord[] = [
@@ -4991,12 +5005,28 @@ export class Database {
     // e não possui alterações locais pendentes, adota diretamente o estado oficial da nuvem.
     if (!hasPriorRemoteSync && !options?.hasPendingLocalChanges && !hasAnyLocalDirtyOrDels) {
       const cleanRemoteUsers = this.stripPasswordsFromUsers(remoteState.users);
+      const adoptedPrefs: Record<string, UserDashboardPreference> = {
+        ...(remoteState.userDashboardPreferences || {}),
+      };
+      if (local.userDashboardPreferences) {
+        for (const [uid, lPref] of Object.entries(local.userDashboardPreferences)) {
+          const rPref = adoptedPrefs[uid];
+          if (!rPref || (lPref?.updatedAt || '') > (rPref?.updatedAt || '')) {
+            adoptedPrefs[uid] = lPref;
+          }
+        }
+      }
       const adoptedState: DatabaseState = {
         ...remoteState,
         users: cleanRemoteUsers,
         currentCompanyId:
           local.currentCompanyId || remoteState.currentCompanyId || remoteState.companies[0]?.id || 'comp-matriz',
         currentUserId: local.currentUserId || remoteState.currentUserId,
+        ...(Object.keys(adoptedPrefs).length > 0 ? { userDashboardPreferences: adoptedPrefs } : {}),
+        ...(local.fixedExpenses && local.fixedExpenses.length > 0 ? { fixedExpenses: local.fixedExpenses } : {}),
+        ...(local.fixedExpenseAccrualSummary && local.fixedExpenseAccrualSummary.length > 0
+          ? { fixedExpenseAccrualSummary: local.fixedExpenseAccrualSummary }
+          : {}),
       };
       return {
         merged: true,
@@ -5352,6 +5382,31 @@ export class Database {
       salesReturns: mergeArrays(local.salesReturns, remoteState.salesReturns, 'salesReturns'),
       ...(remoteState.customerVouchers !== undefined || (local.customerVouchers?.length ?? 0) > 0
         ? { customerVouchers: mergeArrays(local.customerVouchers, remoteState.customerVouchers, 'customerVouchers') }
+        : {}),
+      ...(() => {
+        const mergedPrefs: Record<string, UserDashboardPreference> = {
+          ...(remoteState.userDashboardPreferences || {}),
+        };
+        const localPrefs = local.userDashboardPreferences || {};
+        for (const [uid, lPref] of Object.entries(localPrefs)) {
+          if (!lPref || typeof lPref !== 'object') continue;
+          const rPref = mergedPrefs[uid];
+          if (!rPref) {
+            mergedPrefs[uid] = lPref;
+            hasLocalUnsynced = true;
+          } else if ((lPref.updatedAt || '') > (rPref.updatedAt || '')) {
+            mergedPrefs[uid] = lPref;
+            hasLocalUnsynced = true;
+          }
+        }
+        return Object.keys(mergedPrefs).length > 0 ? { userDashboardPreferences: mergedPrefs } : {};
+      })(),
+      // Despesas Fixas Gerenciais sincronizam em coleção exclusiva de Administrador (/managerial_fixed_expenses)
+      ...(local.fixedExpenses !== undefined
+        ? { fixedExpenses: local.fixedExpenses }
+        : {}),
+      ...(local.fixedExpenseAccrualSummary !== undefined
+        ? { fixedExpenseAccrualSummary: local.fixedExpenseAccrualSummary }
         : {}),
     };
 
@@ -5948,6 +6003,16 @@ export class Database {
     return email === 'romeujr.suporte@gmail.com' || u.role === 'admin' || u.login === 'admin';
   }
 
+  /**
+   * Controle estrito de autorização exclusiva do Administrador Geral ativo.
+   * Bloqueia explicitamente Gerente Geral, Financeiro, Balconista, Vendedor Externo e usuários inativos.
+   */
+  public static isGeneralAdminAuthorized(user?: User): boolean {
+    const u = user || this.getCurrentUser();
+    if (!u || u.status === 'inativo') return false;
+    return this.isAdmin(u);
+  }
+
   public static isGerente(user?: User): boolean {
     const u = user || this.getCurrentUser();
     if (!u) return false;
@@ -5992,6 +6057,160 @@ export class Database {
     return u.role === 'vendedor_externo';
   }
 
+  public static getDefaultInterfaceVisibilityForRole(role: UserRole): {
+    showDashboardButton: boolean;
+    canViewEstimatedNetProfit: boolean;
+  } {
+    switch (role) {
+      case 'admin':
+        return { showDashboardButton: true, canViewEstimatedNetProfit: true };
+      case 'gerente':
+      case 'financeiro':
+        return { showDashboardButton: true, canViewEstimatedNetProfit: false };
+      case 'balconista':
+      case 'vendedor_externo':
+      default:
+        return { showDashboardButton: false, canViewEstimatedNetProfit: false };
+    }
+  }
+
+  /**
+   * Resolve a configuração administrativa efetiva de visibilidade da interface para um usuário.
+   * O Administrador Master protegido (romeujr.suporte@gmail.com) mantém acesso preservado.
+   */
+  public static getUserInterfaceVisibility(user?: User): {
+    showDashboardButton: boolean;
+    canViewEstimatedNetProfit: boolean;
+    resources: Record<string, boolean>;
+  } {
+    const u = user || this.getCurrentUser();
+    if (!u) {
+      return { showDashboardButton: false, canViewEstimatedNetProfit: false, resources: {} };
+    }
+    const resources =
+      u.interfaceVisibility?.resources && typeof u.interfaceVisibility.resources === 'object'
+        ? { ...u.interfaceVisibility.resources }
+        : {};
+    if (this.isMasterAdmin(u) || u.id === 'usr-admin' || u.login === 'admin') {
+      return { showDashboardButton: true, canViewEstimatedNetProfit: true, resources };
+    }
+    const defaults = this.getDefaultInterfaceVisibilityForRole(u.role || 'balconista');
+    const isRestrictedOperatorRole = this.isBalconista(u) || this.isExternalSeller(u);
+    const showDashboardButton = isRestrictedOperatorRole
+      ? false
+      : u.interfaceVisibility?.showDashboardButton !== undefined
+      ? Boolean(u.interfaceVisibility.showDashboardButton)
+      : defaults.showDashboardButton;
+    const canViewEstimatedNetProfit =
+      u.interfaceVisibility?.canViewEstimatedNetProfit !== undefined
+        ? Boolean(u.interfaceVisibility.canViewEstimatedNetProfit)
+        : defaults.canViewEstimatedNetProfit;
+
+    return {
+      showDashboardButton,
+      canViewEstimatedNetProfit,
+      resources,
+    };
+  }
+
+  /**
+   * Indica se o botão e o acesso ao módulo Dashboard estão habilitados pelo Administrador Geral.
+   */
+  public static isDashboardButtonEnabledForUser(user?: User): boolean {
+    const u = user || this.getCurrentUser();
+    if (!u || u.status === 'inativo') return false;
+    return this.getUserInterfaceVisibility(u).showDashboardButton;
+  }
+
+  /**
+   * Indica se o Administrador Geral autorizou este usuário a visualizar o indicador
+   * "Lucro Líquido Estimado" no Dashboard.
+   * REGRA DE PRECEDÊNCIA: autorização administrativa sempre prevalece sobre a preferência pessoal.
+   */
+  public static isEstimatedNetProfitAuthorizedForUser(user?: User): boolean {
+    const u = user || this.getCurrentUser();
+    if (!u || u.status === 'inativo') return false;
+    return this.getUserInterfaceVisibility(u).canViewEstimatedNetProfit;
+  }
+
+  /**
+   * Resultado efetivo final para exibir o "Lucro Líquido Estimado" no Dashboard:
+   * requer autorização administrativa E preferência pessoal ativa (padrão: Exibir).
+   */
+  public static shouldShowEstimatedNetProfitOnDashboard(user?: User): boolean {
+    const u = user || this.getCurrentUser();
+    if (!this.isEstimatedNetProfitAuthorizedForUser(u)) {
+      return false;
+    }
+    return this.getShowEstimatedNetProfitOnDashboard(u);
+  }
+
+  /**
+   * Atualiza o controle administrativo de visibilidade da interface para um usuário.
+   * Exclusivo do Administrador Geral.
+   */
+  public static updateUserInterfaceVisibility(
+    targetUserId: string,
+    visibility: Partial<UserInterfaceVisibility>,
+    actor?: User
+  ): { success: boolean; error?: string; user?: User } {
+    const admin = actor || this.getCurrentUser();
+    if (!this.isGeneralAdminAuthorized(admin)) {
+      return {
+        success: false,
+        error: 'Apenas o Administrador Geral pode configurar o controle de visibilidade da interface.',
+      };
+    }
+
+    const state = this.getState();
+    const targetUser = state.users.find((u) => u.id === targetUserId);
+    if (!targetUser) {
+      return { success: false, error: 'Usuário não encontrado.' };
+    }
+
+    const isProtectedMaster =
+      this.isMasterAdmin(targetUser) || targetUser.id === 'usr-admin' || targetUser.login === 'admin';
+    const currentResolved = this.getUserInterfaceVisibility(targetUser);
+    const nowIso = new Date().toISOString();
+
+    const nextShowDashboard = isProtectedMaster
+      ? true
+      : visibility.showDashboardButton !== undefined
+      ? Boolean(visibility.showDashboardButton)
+      : currentResolved.showDashboardButton;
+
+    const nextCanViewNetProfit = isProtectedMaster
+      ? true
+      : visibility.canViewEstimatedNetProfit !== undefined
+      ? Boolean(visibility.canViewEstimatedNetProfit)
+      : currentResolved.canViewEstimatedNetProfit;
+
+    const nextResources: Record<string, boolean> = {
+      ...(targetUser.interfaceVisibility?.resources || {}),
+      ...(visibility.resources || {}),
+    };
+
+    targetUser.interfaceVisibility = {
+      showDashboardButton: nextShowDashboard,
+      canViewEstimatedNetProfit: nextCanViewNetProfit,
+      ...(Object.keys(nextResources).length > 0 ? { resources: nextResources } : {}),
+      updatedAt: nowIso,
+      updatedByUserId: admin.id,
+    };
+    targetUser.updatedAt = nowIso;
+
+    this.addAuditLog(
+      'VISIBILIDADE_INTERFACE_ATUALIZADA',
+      'USUARIOS',
+      targetUser.id,
+      `Visibilidade de interface atualizada para ${targetUser.name} (@${targetUser.login}): Botão Dashboard=${nextShowDashboard ? 'HABILITADO' : 'DESABILITADO'}, Lucro Líquido Estimado=${nextCanViewNetProfit ? 'HABILITADO' : 'DESABILITADO'}.`,
+      true
+    );
+
+    this.persist();
+    return { success: true, user: { ...targetUser } };
+  }
+
   public static getDefaultModuleForCurrentUser(user?: User): string {
     const u = user || this.getCurrentUser();
     if (this.isExternalSeller(u)) {
@@ -6000,7 +6219,27 @@ export class Database {
     if (this.isBalconista(u)) {
       return 'pos';
     }
-    return 'dashboard';
+    if (this.isDashboardButtonEnabledForUser(u)) {
+      return 'dashboard';
+    }
+    // Dashboard desabilitado pelo Administrador: direciona para o primeiro módulo operacional permitido
+    const fallbackOrder = [
+      'pos',
+      'orders_history',
+      'products',
+      'customers',
+      'cash_flow',
+      'accounts_receivable',
+      'accounts_payable',
+      'sales_reports',
+      'settings_preferences',
+    ];
+    for (const mod of fallbackOrder) {
+      if (this.isSubItemAllowedForUser(mod, u)) {
+        return mod;
+      }
+    }
+    return 'settings_preferences';
   }
 
   public static canCurrentUserView(
@@ -6104,6 +6343,10 @@ export class Database {
     if (sectionId === 'importacao') {
       return this.isMasterAdmin(user);
     }
+    // Seção "Início": para balconista representa PDV Balcão; para os demais representa o botão Dashboard
+    if (sectionId === 'inicio' && !this.isBalconista(user) && !this.isDashboardButtonEnabledForUser(user)) {
+      return false;
+    }
     if (this.isAdmin(user)) return true;
     if (sectionId === 'configuracoes' && !this.isGerente(user)) {
       const allowedSecs = Array.isArray(user.permissions.allowedMenuSections)
@@ -6129,57 +6372,66 @@ export class Database {
     return true;
   }
 
-  public static isSubItemAllowedForCurrentUser(subItemId: string): boolean {
-    const user = this.getCurrentUser();
+  public static isSubItemAllowedForUser(subItemId: string, user?: User): boolean {
+    const u = user || this.getCurrentUser();
+    if (!u || u.status === 'inativo') return false;
     // Regra de segurança exclusiva: Planilhas Excel e Limpeza de Dados apenas para romeujr.suporte@gmail.com (nem outros admins possuem acesso)
     if (subItemId === 'excel_tools' || subItemId === 'settings_cleanup') {
-      return this.isMasterAdmin(user);
+      return this.isMasterAdmin(u);
     }
-    if (this.isAdmin(user)) return true;
+    // Controle administrativo de visibilidade do Dashboard (aplica-se inclusive a rotas/atalhos diretos)
+    if (subItemId === 'dashboard' && !this.isDashboardButtonEnabledForUser(u)) {
+      return false;
+    }
+    if (this.isAdmin(u)) return true;
     if (subItemId === 'settings_menus' || subItemId === 'settings_supabase') {
       return false; // Menus do Sistema é exclusivo do Admin
     }
-    if (subItemId === 'settings' && !this.isGerente(user)) {
+    if (subItemId === 'settings' && !this.isGerente(u)) {
       return false; // Empresas, Usuários & Auditoria apenas para Admin e Gerente Geral
     }
 
     // Regra: Balconista de PDV tem como tela inicial o PDV Balcão e NÃO pode visualizar/acessar o Dashboard com indicadores
-    if (subItemId === 'dashboard' && this.isBalconista(user)) {
+    if (subItemId === 'dashboard' && this.isBalconista(u)) {
       return false;
     }
 
     // Regra: Gestão Fácil Scan exige permissão de edição de produtos (nunca concede privilégios adicionais)
     if (subItemId === 'gestao_facil_scan') {
-      if (!user.permissions?.canEditProducts) {
+      if (!u.permissions?.canEditProducts) {
         return false;
       }
-      if (Array.isArray(user.permissions.allowedSubItems)) {
-        if (user.permissions.allowedSubItems.includes('gestao_facil_scan')) {
+      if (Array.isArray(u.permissions.allowedSubItems)) {
+        if (u.permissions.allowedSubItems.includes('gestao_facil_scan')) {
           return true;
         }
-        const role = user.role || 'balconista';
+        const role = u.role || 'balconista';
         if (
           (role === 'gerente' || role === 'balconista') &&
-          user.permissions.allowedSubItems.includes('products')
+          u.permissions.allowedSubItems.includes('products')
         ) {
           return true;
         }
         return false;
       }
-      const role = user.role || 'balconista';
+      const role = u.role || 'balconista';
       const roleDefaults = DEFAULT_ROLE_SUB_ITEMS[role];
       return roleDefaults ? roleDefaults.includes('gestao_facil_scan') : false;
     }
 
-    if (Array.isArray(user.permissions.allowedSubItems)) {
-      return user.permissions.allowedSubItems.includes(subItemId);
+    if (Array.isArray(u.permissions.allowedSubItems)) {
+      return u.permissions.allowedSubItems.includes(subItemId);
     }
-    const role = user.role || 'balconista';
+    const role = u.role || 'balconista';
     const roleDefaults = DEFAULT_ROLE_SUB_ITEMS[role];
     if (roleDefaults) {
       return roleDefaults.includes(subItemId);
     }
     return true;
+  }
+
+  public static isSubItemAllowedForCurrentUser(subItemId: string): boolean {
+    return this.isSubItemAllowedForUser(subItemId, this.getCurrentUser());
   }
 
   public static updateUserPermissions(
@@ -11558,6 +11810,665 @@ export class Database {
       chartOfAccounts: [...DEFAULT_CHART_OF_ACCOUNTS],
       salesReturns: [],
       customerVouchers: [],
+      userDashboardPreferences: {},
+      fixedExpenses: [],
     };
+  }
+
+  // =========================================================================
+  // PREFERÊNCIAS INDIVIDUAIS DO DASHBOARD POR USUÁRIO
+  // =========================================================================
+
+  private static readonly USER_DASHBOARD_PREFS_STORAGE_KEY = 'gestaofacil_user_dashboard_prefs_v1';
+
+  private static readLocalDashboardPrefsCache(): Record<string, UserDashboardPreference> {
+    if (!this.isStorageAvailable()) return {};
+    try {
+      const raw = localStorage.getItem(this.USER_DASHBOARD_PREFS_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private static writeLocalDashboardPrefsCache(prefs: Record<string, UserDashboardPreference>): void {
+    if (!this.isStorageAvailable()) return;
+    try {
+      localStorage.setItem(this.USER_DASHBOARD_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore quota/storage errors
+    }
+  }
+
+  private static extractPreferredNetProfitToggle(pref?: UserDashboardPreference): boolean {
+    if (!pref) return true;
+    if (pref.showEstimatedNetProfitOnDashboard !== undefined) {
+      return pref.showEstimatedNetProfitOnDashboard !== false;
+    }
+    return pref.showEstimatedNetRevenueOnDashboard !== false;
+  }
+
+  /**
+   * Retorna a preferência individual salva pelo usuário para exibir/ocultar o
+   * "Lucro Líquido Estimado" dentro do card Faturamento Bruto no Dashboard.
+   * Padrão: true (Exibir) quando não houver preferência salva.
+   * Observação: para saber se o indicador pode ser exibido de fato, utilize
+   * `shouldShowEstimatedNetProfitOnDashboard(user)` que também verifica a autorização administrativa.
+   */
+  public static getShowEstimatedNetProfitOnDashboard(user?: User): boolean {
+    const u = user || this.getCurrentUser();
+    if (!u || !u.id) return true;
+    const state = this.getState();
+    const statePref = state.userDashboardPreferences?.[u.id];
+    const cachePrefs = this.readLocalDashboardPrefsCache();
+    const cachePref = cachePrefs[u.id];
+
+    if (statePref && cachePref) {
+      const winner = (statePref.updatedAt || '') >= (cachePref.updatedAt || '') ? statePref : cachePref;
+      return this.extractPreferredNetProfitToggle(winner);
+    }
+    if (statePref) {
+      return this.extractPreferredNetProfitToggle(statePref);
+    }
+    if (cachePref) {
+      return this.extractPreferredNetProfitToggle(cachePref);
+    }
+    return true;
+  }
+
+  /** Alias retrocompatível para getShowEstimatedNetProfitOnDashboard */
+  public static getShowEstimatedNetRevenueOnDashboard(user?: User): boolean {
+    return this.getShowEstimatedNetProfitOnDashboard(user);
+  }
+
+  /**
+   * Salva individualmente a preferência do usuário autenticado para exibir ou ocultar
+   * o "Lucro Líquido Estimado" no Dashboard.
+   * Não altera o Faturamento Bruto, cálculos ou autorização administrativa.
+   */
+  public static setShowEstimatedNetProfitOnDashboard(
+    show: boolean,
+    user?: User
+  ): UserDashboardPreference {
+    const u = user || this.getCurrentUser();
+    if (!u || !u.id) {
+      throw new Error('Usuário ativo não identificado para salvar preferência do Dashboard.');
+    }
+    const state = this.getState();
+    const nowIso = new Date().toISOString();
+    const pref: UserDashboardPreference = {
+      userId: u.id,
+      showEstimatedNetProfitOnDashboard: Boolean(show),
+      showEstimatedNetRevenueOnDashboard: Boolean(show),
+      updatedAt: nowIso,
+    };
+
+    if (!state.userDashboardPreferences || typeof state.userDashboardPreferences !== 'object') {
+      state.userDashboardPreferences = {};
+    }
+    state.userDashboardPreferences[u.id] = pref;
+
+    const cache = this.readLocalDashboardPrefsCache();
+    cache[u.id] = pref;
+    this.writeLocalDashboardPrefsCache(cache);
+
+    this.addAuditLog(
+      'PREFERENCIA_DASHBOARD_ATUALIZADA',
+      'CONFIGURACOES',
+      u.id,
+      `Exibição de Lucro Líquido Estimado no Dashboard definida como ${show ? 'EXIBIR' : 'OCULTAR'} para ${u.name}.`
+    );
+    this.persist();
+    return pref;
+  }
+
+  /** Alias retrocompatível para setShowEstimatedNetProfitOnDashboard */
+  public static setShowEstimatedNetRevenueOnDashboard(
+    show: boolean,
+    user?: User
+  ): UserDashboardPreference {
+    return this.setShowEstimatedNetProfitOnDashboard(show, user);
+  }
+
+  // =========================================================================
+  // DESPESAS FIXAS GERENCIAIS POR COMPETÊNCIA (EXCLUSIVO ADMINISTRADOR GERAL)
+  // =========================================================================
+
+  private static assertGeneralAdminForManagerialModule(actionLabel: string, actor?: User): User {
+    const u = actor || this.getCurrentUser();
+    if (!this.isGeneralAdminAuthorized(u)) {
+      throw new Error(
+        `Acesso negado: ${actionLabel} é recurso exclusivo do Administrador Geral.`
+      );
+    }
+    return u;
+  }
+
+  private static subtractOneCalendarDayIso(dateIso: string): string {
+    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec((dateIso || '').trim());
+    if (!match) return dateIso;
+    const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) - 1));
+    const yyyy = d.getUTCFullYear();
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(d.getUTCDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  }
+
+  private static isValidDateIsoString(val?: string | null): boolean {
+    if (!val || typeof val !== 'string') return false;
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(val.trim());
+    if (!match) return false;
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const check = new Date(Date.UTC(y, m - 1, d));
+    return (
+      check.getUTCFullYear() === y &&
+      check.getUTCMonth() + 1 === m &&
+      check.getUTCDate() === d
+    );
+  }
+
+  /**
+   * Consulta despesas fixas gerenciais (exclusivo para Administrador Geral).
+   * Retorna lista vazia para qualquer outro perfil.
+   */
+  public static getFixedExpenses(companyId?: string, actor?: User): ManagerialFixedExpense[] {
+    if (!this.isGeneralAdminAuthorized(actor)) {
+      return [];
+    }
+    const list = this.getState().fixedExpenses || [];
+    if (!companyId || companyId === 'todas') {
+      return list.map((item) => ({
+        ...item,
+        valueHistory: Array.isArray(item.valueHistory)
+          ? item.valueHistory.map((h) => ({ ...h }))
+          : [],
+      }));
+    }
+    return list
+      .filter((item) => item.companyId === companyId)
+      .map((item) => ({
+        ...item,
+        valueHistory: Array.isArray(item.valueHistory)
+          ? item.valueHistory.map((h) => ({ ...h }))
+          : [],
+      }));
+  }
+
+  /**
+   * Cadastra uma nova despesa fixa exclusivamente gerencial.
+   * NÃO gera lançamentos em Contas a Pagar, Contas a Receber, Caixa ou Estoque.
+   */
+  public static createFixedExpense(
+    input: {
+      description: string;
+      category: FixedExpenseCategory;
+      amount: number;
+      periodicity: FixedExpensePeriodicity;
+      startDate: string;
+      endDate?: string;
+      companyId: string;
+      status?: 'ativo' | 'inativo';
+      notes?: string;
+    },
+    actor?: User
+  ): ManagerialFixedExpense {
+    const admin = this.assertGeneralAdminForManagerialModule('Cadastro de Despesas Fixas', actor);
+    const state = this.getState();
+
+    const description = (input.description || '').trim();
+    if (!description) {
+      throw new Error('Informe a descrição da despesa fixa.');
+    }
+    const amount = Number(input.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error('Informe um valor válido maior que zero para a despesa fixa.');
+    }
+    const periodicity: FixedExpensePeriodicity = input.periodicity === 'anual' ? 'anual' : 'mensal';
+    const startDate = (input.startDate || '').trim();
+    if (!this.isValidDateIsoString(startDate)) {
+      throw new Error('Informe uma data de início válida (AAAA-MM-DD).');
+    }
+    const endDate = input.endDate && input.endDate.trim() ? input.endDate.trim() : undefined;
+    if (endDate && !this.isValidDateIsoString(endDate)) {
+      throw new Error('Informe uma data de término válida (AAAA-MM-DD).');
+    }
+    if (endDate && endDate < startDate) {
+      throw new Error('A data de término não pode ser anterior à data de início.');
+    }
+    const companyId = (input.companyId || state.currentCompanyId || '').trim();
+    const companyExists = state.companies.some((c) => c.id === companyId);
+    if (!companyId || !companyExists) {
+      throw new Error('Selecione uma empresa/unidade (Matriz ou Filial) válida.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = `FXE-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const initialHistory: FixedExpenseValueHistoryEntry = {
+      id: `FXH-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      effectiveFrom: startDate,
+      amount,
+      periodicity,
+      changedAt: nowIso,
+      changedByUserId: admin.id,
+      changedByUserName: admin.name,
+      note: 'Cadastro inicial',
+    };
+
+    const record: ManagerialFixedExpense = {
+      id,
+      companyId,
+      description,
+      category: input.category || 'outras_despesas_fixas',
+      amount,
+      periodicity,
+      startDate,
+      ...(endDate ? { endDate } : {}),
+      status: input.status === 'inativo' ? 'inativo' : 'ativo',
+      ...(input.status === 'inativo' ? { inactiveFrom: startDate } : {}),
+      ...(input.notes && input.notes.trim() ? { notes: input.notes.trim() } : {}),
+      valueHistory: [initialHistory],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      createdByUserId: admin.id,
+      createdByUserName: admin.name,
+      updatedByUserId: admin.id,
+      updatedByUserName: admin.name,
+    };
+
+    if (!Array.isArray(state.fixedExpenses)) {
+      state.fixedExpenses = [];
+    }
+    state.fixedExpenses.unshift(record);
+    state.fixedExpenseAccrualSummary = buildAnonymousFixedExpenseAccrualSummary(state.fixedExpenses);
+
+    this.addAuditLog(
+      'DESPESA_FIXA_CRIADA',
+      'RELATORIOS_GERENCIAIS',
+      record.id,
+      `Despesa fixa gerencial "${record.description}" (${record.periodicity}, R$ ${record.amount.toFixed(2)}, início ${record.startDate}) criada para unidade ${record.companyId}.`
+    );
+    this.persist();
+    return {
+      ...record,
+      valueHistory: record.valueHistory.map((h) => ({ ...h })),
+    };
+  }
+
+  /**
+   * Atualiza uma despesa fixa gerencial preservando o histórico de valores anteriores
+   * para não alterar cálculos retroativos quando o valor ou periodicidade muda.
+   */
+  public static updateFixedExpense(
+    id: string,
+    updates: {
+      description?: string;
+      category?: FixedExpenseCategory;
+      amount?: number;
+      periodicity?: FixedExpensePeriodicity;
+      startDate?: string;
+      endDate?: string | null;
+      companyId?: string;
+      status?: 'ativo' | 'inativo';
+      inactiveFrom?: string | null;
+      notes?: string;
+      valueChangeEffectiveFrom?: string;
+      valueChangeNote?: string;
+    },
+    actor?: User
+  ): ManagerialFixedExpense {
+    const admin = this.assertGeneralAdminForManagerialModule('Edição de Despesas Fixas', actor);
+    const state = this.getState();
+    const list = state.fixedExpenses || [];
+    const idx = list.findIndex((item) => item.id === id);
+    if (idx < 0) {
+      throw new Error('Despesa fixa gerencial não encontrada.');
+    }
+
+    const existing = list[idx];
+    const nowIso = new Date().toISOString();
+    const todayIso = nowIso.slice(0, 10);
+
+    const nextDescription =
+      updates.description !== undefined ? updates.description.trim() : existing.description;
+    if (!nextDescription) {
+      throw new Error('A descrição da despesa fixa não pode ficar vazia.');
+    }
+
+    const nextStartDate =
+      updates.startDate !== undefined ? updates.startDate.trim() : existing.startDate;
+    if (!this.isValidDateIsoString(nextStartDate)) {
+      throw new Error('Data de início inválida (AAAA-MM-DD).');
+    }
+
+    let nextEndDate: string | undefined = existing.endDate;
+    if (updates.endDate === null || updates.endDate === '') {
+      nextEndDate = undefined;
+    } else if (updates.endDate !== undefined) {
+      const trimmedEnd = updates.endDate.trim();
+      if (!this.isValidDateIsoString(trimmedEnd)) {
+        throw new Error('Data de término inválida (AAAA-MM-DD).');
+      }
+      nextEndDate = trimmedEnd;
+    }
+    if (nextEndDate && nextEndDate < nextStartDate) {
+      throw new Error('A data de término não pode ser anterior à data de início.');
+    }
+
+    const nextCompanyId =
+      updates.companyId !== undefined ? updates.companyId.trim() : existing.companyId;
+    if (!state.companies.some((c) => c.id === nextCompanyId)) {
+      throw new Error('Empresa/unidade selecionada é inválida.');
+    }
+
+    const nextAmount = updates.amount !== undefined ? Number(updates.amount) : existing.amount;
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+      throw new Error('Informe um valor válido maior que zero.');
+    }
+    const nextPeriodicity: FixedExpensePeriodicity =
+      updates.periodicity !== undefined
+        ? updates.periodicity === 'anual'
+          ? 'anual'
+          : 'mensal'
+        : existing.periodicity;
+
+    // Clona histórico ordenado por effectiveFrom crescente
+    const history: FixedExpenseValueHistoryEntry[] = (
+      existing.valueHistory && existing.valueHistory.length > 0
+        ? existing.valueHistory
+        : [
+            {
+              id: `FXH-INIT-${existing.id}`,
+              effectiveFrom: existing.startDate,
+              amount: existing.amount,
+              periodicity: existing.periodicity,
+              changedAt: existing.createdAt,
+              changedByUserId: existing.createdByUserId,
+              changedByUserName: existing.createdByUserName,
+              note: 'Vigência inicial',
+            },
+          ]
+    )
+      .map((h) => ({ ...h }))
+      .sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+
+    // Se houve alteração de data inicial e há apenas 1 entrada inicial, ajusta effectiveFrom inicial
+    if (nextStartDate !== existing.startDate && history.length === 1 && history[0].effectiveFrom === existing.startDate) {
+      history[0].effectiveFrom = nextStartDate;
+    }
+
+    const latestBefore = history[history.length - 1];
+    const valueOrPeriodicityChanged =
+      Math.abs(nextAmount - latestBefore.amount) > 1e-9 ||
+      nextPeriodicity !== latestBefore.periodicity;
+
+    if (valueOrPeriodicityChanged) {
+      const effectiveFrom = (updates.valueChangeEffectiveFrom || todayIso).trim();
+      if (!this.isValidDateIsoString(effectiveFrom)) {
+        throw new Error('Data de vigência da alteração de valor inválida (AAAA-MM-DD).');
+      }
+      if (effectiveFrom < nextStartDate) {
+        throw new Error(
+          'A data de vigência da alteração de valor não pode ser anterior à data de início da despesa.'
+        );
+      }
+
+      const sameDateIdx = history.findIndex((h) => h.effectiveFrom === effectiveFrom);
+      if (sameDateIdx >= 0) {
+        history[sameDateIdx] = {
+          ...history[sameDateIdx],
+          amount: nextAmount,
+          periodicity: nextPeriodicity,
+          changedAt: nowIso,
+          changedByUserId: admin.id,
+          changedByUserName: admin.name,
+          note: updates.valueChangeNote?.trim() || history[sameDateIdx].note || 'Atualização de valor',
+        };
+      } else {
+        // Fecha a vigência imediatamente anterior em (effectiveFrom - 1 dia) para preservar períodos passados intactos
+        let prevIdx = -1;
+        for (let i = 0; i < history.length; i++) {
+          if (history[i].effectiveFrom < effectiveFrom) {
+            prevIdx = i;
+          }
+        }
+        const dayBefore = this.subtractOneCalendarDayIso(effectiveFrom);
+        if (prevIdx >= 0) {
+          if (!history[prevIdx].effectiveTo || history[prevIdx].effectiveTo! >= effectiveFrom) {
+            history[prevIdx] = {
+              ...history[prevIdx],
+              effectiveTo: dayBefore,
+            };
+          }
+        }
+
+        const nextEntryAfter = history.find((h) => h.effectiveFrom > effectiveFrom);
+        const newEntry: FixedExpenseValueHistoryEntry = {
+          id: `FXH-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          effectiveFrom,
+          ...(nextEntryAfter
+            ? { effectiveTo: this.subtractOneCalendarDayIso(nextEntryAfter.effectiveFrom) }
+            : {}),
+          amount: nextAmount,
+          periodicity: nextPeriodicity,
+          changedAt: nowIso,
+          changedByUserId: admin.id,
+          changedByUserName: admin.name,
+          note: updates.valueChangeNote?.trim() || 'Reajuste de valor',
+        };
+        history.push(newEntry);
+        history.sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+      }
+    }
+
+    const latestEntry = history[history.length - 1];
+    const nextStatus: 'ativo' | 'inativo' =
+      updates.status !== undefined ? updates.status : existing.status;
+
+    let nextInactiveFrom: string | undefined = existing.inactiveFrom;
+    if (nextStatus === 'ativo') {
+      nextInactiveFrom = undefined;
+    } else if (updates.inactiveFrom === null || updates.inactiveFrom === '') {
+      nextInactiveFrom = undefined;
+    } else if (updates.inactiveFrom !== undefined) {
+      if (!this.isValidDateIsoString(updates.inactiveFrom.trim())) {
+        throw new Error('Data de inativação inválida (AAAA-MM-DD).');
+      }
+      nextInactiveFrom = updates.inactiveFrom.trim();
+    } else if (existing.status === 'ativo' && nextStatus === 'inativo' && !nextInactiveFrom) {
+      nextInactiveFrom = todayIso;
+    }
+
+    const updated: ManagerialFixedExpense = {
+      ...existing,
+      description: nextDescription,
+      category: updates.category ?? existing.category,
+      companyId: nextCompanyId,
+      amount: latestEntry.amount,
+      periodicity: latestEntry.periodicity,
+      startDate: nextStartDate,
+      ...(nextEndDate ? { endDate: nextEndDate } : {}),
+      status: nextStatus,
+      ...(nextInactiveFrom ? { inactiveFrom: nextInactiveFrom } : {}),
+      ...(updates.notes !== undefined
+        ? updates.notes.trim()
+          ? { notes: updates.notes.trim() }
+          : {}
+        : existing.notes
+        ? { notes: existing.notes }
+        : {}),
+      valueHistory: history,
+      updatedAt: nowIso,
+      updatedByUserId: admin.id,
+      updatedByUserName: admin.name,
+    };
+
+    if (!nextEndDate) delete updated.endDate;
+    if (!nextInactiveFrom) delete updated.inactiveFrom;
+    if (updates.notes !== undefined && !updates.notes.trim()) delete updated.notes;
+
+    list[idx] = updated;
+    state.fixedExpenses = list;
+    state.fixedExpenseAccrualSummary = buildAnonymousFixedExpenseAccrualSummary(state.fixedExpenses);
+
+    this.addAuditLog(
+      'DESPESA_FIXA_ATUALIZADA',
+      'RELATORIOS_GERENCIAIS',
+      updated.id,
+      `Despesa fixa gerencial "${updated.description}" atualizada (${updated.periodicity}, R$ ${updated.amount.toFixed(2)}, status: ${updated.status}).`
+    );
+    this.persist();
+    return {
+      ...updated,
+      valueHistory: updated.valueHistory.map((h) => ({ ...h })),
+    };
+  }
+
+  /**
+   * Inativa uma despesa fixa preservando integralmente seu histórico e períodos anteriores.
+   */
+  public static inactivateFixedExpense(
+    id: string,
+    inactiveFromDate?: string,
+    actor?: User
+  ): ManagerialFixedExpense {
+    const effectiveInactiveDate =
+      inactiveFromDate && inactiveFromDate.trim()
+        ? inactiveFromDate.trim()
+        : new Date().toISOString().slice(0, 10);
+    return this.updateFixedExpense(
+      id,
+      { status: 'inativo', inactiveFrom: effectiveInactiveDate },
+      actor
+    );
+  }
+
+  /**
+   * Reativa uma despesa fixa previamente inativada.
+   */
+  public static reactivateFixedExpense(id: string, actor?: User): ManagerialFixedExpense {
+    return this.updateFixedExpense(id, { status: 'ativo', inactiveFrom: null }, actor);
+  }
+
+  /**
+   * Retorna segmentos agregados anônimos de apropriação de despesas fixas APENAS para usuários
+   * autorizados pelo Administrador Geral a visualizar o Lucro Líquido Estimado no Dashboard.
+   * Não expõe descrições, categorias, valores individuais ou contagens de despesas.
+   */
+  public static getFixedExpenseAccrualSummary(actor?: User): FixedExpenseAccrualSummarySegment[] {
+    if (!this.isEstimatedNetProfitAuthorizedForUser(actor)) {
+      return [];
+    }
+    const state = this.getState();
+    if (this.isGeneralAdminAuthorized(actor) && Array.isArray(state.fixedExpenses)) {
+      return buildAnonymousFixedExpenseAccrualSummary(state.fixedExpenses);
+    }
+    return Array.isArray(state.fixedExpenseAccrualSummary)
+      ? state.fixedExpenseAccrualSummary.map((seg) => ({ ...seg }))
+      : [];
+  }
+
+  /**
+   * Atualiza o cache local do resumo agregado anônimo recebido da coleção
+   * /managerial_fixed_expense_summaries/{companyId} (somente quando autorizado).
+   */
+  public static reconcileFixedExpenseSummaryFromRemote(
+    remoteSegments: FixedExpenseAccrualSummarySegment[]
+  ): boolean {
+    if (!this.isEstimatedNetProfitAuthorizedForUser()) {
+      return false;
+    }
+    if (!Array.isArray(remoteSegments)) return false;
+    const state = this.getState();
+    const current = Array.isArray(state.fixedExpenseAccrualSummary)
+      ? state.fixedExpenseAccrualSummary
+      : [];
+    const cleaned = remoteSegments
+      .filter(
+        (s) =>
+          s &&
+          typeof s.companyId === 'string' &&
+          typeof s.effectiveFrom === 'string' &&
+          typeof s.monthlyEquivalentTotal === 'number' &&
+          Number.isFinite(s.monthlyEquivalentTotal) &&
+          s.monthlyEquivalentTotal > 0
+      )
+      .map((s) => ({
+        companyId: s.companyId,
+        effectiveFrom: s.effectiveFrom.slice(0, 10),
+        ...(s.effectiveTo ? { effectiveTo: s.effectiveTo.slice(0, 10) } : {}),
+        monthlyEquivalentTotal: s.monthlyEquivalentTotal,
+      }));
+    if (JSON.stringify(current) === JSON.stringify(cleaned)) return false;
+    state.fixedExpenseAccrualSummary = cleaned;
+    this.writeStateToLocalStorage();
+    this.notify();
+    return true;
+  }
+
+  /**
+   * Limpa cache local do resumo agregado quando usuário não possui autorização.
+   */
+  public static clearFixedExpenseSummaryCache(): void {
+    const state = this.getState();
+    if (Array.isArray(state.fixedExpenseAccrualSummary) && state.fixedExpenseAccrualSummary.length > 0) {
+      state.fixedExpenseAccrualSummary = [];
+      this.writeStateToLocalStorage();
+    }
+  }
+
+  /**
+   * Reconcilia despesas fixas gerenciais recebidas da coleção exclusiva do Administrador
+   * (/managerial_fixed_expenses/{companyId}), preservando alterações locais mais novas.
+   */
+  public static reconcileFixedExpensesFromRemote(
+    remoteItems: ManagerialFixedExpense[]
+  ): { merged: boolean; localUnsyncedChanges: boolean } {
+    if (!this.isGeneralAdminAuthorized()) {
+      return { merged: false, localUnsyncedChanges: false };
+    }
+    if (!Array.isArray(remoteItems)) {
+      return { merged: false, localUnsyncedChanges: false };
+    }
+    const state = this.getState();
+    const localItems = Array.isArray(state.fixedExpenses) ? state.fixedExpenses : [];
+
+    const byId = new Map<string, ManagerialFixedExpense>();
+    let localUnsyncedChanges = false;
+
+    for (const rItem of remoteItems) {
+      if (rItem && typeof rItem.id === 'string') {
+        byId.set(rItem.id, rItem);
+      }
+    }
+
+    for (const lItem of localItems) {
+      if (!lItem || typeof lItem.id !== 'string') continue;
+      const rItem = byId.get(lItem.id);
+      if (!rItem) {
+        byId.set(lItem.id, lItem);
+        localUnsyncedChanges = true;
+      } else if ((lItem.updatedAt || '') > (rItem.updatedAt || '')) {
+        byId.set(lItem.id, lItem);
+        localUnsyncedChanges = true;
+      }
+    }
+
+    const mergedList = Array.from(byId.values()).sort((a, b) =>
+      (b.createdAt || '').localeCompare(a.createdAt || '')
+    );
+
+    const changed = JSON.stringify(localItems) !== JSON.stringify(mergedList);
+    if (changed) {
+      state.fixedExpenses = mergedList;
+      state.fixedExpenseAccrualSummary = buildAnonymousFixedExpenseAccrualSummary(mergedList);
+      this.writeStateToLocalStorage();
+      this.notify();
+    }
+    return { merged: changed, localUnsyncedChanges };
   }
 }

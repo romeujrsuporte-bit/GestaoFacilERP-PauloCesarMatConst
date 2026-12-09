@@ -1,6 +1,7 @@
 import {
   doc,
   getDoc,
+  setDoc,
   runTransaction,
   onSnapshot,
   Unsubscribe,
@@ -19,8 +20,14 @@ import {
   fetchFirestoreUserProfile,
 } from './firebase';
 import { Database, DatabaseState } from './db';
-import { UserPermissions, UserRole } from '../types';
+import {
+  FixedExpenseAccrualSummarySegment,
+  ManagerialFixedExpense,
+  UserPermissions,
+  UserRole,
+} from '../types';
 import { MonitoringClient } from './monitoringClient';
+import { buildAnonymousFixedExpenseAccrualSummary } from './managerialResultEngine';
 
 export type SyncOperationStatus = 'pending' | 'processing' | 'confirmed' | 'failed';
 export type SyncEntityType = 'order' | 'customer' | 'product' | 'stock' | 'financial' | 'general';
@@ -140,6 +147,7 @@ const VALID_ERP_SYNC_STATE_KEYS = new Set<keyof DatabaseState>([
   'supplierProductMappings',
   'salesReturns',
   'customerVouchers',
+  'userDashboardPreferences',
 ]);
 
 // Chaves graváveis em state para cada perfil RBAC (espelho estrito de firestore.rules).
@@ -183,6 +191,7 @@ const GERENTE_WRITABLE_KEYS = new Set<keyof DatabaseState>([
   'supplierProductMappings',
   'salesReturns',
   'customerVouchers',
+  'userDashboardPreferences',
 ]);
 
 const FINANCEIRO_WRITABLE_KEYS = new Set<keyof DatabaseState>([
@@ -206,6 +215,7 @@ const FINANCEIRO_WRITABLE_KEYS = new Set<keyof DatabaseState>([
   'auditLogs',
   'printerConfig',
   'hideOverdueAlert',
+  'userDashboardPreferences',
 ]);
 
 const BALCONISTA_WRITABLE_KEYS = new Set<keyof DatabaseState>([
@@ -221,6 +231,7 @@ const BALCONISTA_WRITABLE_KEYS = new Set<keyof DatabaseState>([
   'auditLogs',
   'printerConfig',
   'hideOverdueAlert',
+  'userDashboardPreferences',
 ]);
 
 const SUB_ITEM_TO_WRITABLE_STATE_KEYS: Record<string, (keyof DatabaseState)[]> = {
@@ -263,7 +274,7 @@ const SUB_ITEM_TO_WRITABLE_STATE_KEYS: Record<string, (keyof DatabaseState)[]> =
   financial_accounts: ['financialAccounts'],
   payment_terms: ['paymentTermsList'],
   excel_tools: ['products', 'components', 'customers', 'suppliers', 'stockBalances', 'stockMovements', 'orders'],
-  settings_preferences: ['hideOverdueAlert', 'stockControlConfig'],
+  settings_preferences: ['hideOverdueAlert', 'stockControlConfig', 'userDashboardPreferences'],
   settings_printer: ['printerConfig'],
   settings_labels: ['printerConfig'],
 };
@@ -278,7 +289,7 @@ const MENU_SECTION_TO_WRITABLE_STATE_KEYS: Record<string, (keyof DatabaseState)[
   precificacao: ['products', 'components'],
   financeiro: ['cashRegisters', 'accountsReceivable', 'accountsPayable', 'customerVouchers', 'chartOfAccounts', 'paymentMethods', 'financialAccounts', 'paymentTermsList'],
   importacao: ['products', 'components', 'customers', 'suppliers', 'stockBalances', 'stockMovements', 'orders'],
-  configuracoes: ['printerConfig', 'hideOverdueAlert', 'stockControlConfig'],
+  configuracoes: ['printerConfig', 'hideOverdueAlert', 'stockControlConfig', 'userDashboardPreferences'],
 };
 
 const VENDEDOR_EXTERNO_WRITABLE_KEYS = new Set<keyof DatabaseState>([
@@ -291,6 +302,7 @@ const VENDEDOR_EXTERNO_WRITABLE_KEYS = new Set<keyof DatabaseState>([
   'auditLogs',
   'printerConfig',
   'hideOverdueAlert',
+  'userDashboardPreferences',
 ]);
 
 export function getWritableKeysForRole(
@@ -820,6 +832,8 @@ export class FirebaseSyncService {
 
   private static listeners: Array<(status: FirebaseSyncStatus) => void> = [];
   private static snapshotUnsubscribe: Unsubscribe | null = null;
+  private static fixedExpensesUnsubscribe: Unsubscribe | null = null;
+  private static fixedExpenseSummaryUnsubscribe: Unsubscribe | null = null;
   private static persistUnsubscribe: (() => void) | null = null;
   private static authUnsubscribe: (() => void) | null = null;
   private static onlineListener: (() => void) | null = null;
@@ -839,6 +853,7 @@ export class FirebaseSyncService {
   private static lastRemoteStateSnapshot: Record<string, any> | null = null;
   private static lastRemoteUsersSnapshot: DatabaseState['users'] | null = null;
   private static lastRemoteRegisteredCompanyIds: Record<string, boolean> | null = null;
+  private static lastRemoteFixedExpensesSnapshot: ManagerialFixedExpense[] | null = null;
 
   // Controle de instância e versão para sincronização confiável entre dispositivos com o mesmo UID
   private static ownWrittenVersions = new Set<number>();
@@ -1408,6 +1423,25 @@ export class FirebaseSyncService {
       }
     }
 
+    // Despesas Fixas Gerenciais (exclusivo Administrador Geral — coleção dedicada /managerial_fixed_expenses)
+    if (isAdminSession && stateToInspect && typeof stateToInspect === 'object') {
+      const localFixed = Array.isArray(stateToInspect.fixedExpenses) ? stateToInspect.fixedExpenses : [];
+      const remoteFixed = this.lastRemoteFixedExpensesSnapshot;
+      if (remoteFixed !== null) {
+        try {
+          const localStr = JSON.stringify(sanitizeForFirestore(localFixed));
+          const remoteStr = JSON.stringify(sanitizeForFirestore(remoteFixed));
+          if (localStr !== remoteStr) {
+            unsyncedModules.push('fixedExpenses');
+          }
+        } catch {
+          // ignore
+        }
+      } else if (this.lastRemoteStateSnapshot && localFixed.length > 0) {
+        unsyncedModules.push('fixedExpenses');
+      }
+    }
+
     const hasRemoteSnapshot = Boolean(this.lastRemoteStateSnapshot);
     const hasUnsyncedLocalDiff = unsyncedModules.length > 0;
     const hasScheduledDebounce = Boolean(this.syncDebounceTimer || this.pendingSyncRequested);
@@ -1516,6 +1550,7 @@ export class FirebaseSyncService {
         this.lastRemoteStateSnapshot = null;
         this.lastRemoteUsersSnapshot = null;
         this.lastRemoteRegisteredCompanyIds = null;
+        this.lastRemoteFixedExpensesSnapshot = null;
         this.lastKnownRemoteVersion = null;
         this.lastAppliedSnapshotKey = null;
         const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -1809,6 +1844,76 @@ export class FirebaseSyncService {
         }
       }
     );
+
+    // Listener dedicado e exclusivo para Administrador Geral: /managerial_fixed_expenses/{companyId}
+    if (this.isCurrentSessionAdminQuick(Database.getState())) {
+      const fixedRef = doc(db, 'managerial_fixed_expenses', companyId);
+      this.fixedExpensesUnsubscribe = onSnapshot(
+        fixedRef,
+        (fixedSnap) => {
+          if (fixedSnap.metadata.hasPendingWrites) return;
+          if (!this.isCurrentSessionAdminQuick(Database.getState())) return;
+          if (!fixedSnap.exists()) {
+            this.lastRemoteFixedExpensesSnapshot = [];
+            return;
+          }
+          const data = fixedSnap.data() as Record<string, any>;
+          const remoteItems = Array.isArray(data?.items)
+            ? (data.items as ManagerialFixedExpense[])
+            : [];
+          this.lastRemoteFixedExpensesSnapshot = cloneValue(remoteItems);
+          try {
+            this.isRemoteApplying = true;
+            const rec = Database.reconcileFixedExpensesFromRemote(remoteItems);
+            if (rec.localUnsyncedChanges && auth.currentUser && !this.isQuotaPaused()) {
+              setTimeout(() => {
+                if (!this.isQuotaPaused()) {
+                  this.syncToFirebase().catch(console.warn);
+                }
+              }, 1200);
+            }
+          } catch (err) {
+            console.warn('Erro ao reconciliar despesas fixas gerenciais:', err);
+          } finally {
+            this.isRemoteApplying = false;
+          }
+        },
+        (err) => {
+          // Nunca interrompe a sincronização principal caso o documento ainda não exista ou perfil tenha mudado
+          console.warn('Listener de despesas fixas gerenciais indisponível:', err?.message || err);
+        }
+      );
+    } else if (Database.isEstimatedNetProfitAuthorizedForUser()) {
+      // Listener somente leitura no resumo agregado anônimo para não-admins autorizados pelo Admin Geral
+      const summaryRef = doc(db, 'managerial_fixed_expense_summaries', companyId);
+      this.fixedExpenseSummaryUnsubscribe = onSnapshot(
+        summaryRef,
+        (sumSnap) => {
+          if (!Database.isEstimatedNetProfitAuthorizedForUser()) {
+            Database.clearFixedExpenseSummaryCache();
+            return;
+          }
+          if (!sumSnap.exists()) return;
+          const data = sumSnap.data() as Record<string, any>;
+          const remoteSegments = Array.isArray(data?.segments)
+            ? (data.segments as FixedExpenseAccrualSummarySegment[])
+            : [];
+          try {
+            this.isRemoteApplying = true;
+            Database.reconcileFixedExpenseSummaryFromRemote(remoteSegments);
+          } catch (err) {
+            console.warn('Erro ao reconciliar resumo agregado de despesas fixas:', err);
+          } finally {
+            this.isRemoteApplying = false;
+          }
+        },
+        (err) => {
+          console.warn('Listener do resumo agregado de despesas fixas indisponível:', err?.message || err);
+        }
+      );
+    } else {
+      Database.clearFixedExpenseSummaryCache();
+    }
   }
 
   private static stopRealtimeSync() {
@@ -1816,6 +1921,106 @@ export class FirebaseSyncService {
       this.snapshotUnsubscribe();
       this.snapshotUnsubscribe = null;
     }
+    if (this.fixedExpensesUnsubscribe) {
+      this.fixedExpensesUnsubscribe();
+      this.fixedExpensesUnsubscribe = null;
+    }
+    if (this.fixedExpenseSummaryUnsubscribe) {
+      this.fixedExpenseSummaryUnsubscribe();
+      this.fixedExpenseSummaryUnsubscribe = null;
+    }
+  }
+
+  public static primeRemoteFixedExpensesSnapshot(items: ManagerialFixedExpense[] | null): void {
+    this.lastRemoteFixedExpensesSnapshot = items ? cloneValue(items) : null;
+  }
+
+  private static hasUnsyncedFixedExpenses(localItems: ManagerialFixedExpense[] | undefined): boolean {
+    const localList = Array.isArray(localItems) ? localItems : [];
+    const remoteList = this.lastRemoteFixedExpensesSnapshot;
+    if (remoteList === null) {
+      return localList.length > 0;
+    }
+    try {
+      return (
+        JSON.stringify(sanitizeForFirestore(localList)) !==
+        JSON.stringify(sanitizeForFirestore(remoteList))
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  private static async syncFixedExpensesToFirebase(
+    companyId: string,
+    updatedByUid: string,
+    localItems: ManagerialFixedExpense[] | undefined
+  ): Promise<boolean> {
+    const localList = Array.isArray(localItems) ? localItems : [];
+    const fixedRef = doc(db, 'managerial_fixed_expenses', companyId);
+
+    const mergedCommitted = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(fixedRef);
+      const remoteItems: ManagerialFixedExpense[] = snap.exists() && Array.isArray(snap.data()?.items)
+        ? (snap.data().items as ManagerialFixedExpense[])
+        : [];
+
+      const byId = new Map<string, ManagerialFixedExpense>();
+      for (const r of remoteItems) {
+        if (r && typeof r.id === 'string') byId.set(r.id, r);
+      }
+      for (const l of localList) {
+        if (!l || typeof l.id !== 'string') continue;
+        const prev = byId.get(l.id);
+        if (!prev || (l.updatedAt || '') >= (prev.updatedAt || '')) {
+          byId.set(l.id, l);
+        }
+      }
+
+      const mergedList = Array.from(byId.values()).sort((a, b) =>
+        (b.createdAt || '').localeCompare(a.createdAt || '')
+      );
+      const sanitizedMerged = sanitizeForFirestore(mergedList) as ManagerialFixedExpense[];
+      const sanitizedRemote = sanitizeForFirestore(remoteItems) as ManagerialFixedExpense[];
+
+      if (snap.exists() && JSON.stringify(sanitizedMerged) === JSON.stringify(sanitizedRemote)) {
+        return { wrote: false, items: sanitizedMerged };
+      }
+
+      const nowIso = new Date().toISOString();
+      const version = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+      tx.set(fixedRef, {
+        companyId,
+        updatedAt: nowIso,
+        updatedBy: updatedByUid,
+        version,
+        items: sanitizedMerged,
+      });
+      return { wrote: true, items: sanitizedMerged };
+    });
+
+    this.lastRemoteFixedExpensesSnapshot = cloneValue(mergedCommitted.items);
+    if (mergedCommitted.wrote) {
+      MonitoringClient.recordFirebaseOps({ reads: 1, writes: 1 });
+      // Atualiza também o resumo agregado anônimo para Dashboard de usuários autorizados (zero vazamento de itens)
+      try {
+        const summaryRef = doc(db, 'managerial_fixed_expense_summaries', companyId);
+        const anonymousSegments = sanitizeForFirestore(
+          buildAnonymousFixedExpenseAccrualSummary(mergedCommitted.items)
+        ) as FixedExpenseAccrualSummarySegment[];
+        await setDoc(summaryRef, {
+          companyId,
+          updatedAt: new Date().toISOString(),
+          updatedBy: updatedByUid,
+          version: Date.now() * 1000 + Math.floor(Math.random() * 1000),
+          segments: anonymousSegments,
+        });
+        MonitoringClient.recordFirebaseOps({ writes: 1 });
+      } catch (summaryErr) {
+        console.warn('Aviso ao sincronizar resumo agregado anônimo de despesas fixas:', summaryErr);
+      }
+    }
+    return true;
   }
 
   /**
@@ -2239,6 +2444,13 @@ export class FirebaseSyncService {
             maxStockMovements: remoteMovLen === 100 ? 100 : 150,
           });
           if (!quickCheck.hasWritableChanges) {
+            if (isCurrentAdmin && this.hasUnsyncedFixedExpenses(localSnapshotBeforeTx.fixedExpenses)) {
+              await this.syncFixedExpensesToFirebase(
+                companyId,
+                currentUser.uid,
+                localSnapshotBeforeTx.fixedExpenses
+              );
+            }
             this.markProcessingItemsConfirmed();
             this.status.status = 'connected';
             this.status.lastError = null;
@@ -2636,6 +2848,14 @@ export class FirebaseSyncService {
           }
         }
 
+        if (isCurrentAdmin && this.hasUnsyncedFixedExpenses(localSnapshotBeforeTx.fixedExpenses)) {
+          await this.syncFixedExpensesToFirebase(
+            companyId,
+            currentUser.uid,
+            localSnapshotBeforeTx.fixedExpenses
+          );
+        }
+
         this.markProcessingItemsConfirmed();
         this.retryAttemptCount = 0;
         this.status.status = 'connected';
@@ -2823,6 +3043,44 @@ export class FirebaseSyncService {
                 this.syncToFirebase(Database.getState(), shouldAdminOverwrite).catch(console.warn);
               }
             }, 1200);
+          }
+          if (isCurrentAdmin) {
+            try {
+              const fixedSnap = await getDoc(doc(db, 'managerial_fixed_expenses', targetCompId));
+              if (fixedSnap.exists()) {
+                const fData = fixedSnap.data() as Record<string, any>;
+                const remoteFixed = Array.isArray(fData?.items)
+                  ? (fData.items as ManagerialFixedExpense[])
+                  : [];
+                this.lastRemoteFixedExpensesSnapshot = cloneValue(remoteFixed);
+                this.isRemoteApplying = true;
+                Database.reconcileFixedExpensesFromRemote(remoteFixed);
+                this.isRemoteApplying = false;
+              } else {
+                this.lastRemoteFixedExpensesSnapshot = [];
+              }
+            } catch (fixedErr) {
+              console.warn('Aviso ao consultar despesas fixas gerenciais no Firestore:', fixedErr);
+            }
+          } else if (Database.isEstimatedNetProfitAuthorizedForUser()) {
+            try {
+              const summarySnap = await getDoc(
+                doc(db, 'managerial_fixed_expense_summaries', targetCompId)
+              );
+              if (summarySnap.exists()) {
+                const sData = summarySnap.data() as Record<string, any>;
+                const remoteSegments = Array.isArray(sData?.segments)
+                  ? (sData.segments as FixedExpenseAccrualSummarySegment[])
+                  : [];
+                this.isRemoteApplying = true;
+                Database.reconcileFixedExpenseSummaryFromRemote(remoteSegments);
+                this.isRemoteApplying = false;
+              }
+            } catch (sumErr) {
+              console.warn('Aviso ao consultar resumo agregado de despesas fixas:', sumErr);
+            }
+          } else {
+            Database.clearFixedExpenseSummaryCache();
           }
           return true;
         }

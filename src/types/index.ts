@@ -34,6 +34,14 @@ export interface UserPermissions {
   customerVouchersMigrated?: boolean; // Controle interno de migração para liberar Vale (Crédito de Cliente)
 }
 
+export interface UserInterfaceVisibility {
+  showDashboardButton?: boolean; // VISUALIZAR BOTÃO DASHBOARD
+  canViewEstimatedNetProfit?: boolean; // VISUALIZAR LUCRO LÍQUIDO ESTIMADO
+  resources?: Record<string, boolean>; // Estrutura extensível para futuros botões e recursos da interface
+  updatedAt?: string;
+  updatedByUserId?: string;
+}
+
 export interface User {
   id: string;
   name: string;
@@ -44,6 +52,7 @@ export interface User {
   defaultCompanyId?: string; // Empresa padrão (Matriz ou Filial) aberta automaticamente ao fazer login
   status: 'ativo' | 'inativo';
   permissions: UserPermissions;
+  interfaceVisibility?: UserInterfaceVisibility; // Controle administrativo de visibilidade de recursos da interface (exclusivo Admin Geral)
   email?: string;
   phone?: string;
   allowedCompanyIds?: string[]; // Legado: não utilizado no modelo multiempresa padronizado
@@ -1406,3 +1415,90 @@ export interface CustomerVoucher {
   createdAt: string;
   updatedAt: string;
 }
+
+// ==========================================
+// PREFERÊNCIAS INDIVIDUAIS DO DASHBOARD POR USUÁRIO
+// ==========================================
+
+export interface UserDashboardPreference {
+  userId?: string;
+  showEstimatedNetProfitOnDashboard?: boolean;
+  /** Campo legado mantido para retrocompatibilidade com preferências já salvas */
+  showEstimatedNetRevenueOnDashboard: boolean;
+  updatedAt: string;
+}
+
+export interface FixedExpenseAccrualSummarySegment {
+  companyId: string;
+  effectiveFrom: string; // YYYY-MM-DD
+  effectiveTo?: string; // YYYY-MM-DD (ausente = vigente em aberto)
+  monthlyEquivalentTotal: number; // Soma consolidada mensal equivalente sem expor itens individuais
+}
+
+export interface ManagerialFixedExpenseAccrualSummaryDoc {
+  companyId: string;
+  updatedAt: string;
+  updatedBy: string;
+  version: number;
+  segments: FixedExpenseAccrualSummarySegment[];
+}
+
+// ==========================================
+// RELATÓRIOS GERENCIAIS: DESPESAS FIXAS POR COMPETÊNCIA & LUCRO LÍQUIDO ESTIMADO
+// (CADASTRO EXCLUSIVAMENTE GERENCIAL — SEM IMPACTO EM CONTAS A PAGAR OU FLUXO DE CAIXA)
+// ==========================================
+
+export type FixedExpenseCategory =
+  | 'aluguel'
+  | 'agua'
+  | 'energia_eletrica'
+  | 'internet'
+  | 'telefone'
+  | 'salarios_encargos'
+  | 'contabilidade'
+  | 'sistemas_softwares'
+  | 'servicos_contratados'
+  | 'manutencao'
+  | 'seguros'
+  | 'outras_despesas_fixas';
+
+export type FixedExpensePeriodicity = 'mensal' | 'anual';
+
+export interface FixedExpenseValueHistoryEntry {
+  id: string;
+  amount: number; // Valor na periodicidade vigente (mensal ou anual)
+  periodicity: FixedExpensePeriodicity;
+  effectiveFrom: string; // YYYY-MM-DD (data inicial de vigência desta faixa)
+  effectiveTo?: string; // YYYY-MM-DD (opcional; preenchido automaticamente ao haver reajuste futuro)
+  note?: string;
+  notes?: string;
+  changedAt?: string;
+  changedByUserId?: string;
+  changedByUserName?: string;
+  createdAt?: string;
+  createdBy?: string;
+}
+
+export interface ManagerialFixedExpense {
+  id: string;
+  companyId: string; // Empresa vinculada (Matriz ou Filial)
+  description: string;
+  category: FixedExpenseCategory;
+  amount: number; // Valor vigente atual (referência rápida da faixa mais recente)
+  periodicity: FixedExpensePeriodicity;
+  startDate: string; // YYYY-MM-DD (data inicial de vigência)
+  endDate?: string; // YYYY-MM-DD (data final opcional)
+  status: 'ativo' | 'inativo';
+  inactiveFrom?: string; // YYYY-MM-DD (data a partir da qual deixa de ser apropriada quando inativada sem endDate)
+  notes?: string;
+  valueHistory: FixedExpenseValueHistoryEntry[];
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+  updatedBy?: string;
+  createdByUserId?: string;
+  createdByUserName?: string;
+  updatedByUserId?: string;
+  updatedByUserName?: string;
+}
+

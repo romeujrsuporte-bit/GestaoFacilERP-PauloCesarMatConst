@@ -48,6 +48,10 @@
           "type": "string",
           "description": "Telefone de contato do operador"
         },
+        "interfaceVisibility": {
+          "type": "object",
+          "description": "Controle administrativo de visibilidade da interface (showDashboardButton, canViewEstimatedNetProfit e mapa extensível resources; gravável exclusivamente pelo Administrador Geral)"
+        },
         "createdAt": {
           "type": "string",
           "description": "Data e hora de criação do perfil"
@@ -86,20 +90,84 @@
         },
         "state": {
           "type": "object",
-          "description": "Mapa com os dados completos das coleções do ERP da empresa"
+          "description": "Mapa com os dados completos das coleções operacionais do ERP da empresa (incluindo userDashboardPreferences por usuário)"
         }
       },
       "required": ["companyId", "updatedAt", "updatedBy", "state"]
+    },
+    "ManagerialFixedExpensesDoc": {
+      "title": "ManagerialFixedExpensesDoc",
+      "description": "Cadastro exclusivamente gerencial de despesas fixas por competência (acesso estritamente restrito ao Administrador Geral; não gera contas a pagar)",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "description": "Identificador da empresa raiz (ex: comp-matriz)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Timestamp ISO da última atualização"
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "UID do Administrador Geral responsável pela gravação"
+        },
+        "version": {
+          "type": "number",
+          "description": "Versão numérica monotônica da gravação"
+        },
+        "items": {
+          "type": "array",
+          "description": "Lista de despesas fixas gerenciais com histórico imutável de valores (valueHistory)"
+        }
+      },
+      "required": ["companyId", "updatedAt", "updatedBy", "items"]
+    },
+    "ManagerialFixedExpenseSummaryDoc": {
+      "title": "ManagerialFixedExpenseSummaryDoc",
+      "description": "Resumo agregado anônimo de apropriação de despesas fixas (sem itens individuais) para exibição do Lucro Líquido Estimado no Dashboard por usuários explicitamente autorizados pelo Administrador Geral",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "description": "Identificador da empresa raiz (ex: comp-matriz)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Timestamp ISO da última atualização"
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "UID do Administrador Geral responsável pela gravação"
+        },
+        "version": {
+          "type": "number",
+          "description": "Versão numérica monotônica"
+        },
+        "segments": {
+          "type": "array",
+          "description": "Lista compacta de segmentos agregados anônimos por empresa e intervalo de datas"
+        }
+      },
+      "required": ["companyId", "updatedAt", "updatedBy", "segments"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": "User",
-      "description": "Documentos individuais de perfil de usuário indexados pelo UID do Firebase Auth com papel RBAC"
+      "description": "Documentos individuais de perfil de usuário indexados pelo UID do Firebase Auth com papel RBAC e controle administrativo de visibilidade"
     },
     "/erp_sync/{companyId}": {
       "schema": "ErpSync",
       "description": "Documentos centrais de sincronização e persistência de dados em tempo real por empresa"
+    },
+    "/managerial_fixed_expenses/{companyId}": {
+      "schema": "ManagerialFixedExpensesDoc",
+      "description": "Coleção exclusiva de Administrador Geral para despesas fixas gerenciais por competência"
+    },
+    "/managerial_fixed_expense_summaries/{companyId}": {
+      "schema": "ManagerialFixedExpenseSummaryDoc",
+      "description": "Resumo agregado anônimo somente leitura para usuários explicitamente autorizados pelo Administrador Geral a visualizar o Lucro Líquido Estimado no Dashboard"
     }
   }
 }

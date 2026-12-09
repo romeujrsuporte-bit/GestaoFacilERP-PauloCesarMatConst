@@ -121,6 +121,22 @@ service cloud.firestore {
         ((key in existing().state) && (key in incoming().state) && incoming().state[key] == existing().state[key]);
     }
 
+    function isValidInterfaceVisibility(vis) {
+      return vis is map &&
+        vis.keys().hasOnly([
+          'showDashboardButton',
+          'canViewEstimatedNetProfit',
+          'resources',
+          'updatedAt',
+          'updatedByUserId'
+        ]) &&
+        (!('showDashboardButton' in vis) || vis.showDashboardButton is bool) &&
+        (!('canViewEstimatedNetProfit' in vis) || vis.canViewEstimatedNetProfit is bool) &&
+        (!('resources' in vis) || (vis.resources is map && vis.resources.size() <= 50)) &&
+        (!('updatedAt' in vis) || (vis.updatedAt is string && vis.updatedAt.size() <= 64)) &&
+        (!('updatedByUserId' in vis) || (vis.updatedByUserId is string && vis.updatedByUserId.size() <= 128));
+    }
+
     function isValidUser(data) {
       return data.keys().hasAll(['uid', 'name', 'role', 'companyId', 'status', 'createdAt']) &&
         data.keys().hasOnly([
@@ -133,6 +149,7 @@ service cloud.firestore {
           'companyId',
           'defaultCompanyId',
           'status',
+          'interfaceVisibility',
           'createdAt',
           'updatedAt',
           'phone'
@@ -146,6 +163,7 @@ service cloud.firestore {
         isValidCompanyId(data.companyId) &&
         (!('defaultCompanyId' in data) || isValidCompanyId(data.defaultCompanyId)) &&
         data.status in ['ativo', 'inativo'] &&
+        (!('interfaceVisibility' in data) || isValidInterfaceVisibility(data.interfaceVisibility)) &&
         data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 64));
@@ -211,7 +229,8 @@ service cloud.firestore {
           'nfeImportHistory',
           'supplierProductMappings',
           'salesReturns',
-          'customerVouchers'
+          'customerVouchers',
+          'userDashboardPreferences'
         ]) &&
         state.companies is list &&
         state.companies.size() >= 1 &&
@@ -230,7 +249,8 @@ service cloud.firestore {
         (!('printerConfig' in state) || state.printerConfig is map) &&
         (!('hideOverdueAlert' in state) || state.hideOverdueAlert is bool) &&
         (!('stockControlConfig' in state) || state.stockControlConfig is map) &&
-        (!('sidebarMenuConfig' in state) || state.sidebarMenuConfig is map);
+        (!('sidebarMenuConfig' in state) || state.sidebarMenuConfig is map) &&
+        (!('userDashboardPreferences' in state) || (state.userDashboardPreferences is map && state.userDashboardPreferences.size() <= 500));
     }
 
     function isValidErpSync(data) {
@@ -403,6 +423,78 @@ service cloud.firestore {
 
       // Exclusão do documento raiz da empresa: exclusiva do Administrador
       allow delete: if isAdmin() && isValidCompanyId(companyId);
+    }
+
+    // =========================================================================
+    // 4. Despesas Fixas Gerenciais (/managerial_fixed_expenses/{companyId})
+    //    Acesso ESTRITAMENTE EXCLUSIVO ao Administrador Geral (leitura e escrita).
+    //    Perfis Gerente, Financeiro, Balconista e Vendedor Externo são bloqueados
+    //    diretamente nas regras do banco de dados.
+    // =========================================================================
+    function isValidManagerialFixedExpensesDoc(data, companyId) {
+      return data.keys().hasAll(['companyId', 'updatedAt', 'updatedBy', 'items']) &&
+        data.keys().hasOnly(['companyId', 'updatedAt', 'updatedBy', 'version', 'items']) &&
+        isValidCompanyId(data.companyId) &&
+        data.companyId == companyId &&
+        data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64 &&
+        data.updatedBy is string && data.updatedBy == request.auth.uid &&
+        (!('version' in data) || data.version is number) &&
+        data.items is list && data.items.size() <= 1000;
+    }
+
+    match /managerial_fixed_expenses/{companyId} {
+      allow get: if isSignedIn() && isValidCompanyId(companyId) && isAdmin();
+      allow list: if isSignedIn() && isAdmin();
+      allow create, update: if isSignedIn() &&
+        isValidCompanyId(companyId) &&
+        isValidManagerialFixedExpensesDoc(incoming(), companyId) &&
+        isAdmin();
+      allow delete: if isSignedIn() && isValidCompanyId(companyId) && isAdmin();
+    }
+
+    // =========================================================================
+    // 5. Resumo Agregado Anônimo de Despesas Fixas (/managerial_fixed_expense_summaries/{companyId})
+    //    Contém exclusivamente faixas consolidadas anônimas (sem descrições, categorias
+    //    ou valores individuais). Escrita exclusiva do Administrador Geral; leitura
+    //    permitida ao Administrador Geral ou a operador ativo explicitamente autorizado
+    //    via /users/{uid}.interfaceVisibility.canViewEstimatedNetProfit == true.
+    // =========================================================================
+    function isAuthorizedForEstimatedNetProfitSummary() {
+      return isAdmin() || (
+        hasUserProfile() &&
+        isValidOperatorProfile(userProfile()) &&
+        'interfaceVisibility' in userProfile() &&
+        userProfile().interfaceVisibility is map &&
+        'canViewEstimatedNetProfit' in userProfile().interfaceVisibility &&
+        userProfile().interfaceVisibility.canViewEstimatedNetProfit == true
+      );
+    }
+
+    function isValidManagerialFixedExpenseSummaryDoc(data, companyId) {
+      return data.keys().hasAll(['companyId', 'updatedAt', 'updatedBy', 'segments']) &&
+        data.keys().hasOnly(['companyId', 'updatedAt', 'updatedBy', 'version', 'segments']) &&
+        isValidCompanyId(data.companyId) &&
+        data.companyId == companyId &&
+        data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64 &&
+        data.updatedBy is string && data.updatedBy == request.auth.uid &&
+        (!('version' in data) || data.version is number) &&
+        data.segments is list && data.segments.size() <= 1000 &&
+        (data.segments.size() == 0 || (
+          data.segments[0] is map &&
+          data.segments[0].keys().hasOnly(['companyId', 'effectiveFrom', 'effectiveTo', 'monthlyEquivalentTotal'])
+        ));
+    }
+
+    match /managerial_fixed_expense_summaries/{companyId} {
+      allow get: if isSignedIn() &&
+        isValidCompanyId(companyId) &&
+        isAuthorizedForEstimatedNetProfitSummary();
+      allow list: if isSignedIn() && isAdmin();
+      allow create, update: if isSignedIn() &&
+        isValidCompanyId(companyId) &&
+        isValidManagerialFixedExpenseSummaryDoc(incoming(), companyId) &&
+        isAdmin();
+      allow delete: if isSignedIn() && isValidCompanyId(companyId) && isAdmin();
     }
   }
 }

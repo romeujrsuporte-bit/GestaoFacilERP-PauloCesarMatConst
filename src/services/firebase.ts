@@ -209,6 +209,10 @@ export interface UserProfileDoc {
   defaultCompanyId?: string;
   status: 'ativo' | 'inativo';
   phone?: string;
+  interfaceVisibility?: {
+    showDashboardButton: boolean;
+    canViewEstimatedNetProfit: boolean;
+  };
   createdAt: string;
   updatedAt?: string;
 }
@@ -325,6 +329,14 @@ export function buildUserProfilePayload(
     : 'balconista';
   const safeStatus: 'ativo' | 'inativo' = user.status === 'inativo' ? 'inativo' : 'ativo';
 
+  const resolvedVis = Database.getUserInterfaceVisibility({
+    ...user,
+    role: safeRole,
+    status: safeStatus,
+    email: safeEmail,
+    login: safeLogin,
+  });
+
   const payload: UserProfileDoc = {
     uid: uid.trim(),
     erpUserId: (user.id || `usr-${uid.slice(0, 12)}`).trim().slice(0, 128),
@@ -335,6 +347,10 @@ export function buildUserProfilePayload(
     companyId: cleanDefaultCompanyId,
     defaultCompanyId: cleanDefaultCompanyId,
     status: safeStatus,
+    interfaceVisibility: {
+      showDashboardButton: Boolean(resolvedVis.showDashboardButton),
+      canViewEstimatedNetProfit: Boolean(resolvedVis.canViewEstimatedNetProfit),
+    },
     createdAt: existingCreatedAt && existingCreatedAt.trim().length > 0 ? existingCreatedAt.trim() : nowIso,
     updatedAt: nowIso,
   };
@@ -667,6 +683,14 @@ export function matchesExpectedUserProfile(
   const existingDefaultCompanyId = resolveUserDefaultCompanyId(existingData);
   const expectedDefaultCompanyId = resolveUserDefaultCompanyId(expected);
 
+  const visibilityMatches =
+    !expected.interfaceVisibility ||
+    (Boolean(existingData.interfaceVisibility?.showDashboardButton) ===
+      Boolean(expected.interfaceVisibility.showDashboardButton) &&
+      Boolean(existingData.interfaceVisibility?.canViewEstimatedNetProfit) ===
+        Boolean(expected.interfaceVisibility.canViewEstimatedNetProfit) &&
+      existingData.interfaceVisibility !== undefined);
+
   return (
     existingUid === expected.uid.trim() &&
     existingEmail.length > 0 &&
@@ -675,7 +699,8 @@ export function matchesExpectedUserProfile(
     existingData.role === expected.role &&
     existingCompanyId === expected.companyId.trim() &&
     existingDefaultCompanyId === expectedDefaultCompanyId &&
-    existingData.status === expected.status
+    existingData.status === expected.status &&
+    visibilityMatches
   );
 }
 

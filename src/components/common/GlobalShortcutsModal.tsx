@@ -189,8 +189,14 @@ export const GlobalShortcutsModal: React.FC<GlobalShortcutsModalProps> = ({
   if (!isOpen) return null;
 
   const isBalconista = Database.isBalconista();
+  const isDashboardEnabled = Database.isDashboardButtonEnabledForUser();
 
-  const adjustedShortcuts = SYSTEM_SHORTCUTS.map((item) => {
+  const adjustedShortcuts = SYSTEM_SHORTCUTS.filter((item) => {
+    if (item.id === 'f10-dashboard' && !isBalconista && !isDashboardEnabled) {
+      return false;
+    }
+    return true;
+  }).map((item) => {
     if (isBalconista && item.id === 'f10-dashboard') {
       return {
         ...item,

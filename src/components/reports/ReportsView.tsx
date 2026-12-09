@@ -22,6 +22,7 @@ import { formatCurrency, formatQuantity } from '../../services/pricingEngine';
 import { isBillableSaleOrder } from '../../utils/orderUtils';
 import { A4ReportsPreviewModal, A4ReportType } from './A4ReportsPreviewModal';
 import { BonificationsReportPanel } from './BonificationsReportPanel';
+import { ManagerialResultAnalysisView } from './ManagerialResultAnalysisView';
 
 export const ReportsView: React.FC = () => {
   const [dbState, setDbState] = useState(Database.getState());
@@ -32,8 +33,11 @@ export const ReportsView: React.FC = () => {
   }, []);
   const currentCompany = Database.getCurrentCompany();
   const canViewTotalRevenue = Database.canCurrentUserView('totalRevenue');
+  const isGeneralAdmin = Database.isGeneralAdminAuthorized();
 
-  const [reportTab, setReportTab] = useState<'vendas' | 'bonificacoes' | 'estoque' | 'financeiro' | 'producao'>('vendas');
+  const [reportTab, setReportTab] = useState<
+    'vendas' | 'bonificacoes' | 'estoque' | 'financeiro' | 'producao' | 'resultado_despesas_fixas'
+  >('vendas');
   const [selectedCompanyFilter, setSelectedCompanyFilter] = useState<string>(currentCompany.id);
   const [a4ReportModal, setA4ReportModal] = useState<A4ReportType | null>(null);
 
@@ -155,9 +159,21 @@ export const ReportsView: React.FC = () => {
             >
               Produção Realizada
             </button>
+            {isGeneralAdmin && (
+              <button
+                onClick={() => setReportTab('resultado_despesas_fixas')}
+                className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                  reportTab === 'resultado_despesas_fixas'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-indigo-700 hover:bg-indigo-50'
+                }`}
+              >
+                Resultado & Despesas Fixas
+              </button>
+            )}
           </div>
 
-          {reportTab !== 'bonificacoes' && (
+          {reportTab !== 'bonificacoes' && reportTab !== 'resultado_despesas_fixas' && (
             <button
               type="button"
               onClick={() => {
@@ -174,6 +190,11 @@ export const ReportsView: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* ABA ANÁLISE DE RESULTADO E DESPESAS FIXAS (EXCLUSIVO ADMINISTRADOR GERAL) */}
+      {reportTab === 'resultado_despesas_fixas' && isGeneralAdmin && (
+        <ManagerialResultAnalysisView embeddedCompanyFilter={selectedCompanyFilter} />
+      )}
 
       {/* ABA BONIFICAÇÕES */}
       {reportTab === 'bonificacoes' && (

@@ -54,6 +54,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const isExclusiveMasterAdmin = useExclusiveMasterAdmin();
+  const isGeneralAdmin = Database.isGeneralAdminAuthorized();
 
   const COMMANDS: CommandItem[] = [
     {
@@ -332,6 +333,25 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       icon: <BarChart3 size={16} className="text-indigo-600" />,
       keywords: ['relatorios', 'metricas', 'graficos', 'vendas'],
     },
+    ...(isGeneralAdmin
+      ? [
+          {
+            id: 'managerial-result-analysis',
+            title: 'Análise de Resultado e Despesas Fixas (Competência)',
+            category: 'Gerencial',
+            targetModule: 'managerial_result_analysis',
+            icon: <BarChart3 size={16} className="text-indigo-700" />,
+            keywords: [
+              'resultado operacional',
+              'despesas fixas',
+              'competencia',
+              'lucro estimado',
+              'margem operacional',
+              'gerencial',
+            ],
+          },
+        ]
+      : []),
     {
       id: 'settings',
       title: 'Configurações & Filiais',
@@ -391,8 +411,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       return false;
     }
 
-    // Regra: Balconista de PDV não possui acesso nem pesquisa para o Dashboard
-    if (Database.isBalconista() && cmd.targetModule === 'dashboard') {
+    // Controle administrativo de visibilidade: oculta atalho/pesquisa do Dashboard quando desabilitado
+    if (cmd.targetModule === 'dashboard' && !Database.isDashboardButtonEnabledForUser()) {
+      return false;
+    }
+
+    // Regra: Análise de Resultado e Despesas Fixas é estritamente exclusiva do Administrador Geral
+    if (!isGeneralAdmin && cmd.targetModule === 'managerial_result_analysis') {
       return false;
     }
 

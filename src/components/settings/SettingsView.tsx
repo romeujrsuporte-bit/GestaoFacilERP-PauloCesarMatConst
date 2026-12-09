@@ -514,6 +514,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
   const [userStatus, setUserStatus] = useState<'ativo' | 'inativo'>('ativo');
   const [userMaxDiscount, setUserMaxDiscount] = useState('10');
   const [userCanAlterPosUnitPrice, setUserCanAlterPosUnitPrice] = useState<boolean>(false);
+  const [userShowDashboardButton, setUserShowDashboardButton] = useState<boolean>(false);
+  const [userCanViewEstimatedNetProfit, setUserCanViewEstimatedNetProfit] = useState<boolean>(false);
   const [prefSaveMsg, setPrefSaveMsg] = useState<string | null>(null);
 
   // Diagnóstico e Reparo de Vínculos /users/{uid} no Firestore (Exclusivo Admin Master)
@@ -1157,6 +1159,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           }
         }
 
+        const isRestrictedOperator = effectiveRole === 'balconista' || effectiveRole === 'vendedor_externo';
+        const effectiveShowDashboard = isTargetProtectedAdmin
+          ? true
+          : isRestrictedOperator
+          ? false
+          : userShowDashboardButton;
+        const effectiveCanViewEstimatedNetProfit = isTargetProtectedAdmin
+          ? true
+          : userCanViewEstimatedNetProfit;
+
         const {
           password: _removedLegacyPass,
           allowedCompanyIds: _removedIndiscriminateCompanies,
@@ -1173,6 +1185,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           status: effectiveStatus,
           firebaseUid: knownExistingUid || existingWithoutPass.firebaseUid,
           updatedAt: nowIso,
+          interfaceVisibility: {
+            ...(targetExisting.interfaceVisibility || {}),
+            showDashboardButton: effectiveShowDashboard,
+            canViewEstimatedNetProfit: effectiveCanViewEstimatedNetProfit,
+            updatedAt: nowIso,
+            updatedByUserId: currentUser.id,
+          },
           permissions: Database.deriveOperationalCapabilitiesFromMenus(effectiveRole, {
             ...permissions,
             maxDiscountPercent: maxDisc,
@@ -1216,10 +1235,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           'ATUALIZAR_USUARIO',
           'CONFIGURACOES',
           editingUser.id,
-          `Usuário ${updatedObj.name} (${updatedObj.email}) atualizado com Empresa Padrão ${matchedCompany.tradeName || matchedCompany.name} (${effectiveCompanyId}) e sincronizado no Firebase.`,
+          `Usuário ${updatedObj.name} (${updatedObj.email}) atualizado com Empresa Padrão ${matchedCompany.tradeName || matchedCompany.name} (${effectiveCompanyId}), Botão Dashboard=${effectiveShowDashboard ? 'HABILITADO' : 'DESABILITADO'}, Lucro Líquido Estimado=${effectiveCanViewEstimatedNetProfit ? 'HABILITADO' : 'DESABILITADO'} e sincronizado no Firebase.`,
           true
         );
       } else {
+        const isRestrictedNewRole = userRole === 'balconista' || userRole === 'vendedor_externo';
         const newUser: User = {
           id: 'usr-' + Date.now(),
           name: cleanName,
@@ -1230,6 +1250,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           defaultCompanyId: effectiveCompanyId,
           status: 'ativo',
           updatedAt: nowIso,
+          interfaceVisibility: {
+            showDashboardButton: isRestrictedNewRole ? false : userShowDashboardButton,
+            canViewEstimatedNetProfit: userCanViewEstimatedNetProfit,
+            updatedAt: nowIso,
+            updatedByUserId: currentUser.id,
+          },
           permissions: {
             ...permissions,
             maxDiscountPercent: maxDisc,
@@ -1880,6 +1906,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                   setUserStatus('ativo');
                   setUserMaxDiscount('10');
                   setUserCanAlterPosUnitPrice(false);
+                  const initVis = Database.getDefaultInterfaceVisibilityForRole('balconista');
+                  setUserShowDashboardButton(initVis.showDashboardButton);
+                  setUserCanViewEstimatedNetProfit(initVis.canViewEstimatedNetProfit);
                   setUserModalError(null);
                   setPendingProvisionedContext(null);
                   setIsUserModalOpen(true);
@@ -2173,6 +2202,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                         setUserStatus(u.status || 'ativo');
                         setUserMaxDiscount(String(u.permissions.maxDiscountPercent));
                         setUserCanAlterPosUnitPrice(Boolean(u.permissions.canAlterPosUnitPrice));
+                        const resolvedVis = Database.getUserInterfaceVisibility(u);
+                        setUserShowDashboardButton(resolvedVis.showDashboardButton);
+                        setUserCanViewEstimatedNetProfit(resolvedVis.canViewEstimatedNetProfit);
                         setUserModalError(null);
                         setPendingProvisionedContext(null);
                         setIsUserModalOpen(true);
@@ -2905,6 +2937,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
           toast.success(msg, 'Preferências Atualizadas');
         };
 
+        const isEstimatedNetProfitAuthorized = Database.isEstimatedNetProfitAuthorizedForUser(currentUser);
+        const showEstimatedNetProfitPref = Database.getShowEstimatedNetProfitOnDashboard(currentUser);
+        const effectiveShowEstimatedNetProfit = Database.shouldShowEstimatedNetProfitOnDashboard(currentUser);
+
+        const handleSetShowEstimatedNetProfit = (nextShow: boolean) => {
+          if (!isEstimatedNetProfitAuthorized) return;
+          if (nextShow === showEstimatedNetProfitPref) return;
+          Database.setShowEstimatedNetProfitOnDashboard(nextShow, currentUser);
+          setDbState({ ...Database.getState() });
+          const msg = nextShow
+            ? 'Preferência salva: Lucro Líquido Estimado visível no Dashboard para seu usuário.'
+            : 'Preferência salva: Lucro Líquido Estimado oculto no Dashboard para seu usuário.';
+          setPrefSaveMsg(msg);
+          toast.success(msg, 'Preferência Individual Atualizada');
+        };
+
         return (
           <div className="space-y-4">
             <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-5">
@@ -2934,6 +2982,102 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                   </button>
                 </div>
               )}
+
+              {/* CARD: EXIBIR LUCRO LÍQUIDO ESTIMADO NO DASHBOARD (PREFERÊNCIA INDIVIDUAL POR USUÁRIO) */}
+              <div className="p-5 rounded-2xl border border-slate-200 bg-slate-50/70 transition-colors">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3.5">
+                    <div
+                      className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 border ${
+                        !isEstimatedNetProfitAuthorized
+                          ? 'bg-slate-100 text-slate-400 border-slate-200'
+                          : effectiveShowEstimatedNetProfit
+                          ? 'bg-blue-50 text-blue-700 border-blue-200'
+                          : 'bg-slate-100 text-slate-500 border-slate-200'
+                      }`}
+                    >
+                      {!isEstimatedNetProfitAuthorized ? (
+                        <Lock size={19} />
+                      ) : effectiveShowEstimatedNetProfit ? (
+                        <Eye size={20} />
+                      ) : (
+                        <EyeOff size={20} />
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                          Dashboard · Preferência Individual ({currentUser.name})
+                        </span>
+                      </div>
+                      <h4 className="text-sm sm:text-base font-extrabold text-slate-800">
+                        Exibir Lucro Líquido Estimado no Dashboard
+                      </h4>
+                      <p className="text-xs text-slate-600 max-w-2xl leading-relaxed">
+                        Controla exclusivamente a exibição da linha complementar <strong>Lucro Líquido Estimado</strong>{' '}
+                        dentro do indicador de Faturamento Bruto na Tela Inicial (considerando deduções, CMV, despesas variáveis
+                        e despesas fixas por competência). Salvo individualmente para o seu usuário — nunca oculta o Faturamento Bruto.
+                      </p>
+                      {!isEstimatedNetProfitAuthorized && (
+                        <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-1.5 inline-flex items-center gap-1.5">
+                          <Lock size={12} className="shrink-0" />
+                          <span>
+                            Visualização bloqueada pelo Administrador Geral (Controle de Visibilidade da Interface). A autorização administrativa sempre prevalece sobre a preferência pessoal.
+                          </span>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col items-start md:items-end gap-1.5 shrink-0">
+                    <div
+                      role="group"
+                      aria-label="Exibir Lucro Líquido Estimado no Dashboard"
+                      className={`inline-flex rounded-xl border border-slate-200 bg-white p-1 shadow-2xs ${
+                        !isEstimatedNetProfitAuthorized ? 'opacity-50 pointer-events-none' : ''
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        disabled={!isEstimatedNetProfitAuthorized}
+                        onClick={() => handleSetShowEstimatedNetProfit(true)}
+                        className={`flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                          effectiveShowEstimatedNetProfit
+                            ? 'bg-blue-600 text-white shadow-2xs'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Eye size={14} />
+                        <span>Exibir</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!isEstimatedNetProfitAuthorized}
+                        onClick={() => handleSetShowEstimatedNetProfit(false)}
+                        className={`flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                          !effectiveShowEstimatedNetProfit
+                            ? 'bg-slate-800 text-white shadow-2xs'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        <EyeOff size={14} />
+                        <span>Ocultar</span>
+                      </button>
+                    </div>
+                    <span className="text-[11px] text-slate-500">
+                      Status atual:{' '}
+                      <strong className="text-slate-700">
+                        {!isEstimatedNetProfitAuthorized
+                          ? 'Desabilitado pelo Administrador'
+                          : showEstimatedNetProfitPref
+                          ? 'Exibindo'
+                          : 'Oculto'}
+                      </strong>{' '}
+                      {isEstimatedNetProfitAuthorized ? '(padrão: Exibir)' : ''}
+                    </span>
+                  </div>
+                </div>
+              </div>
 
               {/* CARD: ALERTA DE INADIMPLÊNCIA NA TELA INICIAL */}
               <div
@@ -3532,7 +3676,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                     <select
                       disabled={isSavingUser || isTargetProtectedAdmin}
                       value={userRole}
-                      onChange={(e) => setUserRole(e.target.value as any)}
+                      onChange={(e) => {
+                        const nextRole = e.target.value as UserRole;
+                        setUserRole(nextRole);
+                        const defaults = Database.getDefaultInterfaceVisibilityForRole(nextRole);
+                        if (!editingUser || nextRole === 'balconista' || nextRole === 'vendedor_externo') {
+                          setUserShowDashboardButton(defaults.showDashboardButton);
+                        }
+                        if (!editingUser) {
+                          setUserCanViewEstimatedNetProfit(defaults.canViewEstimatedNetProfit);
+                        }
+                      }}
                       className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 font-semibold disabled:opacity-60"
                     >
                       <option value="admin">Administrador (Acesso Total)</option>
@@ -3613,6 +3767,113 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
                       {userCanAlterPosUnitPrice ? <Unlock size={12} /> : <Lock size={12} />}
                       <span>{userCanAlterPosUnitPrice ? 'Liberado' : 'Bloqueado'}</span>
                     </button>
+                  </div>
+                )}
+
+                {/* CONTROLE ADMINISTRATIVO DE VISIBILIDADE DA INTERFACE (EXCLUSIVO ADMIN GERAL) */}
+                {Database.isGeneralAdminAuthorized(currentUser) && (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-200/80">
+                      <div className="font-extrabold text-slate-800 flex items-center gap-1.5 text-[11.5px] uppercase tracking-wider">
+                        <Sliders size={13} className="text-indigo-600" />
+                        <span>Controle de Visibilidade da Interface</span>
+                      </div>
+                      <span className="text-[10px] font-semibold text-slate-500">
+                        Exclusivo Admin Geral
+                      </span>
+                    </div>
+
+                    {/* 1. VISUALIZAR BOTÃO DASHBOARD */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-800 text-xs">
+                          Visualizar Botão Dashboard
+                        </div>
+                        <p className="text-[10.5px] text-slate-500 leading-snug">
+                          {userRole === 'balconista' || userRole === 'vendedor_externo'
+                            ? 'Bloqueado por padrão para perfis de balcão e venda externa.'
+                            : 'Quando desabilitado, oculta o botão Dashboard nos menus/atalhos e bloqueia acesso direto.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={
+                          isTargetProtectedAdmin
+                            ? true
+                            : userRole === 'balconista' || userRole === 'vendedor_externo'
+                            ? false
+                            : userShowDashboardButton
+                        }
+                        disabled={
+                          isSavingUser ||
+                          isTargetProtectedAdmin ||
+                          userRole === 'balconista' ||
+                          userRole === 'vendedor_externo'
+                        }
+                        onClick={() => setUserShowDashboardButton((prev) => !prev)}
+                        className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-50 ${
+                          isTargetProtectedAdmin ||
+                          (userRole !== 'balconista' &&
+                            userRole !== 'vendedor_externo' &&
+                            userShowDashboardButton)
+                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-white hover:bg-slate-100 text-slate-600 border-slate-300'
+                        }`}
+                      >
+                        {isTargetProtectedAdmin ||
+                        (userRole !== 'balconista' &&
+                          userRole !== 'vendedor_externo' &&
+                          userShowDashboardButton) ? (
+                          <Eye size={12} />
+                        ) : (
+                          <EyeOff size={12} />
+                        )}
+                        <span>
+                          {isTargetProtectedAdmin ||
+                          (userRole !== 'balconista' &&
+                            userRole !== 'vendedor_externo' &&
+                            userShowDashboardButton)
+                            ? 'Habilitado'
+                            : 'Desabilitado'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {/* 2. VISUALIZAR LUCRO LÍQUIDO ESTIMADO */}
+                    <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-200/70">
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-800 text-xs">
+                          Visualizar Lucro Líquido Estimado
+                        </div>
+                        <p className="text-[10.5px] text-slate-500 leading-snug">
+                          Autoriza a visualização do Lucro Líquido Estimado no Dashboard (prevalece sobre a preferência pessoal; não libera Relatórios Gerenciais).
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isTargetProtectedAdmin ? true : userCanViewEstimatedNetProfit}
+                        disabled={isSavingUser || isTargetProtectedAdmin}
+                        onClick={() => setUserCanViewEstimatedNetProfit((prev) => !prev)}
+                        className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-50 ${
+                          isTargetProtectedAdmin || userCanViewEstimatedNetProfit
+                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-white hover:bg-slate-100 text-slate-600 border-slate-300'
+                        }`}
+                      >
+                        {isTargetProtectedAdmin || userCanViewEstimatedNetProfit ? (
+                          <Eye size={12} />
+                        ) : (
+                          <EyeOff size={12} />
+                        )}
+                        <span>
+                          {isTargetProtectedAdmin || userCanViewEstimatedNetProfit
+                            ? 'Habilitado'
+                            : 'Desabilitado'}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
