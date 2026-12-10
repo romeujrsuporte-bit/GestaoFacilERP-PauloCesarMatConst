@@ -17,6 +17,7 @@ import {
   Receipt,
   CheckCircle2,
   Layers,
+  AlertTriangle,
 } from 'lucide-react';
 import { Database } from '../../services/db';
 import { auth, getCachedFirestoreUserProfile } from '../../services/firebase';
@@ -32,6 +33,7 @@ import {
   ManagerialPeriodMode,
   calculateManagerialOperatingResult,
   calculateManagerialOperatingResultWithComparison,
+  getDaysInMonth,
   getFixedExpenseCategoryLabel,
   getMonthlyEquivalentAmount,
   resolveManagerialPeriodRange,
@@ -67,6 +69,14 @@ function formatTodayLocalIso(): string {
   const m = String(now.getMonth() + 1).padStart(2, '0');
   const d = String(now.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+function getFirstDayOfMonthIso(monthOrDateIso?: string): string {
+  const clean = (monthOrDateIso || '').trim();
+  if (/^\d{4}-\d{2}/.test(clean)) {
+    return `${clean.slice(0, 7)}-01`;
+  }
+  return `${formatTodayLocalIso().slice(0, 7)}-01`;
 }
 
 interface ExpenseFormState {
@@ -137,7 +147,7 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
     category: 'aluguel',
     amount: '',
     periodicity: 'mensal',
-    startDate: todayIso,
+    startDate: getFirstDayOfMonthIso(todayIso),
     endDate: '',
     companyId: currentCompany?.id || 'comp-matriz',
     status: 'ativo',
@@ -276,7 +286,7 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
       category: 'aluguel',
       amount: '',
       periodicity: 'mensal',
-      startDate: todayIso,
+      startDate: getFirstDayOfMonthIso(referenceMonth || todayIso),
       endDate: '',
       companyId: selectedCompanyId === 'todas' ? currentCompany?.id || companies[0]?.id || 'comp-matriz' : selectedCompanyId,
       status: 'ativo',
@@ -392,6 +402,51 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
   const current = comparison?.current;
   const previous = comparison?.previous;
   const deltas = comparison?.comparison;
+
+  const expenseById = new Map<string, ManagerialFixedExpense>();
+  fixedExpenses.forEach((exp) => expenseById.set(exp.id, exp));
+
+  const midPeriodActiveExpenses =
+    current && current.range.daysCount > 1
+      ? fixedExpenses.filter(
+          (exp) =>
+            exp.status === 'ativo' &&
+            exp.startDate > current.range.startDate &&
+            exp.startDate <= current.range.endDate
+        )
+      : [];
+
+  const accruedExpensesList = current
+    ? current.byExpense.filter((e) => e.accruedAmount > 0)
+    : [];
+
+  const activeDailyRateTotal = accruedExpensesList.reduce(
+    (sum, item) =>
+      sum + (item.activeDaysInPeriod > 0 ? item.accruedAmount / item.activeDaysInPeriod : 0),
+    0
+  );
+
+  const handleAlignMidPeriodStartDates = () => {
+    if (!current || midPeriodActiveExpenses.length === 0) return;
+    try {
+      let updatedCount = 0;
+      midPeriodActiveExpenses.forEach((exp) => {
+        Database.updateFixedExpense(exp.id, {
+          startDate: current.range.startDate,
+        });
+        updatedCount += 1;
+      });
+      toast.success(
+        `${updatedCount} despesa${updatedCount === 1 ? '' : 's'} ajustada${
+          updatedCount === 1 ? '' : 's'
+        } para iniciar em ${formatDateBr(current.range.startDate)} (${
+          current.range.daysCount
+        } ${current.range.daysCount === 1 ? 'dia acumulado' : 'dias acumulados'}).`
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao ajustar a data de início das despesas fixas.');
+    }
+  };
 
   const activeMonthlyEquivalentTotal = useMemo(() => {
     return fixedExpenses
@@ -597,10 +652,24 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
               <div className="text-xl font-black text-slate-900 font-mono tabular-nums mt-1.5">
                 {formatCurrency(current.accruedFixedExpenses)}
               </div>
+              {accruedExpensesList.length > 0 && (
+                <div className="text-[10.5px] font-mono tabular-nums text-slate-500 mt-0.5">
+                  {midPeriodActiveExpenses.length > 0 ? (
+                    <span className="text-amber-700 font-semibold">
+                      {formatCurrency(activeDailyRateTotal)}/dia · vigência parcial no período
+                    </span>
+                  ) : (
+                    <span>
+                      {formatCurrency(current.fixedExpensesDailyAverage)}/dia ×{' '}
+                      {current.range.daysCount} {current.range.daysCount === 1 ? 'dia' : 'dias'}
+                    </span>
+                  )}
+                </div>
+              )}
               <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-[11px]">
                 <span className="text-slate-500">
-                  {current.byExpense.filter((e) => e.accruedAmount > 0).length} despesa
-                  {current.byExpense.filter((e) => e.accruedAmount > 0).length === 1 ? '' : 's'} no período
+                  {accruedExpensesList.length} despesa
+                  {accruedExpensesList.length === 1 ? '' : 's'} no período
                 </span>
                 <span className="font-semibold font-mono tabular-nums text-slate-600">
                   {formatSignedCurrency(deltas.accruedFixedExpenses.diffValue)}
@@ -653,6 +722,38 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
               </div>
             </div>
           </div>
+
+          {/* Alerta orientativo quando houver despesas com Data de Início no meio do período */}
+          {midPeriodActiveExpenses.length > 0 && (
+            <div className="bg-amber-50/90 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+              <div className="flex items-start gap-2.5 text-amber-900">
+                <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <strong className="font-extrabold">
+                    {midPeriodActiveExpenses.length}{' '}
+                    {midPeriodActiveExpenses.length === 1
+                      ? 'despesa fixa ativa possui Data de Início'
+                      : 'despesas fixas ativas possuem Data de Início'}{' '}
+                    posterior a {formatDateBr(current.range.startDate)}
+                  </strong>
+                  <p className="text-[11px] text-amber-800 mt-0.5 leading-relaxed">
+                    A apropriação por competência contabiliza apenas os dias a partir da Data de Início cadastrada (por isso o total acumulado considera menos do que os{' '}
+                    <strong>{current.range.daysCount} dias</strong> do período). Se essas despesas são válidas desde o início do mês, ajuste a Data de Início para{' '}
+                    <strong>{formatDateBr(current.range.startDate)}</strong>.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleAlignMidPeriodStartDates}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Ajustar início para {formatDateBr(current.range.startDate)} ({current.range.daysCount} dias)
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Demonstrativo Estruturado (Cascata do Lucro Líquido Estimado) */}
           <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
@@ -761,6 +862,18 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
                     },
                     {
                       label: '(-) Despesas Fixas Apropriadas por Competência',
+                      sublabel:
+                        current.accruedFixedExpenses > 0
+                          ? midPeriodActiveExpenses.length > 0
+                            ? `${current.range.daysCount} ${
+                                current.range.daysCount === 1 ? 'dia' : 'dias'
+                              } no período · inclui despesa(s) iniciada(s) após ${formatDateBr(
+                                current.range.startDate
+                              )}`
+                            : `${formatCurrency(current.fixedExpensesDailyAverage)}/dia × ${
+                                current.range.daysCount
+                              } ${current.range.daysCount === 1 ? 'dia' : 'dias'} no período`
+                          : undefined,
                       curr: -current.accruedFixedExpenses,
                       prev: -previous.accruedFixedExpenses,
                       diffValue: deltas.accruedFixedExpenses.diffValue,
@@ -768,7 +881,16 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
                       isSubtotal: false,
                       isDeduction: true,
                     },
-                  ].map((row) => {
+                  ].map((row: {
+                    label: string;
+                    sublabel?: string;
+                    curr: number;
+                    prev: number;
+                    diffValue: number;
+                    diffPercent: number | null;
+                    isSubtotal: boolean;
+                    isDeduction: boolean;
+                  }) => {
                     const pctOfNet =
                       current.netRevenue > 0 ? (Math.abs(row.curr) / current.netRevenue) * 100 : 0;
                     return (
@@ -785,7 +907,12 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
                               : 'text-slate-800 font-semibold'
                           }`}
                         >
-                          {row.label}
+                          <div>{row.label}</div>
+                          {row.sublabel && (
+                            <div className="text-[10.5px] font-mono tabular-nums text-slate-400 font-normal mt-0.5">
+                              {row.sublabel}
+                            </div>
+                          )}
                         </td>
                         <td
                           className={`py-2.5 px-4 text-right font-mono tabular-nums ${
@@ -961,39 +1088,76 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
                       <tr className="bg-slate-50 border-b border-slate-200 text-[10.5px] uppercase text-slate-500">
                         <th className="text-left font-bold py-2 px-4">Despesa / Unidade</th>
                         <th className="text-right font-bold py-2 px-3">Dias</th>
-                        <th className="text-right font-bold py-2 px-3">Média/Dia</th>
+                        <th className="text-right font-bold py-2 px-3">Valor/Dia</th>
                         <th className="text-right font-bold py-2 px-4">Apropriado</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {current.byExpense
-                        .filter((item) => item.accruedAmount > 0)
-                        .map((item) => {
-                          const averageDailyRate =
-                            item.activeDaysInPeriod > 0
-                              ? item.accruedAmount / item.activeDaysInPeriod
-                              : 0;
-                          return (
-                            <tr key={item.expenseId} className="hover:bg-slate-50/50">
-                              <td className="py-2.5 px-4">
-                                <div className="font-semibold text-slate-800">{item.description}</div>
-                                <div className="text-[10.5px] text-slate-500">
-                                  {item.categoryLabel} · {companyNameById.get(item.companyId) || item.companyId}
-                                </div>
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
-                                {item.activeDaysInPeriod}
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
-                                {formatCurrency(averageDailyRate)}
-                              </td>
-                              <td className="py-2.5 px-4 text-right font-mono font-bold tabular-nums text-slate-900">
-                                {formatCurrency(item.accruedAmount)}
-                              </td>
-                            </tr>
-                          );
-                        })}
+                      {accruedExpensesList.map((item) => {
+                        const averageDailyRate =
+                          item.activeDaysInPeriod > 0
+                            ? item.accruedAmount / item.activeDaysInPeriod
+                            : 0;
+                        const sourceExpense = expenseById.get(item.expenseId);
+                        const isPartialInPeriod =
+                          item.activeDaysInPeriod < current.range.daysCount;
+                        return (
+                          <tr key={item.expenseId} className="hover:bg-slate-50/50">
+                            <td className="py-2.5 px-4">
+                              <div className="font-semibold text-slate-800">{item.description}</div>
+                              <div className="text-[10.5px] text-slate-500">
+                                {item.categoryLabel} · {companyNameById.get(item.companyId) || item.companyId}
+                                {isPartialInPeriod && sourceExpense && (
+                                  <span className="text-amber-700 font-semibold">
+                                    {' '}
+                                    · início {formatDateBr(sourceExpense.startDate)}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td
+                              className={`py-2.5 px-3 text-right font-mono tabular-nums ${
+                                isPartialInPeriod
+                                  ? 'text-amber-700 font-bold'
+                                  : 'text-slate-600'
+                              }`}
+                              title={
+                                isPartialInPeriod && sourceExpense
+                                  ? `Vigência a partir de ${formatDateBr(sourceExpense.startDate)} (${item.activeDaysInPeriod} de ${current.range.daysCount} dias do período)`
+                                  : `${item.activeDaysInPeriod} dias apropriados no período`
+                              }
+                            >
+                              {isPartialInPeriod
+                                ? `${item.activeDaysInPeriod}/${current.range.daysCount}`
+                                : item.activeDaysInPeriod}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
+                              {formatCurrency(averageDailyRate)}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono font-bold tabular-nums text-slate-900">
+                              {formatCurrency(item.accruedAmount)}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
+                    <tfoot>
+                      <tr className="bg-slate-50/80 border-t border-slate-200 font-bold text-slate-800">
+                        <td className="py-2.5 px-4">
+                          Total Apropriado ({current.range.daysCount}{' '}
+                          {current.range.daysCount === 1 ? 'dia' : 'dias'})
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
+                          {current.range.daysCount}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                          {formatCurrency(activeDailyRateTotal)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono font-black tabular-nums text-slate-900">
+                          {formatCurrency(current.accruedFixedExpenses)}
+                        </td>
+                      </tr>
+                    </tfoot>
                   </table>
                 </div>
               )}
@@ -1437,6 +1601,9 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
                     onChange={(e) => setFormState((s) => ({ ...s, startDate: e.target.value }))}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-hidden focus:border-indigo-500"
                   />
+                  <p className="text-[10.5px] text-slate-500 mt-1 leading-snug">
+                    A apropriação diária inicia nesta data (padrão: 1º dia do mês para acumular todos os dias decorridos).
+                  </p>
                 </div>
 
                 <div>
@@ -1448,6 +1615,21 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
                     onChange={(e) => setFormState((s) => ({ ...s, endDate: e.target.value }))}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-hidden focus:border-indigo-500"
                   />
+                  {Number.isFinite(parsedFormAmount) && parsedFormAmount > 0 && formState.startDate.length >= 7 && (() => {
+                    const [yStr, mStr] = formState.startDate.split('-');
+                    const y = Number(yStr);
+                    const m = Number(mStr);
+                    if (!y || !m) return null;
+                    const days = getDaysInMonth(y, m);
+                    const monthlyEq = getMonthlyEquivalentAmount(parsedFormAmount, formState.periodicity);
+                    const daily = monthlyEq / days;
+                    return (
+                      <p className="text-[10.5px] text-indigo-700 font-mono tabular-nums mt-1">
+                        Rateio em {String(m).padStart(2, '0')}/{y} ({days} dias):{' '}
+                        <strong>{formatCurrency(daily)}/dia</strong>
+                      </p>
+                    );
+                  })()}
                 </div>
               </div>
 

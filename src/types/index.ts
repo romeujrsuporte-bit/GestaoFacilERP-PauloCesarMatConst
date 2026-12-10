@@ -728,6 +728,61 @@ export interface TransferOrder {
   status: 'concluida' | 'cancelada';
 }
 
+export type InventoryScanStatus =
+  | 'em_andamento'
+  | 'aguardando_confirmacao'
+  | 'aplicado'
+  | 'cancelado';
+
+export type InventoryScanAdjustmentMode =
+  | 'substituir'
+  | 'adicionar'
+  | 'diminuir';
+
+export type InventoryScanDuplicateAction =
+  | 'somar'
+  | 'substituir'
+  | 'diminuir';
+
+export type InventoryScanConflictResolution =
+  | 'preservar_movimentacoes'
+  | 'forcar_contagem'
+  | 'aplicar_delta_sobre_atual';
+
+export interface InventoryCountItem {
+  productId: string;
+  productCode: string;
+  description: string;
+  systemQuantity: number;
+  countedQuantity: number;
+  difference: number;
+  reason?: string;
+  // Campos opcionais do Inventário Scan (100% retrocompatíveis com registros legados)
+  barcode?: string;
+  unit?: string;
+  adjustmentMode?: InventoryScanAdjustmentMode;
+  baselineStock?: number;
+  baselineCapturedAt?: string;
+  baselineBalanceUpdatedAt?: string;
+  expectedStockAfter?: number;
+  appliedPreviousStock?: number;
+  appliedResultingStock?: number;
+  appliedDelta?: number;
+  appliedMovementId?: string;
+  conflictResolution?: InventoryScanConflictResolution;
+  conflictResolvedAt?: string;
+  conflictResolvedForLiveStock?: number;
+  conflictResolvedForBalanceUpdatedAt?: string;
+  conflictResolvedMovementCount?: number;
+  conflictResolvedLatestMovementDate?: string;
+  scanCount?: number;
+  firstScannedAt?: string;
+  lastScannedAt?: string;
+  isMasterPack?: boolean;
+  masterPackUnits?: number;
+  masterPackAssociatedProductId?: string;
+}
+
 export interface InventoryCount {
   id: string;
   companyId: string;
@@ -737,16 +792,23 @@ export interface InventoryCount {
   userId: string;
   userName: string;
   status: 'rascunho' | 'concluido';
-  items: {
-    productId: string;
-    productCode: string;
-    description: string;
-    systemQuantity: number;
-    countedQuantity: number;
-    difference: number;
-    reason?: string;
-  }[];
+  items: InventoryCountItem[];
   notes?: string;
+  // Metadados opcionais do Inventário Scan (100% retrocompatíveis com registros legados)
+  origin?: 'estoque_manual' | 'inventario_scan';
+  code?: string;
+  title?: string;
+  scanStatus?: InventoryScanStatus;
+  openedAt?: string;
+  updatedAt?: string;
+  appliedAt?: string;
+  appliedByUserId?: string;
+  appliedByUserName?: string;
+  cancelledAt?: string;
+  cancelledByUserId?: string;
+  cancelledByUserName?: string;
+  cancelReason?: string;
+  applicationLockId?: string;
 }
 
 export interface AuditLog {

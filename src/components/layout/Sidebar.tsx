@@ -113,6 +113,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     precificacao: false,
     financeiro: false,
     relatorios: false,
+    modulos_adicionais: false,
     importacao: false,
     configuracoes: false,
   });
@@ -155,7 +156,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       defaultModule: 'products',
       subItems: [
         { id: 'products', label: 'Produtos & Insumos', shortcut: 'F4' },
-        { id: 'gestao_facil_scan', label: 'Gestão Fácil Scan', icon: <ScanBarcode size={12} /> },
         { id: 'customers', label: 'Clientes', shortcut: 'F8' },
         { id: 'suppliers', label: 'Fornecedores' },
         { id: 'stock_locations', label: 'Locais de Estoque' },
@@ -256,6 +256,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ],
     },
     {
+      id: 'modulos_adicionais',
+      label: 'Módulos Adicionais',
+      icon: <Layers size={18} />,
+      defaultModule: 'gestao_facil_scan',
+      subItems: [
+        { id: 'gestao_facil_scan', label: 'Gestão Fácil Scan', icon: <ScanBarcode size={12} /> },
+        { id: 'settings_labels', label: 'Etiquetas de Produtos', icon: <Tag size={12} /> },
+        { id: 'inventario_scan', label: 'Inventário Scan', icon: <ClipboardCheck size={12} /> },
+      ],
+    },
+    {
       id: 'importacao',
       label: 'Importação/Exportação',
       icon: <FileSpreadsheet size={18} />,
@@ -274,7 +285,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'settings_menus', label: 'Menus do Sistema' },
         { id: 'settings_preferences', label: 'Preferências & Alertas' },
         { id: 'settings_printer', label: 'Configuração de Impressão' },
-        { id: 'settings_labels', label: 'Etiquetas de Produtos', icon: <Tag size={12} /> },
         { id: 'settings_cleanup', label: 'Limpeza de Dados' },
         ...(isPlatformOwner
           ? [
@@ -345,7 +355,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             return false;
           }
           // Permissão granular do submenu definida pelo admin para este usuário
-          const permSubId = sub.id === 'settings_labels' ? 'settings_printer' : sub.id;
+          const permSubId =
+            sub.id === 'settings_labels'
+              ? 'settings_printer'
+              : sub.id === 'inventario_scan'
+              ? 'gestao_facil_scan'
+              : sub.id;
           if (!isAdmin && !Database.isSubItemAllowedForCurrentUser(permSubId)) {
             return false;
           }

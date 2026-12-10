@@ -10,6 +10,7 @@ import { SalesReportsView } from './components/orders/SalesReportsView';
 import { SalesReturnsView } from './components/sales/SalesReturnsView';
 import { ProductsView } from './components/products/ProductsView';
 import { GestaoFacilScanView } from './components/scan/GestaoFacilScanView';
+import { InventoryScanView } from './components/scan/InventoryScanView';
 import { CrmView } from './components/crm/CrmView';
 import { StockLocationsView } from './components/stock/StockLocationsView';
 import { ProductionView } from './components/production/ProductionView';
@@ -21,6 +22,7 @@ import { ReportsView } from './components/reports/ReportsView';
 import { ManagerialResultAnalysisView } from './components/reports/ManagerialResultAnalysisView';
 import { ExpeditionView } from './components/expedition/ExpeditionView';
 import { SettingsView } from './components/settings/SettingsView';
+import { ProductLabelsView } from './components/settings/ProductLabelsView';
 import { GlobalShortcutsModal } from './components/common/GlobalShortcutsModal';
 import { CommandPaletteModal } from './components/common/CommandPaletteModal';
 import { LeavePosWarningModal, LeaveWarningMode } from './components/common/LeavePosWarningModal';
@@ -894,6 +896,8 @@ export default function App() {
           ? 'orders_history'
           : currentModule === 'settings_labels'
           ? 'settings_printer'
+          : currentModule === 'inventario_scan'
+          ? 'gestao_facil_scan'
           : currentModule;
       const isAllowedSub = Database.isSubItemAllowedForCurrentUser(permModule);
       const isAllowedSec = Database.isMenuSectionAllowedForCurrentUser(permModule);
@@ -996,6 +1000,8 @@ export default function App() {
         return <ProductsView />;
       case 'gestao_facil_scan':
         return <GestaoFacilScanView />;
+      case 'inventario_scan':
+        return <InventoryScanView />;
       case 'customers':
         return <CrmView initialSubTab="clientes" />;
       case 'suppliers':
@@ -1089,7 +1095,7 @@ export default function App() {
       case 'settings_printer':
         return <SettingsView initialTab="impressora" />;
       case 'settings_labels':
-        return <SettingsView initialTab="etiquetas" />;
+        return <ProductLabelsView />;
       case 'settings_preferences':
         return <SettingsView initialTab="preferencias" />;
       case 'settings_cleanup':

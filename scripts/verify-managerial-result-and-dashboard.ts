@@ -1510,7 +1510,117 @@ async function main() {
     assert.ok(bpText.includes('"interfaceVisibility"'));
   });
 
-  console.log('\n🎉 Todos os 19 blocos de teste (Lucro Líquido Estimado, Independência de Contas a Pagar, Visibilidade Administrativa, Sync, Backup e Regras) passaram com sucesso!');
+  // 20. Regressão pontual: Dezembro/2026 (31 dias, 10 dias decorridos) acumula 10 dias (R$ 525,81) e padrão de início é 1º dia do mês
+  await runTest('20. Dezembro/2026 acumula 10 dias decorridos (~R$ 525,81), ajuste de início sincroniza histórico/resumo e UI usa 1º dia do mês', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+
+    // Cenário real: total mensal R$ 1.630,00 em Dez/2026 (31 dias -> diária R$ 52,580645...)
+    // 1) Despesa cadastrada inicialmente em 10/12/2026 (comportamento antigo) apropria apenas 1 dia (R$ 52,58)
+    const exp = Database.createFixedExpense(
+      {
+        description: 'Despesas Fixas Mensais',
+        category: 'aluguel',
+        amount: 1630,
+        periodicity: 'mensal',
+        startDate: '2026-12-10',
+        companyId: 'comp-matriz',
+      },
+      admin
+    );
+
+    const dec10Range = resolveManagerialPeriodRange({
+      mode: 'mes',
+      dateIso: '2026-12-10',
+      month: 12,
+      year: 2026,
+      todayIso: '2026-12-10',
+    });
+    assert.equal(dec10Range.startDate, '2026-12-01');
+    assert.equal(dec10Range.endDate, '2026-12-10');
+    assert.equal(dec10Range.daysCount, 10);
+    assert.equal(dec10Range.isPartialCurrentMonth, true);
+
+    const beforeAlign = calculateManagerialOperatingResult({
+      range: dec10Range,
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: Database.getFixedExpenses(undefined, admin),
+    });
+    approxEqual(beforeAlign.accruedFixedExpenses, 1630 / 31, 1e-6, 'Com início em 10/12, apropria apenas 1 dia');
+    assert.equal(beforeAlign.byExpense[0].activeDaysInPeriod, 1);
+
+    // 2) Simula reajuste futuro (cria 2ª entrada de histórico) e depois recua startDate para 01/12/2026
+    Database.updateFixedExpense(
+      exp.id,
+      { amount: 1700, valueChangeEffectiveFrom: '2026-12-15', valueChangeNote: 'Reajuste futuro' },
+      admin
+    );
+    Database.updateFixedExpense(exp.id, { startDate: '2026-12-01' }, admin);
+
+    const alignedExpenses = Database.getFixedExpenses(undefined, admin);
+    assert.equal(alignedExpenses[0].startDate, '2026-12-01');
+    assert.equal(alignedExpenses[0].valueHistory[0].effectiveFrom, '2026-12-01');
+    assert.equal(alignedExpenses[0].valueHistory[1].effectiveFrom, '2026-12-15');
+
+    const afterAlign = calculateManagerialOperatingResult({
+      range: dec10Range,
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: alignedExpenses,
+    });
+    approxEqual(
+      afterAlign.accruedFixedExpenses,
+      (1630 / 31) * 10,
+      1e-6,
+      'Com início em 01/12/2026, deve acumular exatamente os 10 dias decorridos (~R$ 525,81)'
+    );
+    assert.equal(Number(afterAlign.accruedFixedExpenses.toFixed(2)), 525.81);
+    assert.equal(afterAlign.byExpense[0].activeDaysInPeriod, 10);
+    approxEqual(afterAlign.fixedExpensesDailyAverage, 1630 / 31, 1e-6);
+
+    // 3) Resumo anônimo usado no Dashboard deve acompanhar exatamente o mesmo valor acumulado (R$ 525,81)
+    const summarySegments = Database.getState().fixedExpenseAccrualSummary || [];
+    const fromSummary = calculateManagerialOperatingResult({
+      range: dec10Range,
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: [],
+      fixedExpenseSummarySegments: summarySegments,
+    });
+    approxEqual(fromSummary.accruedFixedExpenses, afterAlign.accruedFixedExpenses, 1e-6);
+
+    // 4) UI de Análise de Resultado deve padronizar startDate no 1º dia do mês e oferecer ajuste de despesas com início parcial
+    const viewSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/reports/ManagerialResultAnalysisView.tsx'),
+      'utf-8'
+    );
+    assert.ok(viewSrc.includes('function getFirstDayOfMonthIso'), 'Helper getFirstDayOfMonthIso deve existir');
+    assert.ok(
+      viewSrc.includes('startDate: getFirstDayOfMonthIso(referenceMonth || todayIso)'),
+      'Modal de criação deve padronizar Data de Início para o 1º dia do mês'
+    );
+    assert.ok(
+      viewSrc.includes('handleAlignMidPeriodStartDates'),
+      'Painel deve oferecer ajuste rápido para despesas existentes com Data de Início no meio do período'
+    );
+  });
+
+  console.log('\n🎉 Todos os 20 blocos de teste (Lucro Líquido Estimado, Independência de Contas a Pagar, Visibilidade Administrativa, Apropriação Acumulada, Sync, Backup e Regras) passaram com sucesso!');
 }
 
 main().catch((err) => {

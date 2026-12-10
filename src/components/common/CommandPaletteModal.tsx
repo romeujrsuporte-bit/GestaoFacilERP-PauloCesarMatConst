@@ -21,6 +21,8 @@ import {
   Printer,
   Trash2,
   ScanBarcode,
+  Tag,
+  ClipboardCheck,
 } from 'lucide-react';
 import { Database } from '../../services/db';
 import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
@@ -122,10 +124,26 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     {
       id: 'gestao-facil-scan',
       title: 'Gestão Fácil Scan — Cadastro de Códigos de Barras',
-      category: 'Produtos & Estoque',
+      category: 'Módulos Adicionais',
       targetModule: 'gestao_facil_scan',
       icon: <ScanBarcode size={16} className="text-emerald-600" />,
-      keywords: ['scan', 'codigo de barras', 'ean', 'upc', 'code 128', 'camera', 'leitor', 'bluetooth', 'usb', 'bipar'],
+      keywords: ['scan', 'codigo de barras', 'ean', 'upc', 'code 128', 'camera', 'leitor', 'bluetooth', 'usb', 'bipar', 'modulos adicionais'],
+    },
+    {
+      id: 'product-labels',
+      title: 'Etiquetas de Produtos — Impressão de Etiquetas & Códigos',
+      category: 'Módulos Adicionais',
+      targetModule: 'settings_labels',
+      icon: <Tag size={16} className="text-blue-600" />,
+      keywords: ['etiquetas', 'produtos', 'imprimir', 'codigo de barras', 'gondola', 'preco', 'modulos adicionais'],
+    },
+    {
+      id: 'inventario-scan',
+      title: 'Inventário Scan — Contagem e Ajuste de Estoque por Leitura',
+      category: 'Módulos Adicionais',
+      targetModule: 'inventario_scan',
+      icon: <ClipboardCheck size={16} className="text-indigo-600" />,
+      keywords: ['inventario', 'scan', 'contagem', 'balanco', 'estoque', 'bipar', 'coletor', 'codigo de barras', 'modulos adicionais'],
     },
     {
       id: 'stock-locations',

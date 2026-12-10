@@ -22,12 +22,23 @@ import {
 import { Database, DatabaseState } from './db';
 import {
   FixedExpenseAccrualSummarySegment,
+  InventoryCount,
   ManagerialFixedExpense,
+  ProductStockBalance,
+  StockMovement,
+  User,
   UserPermissions,
   UserRole,
 } from '../types';
 import { MonitoringClient } from './monitoringClient';
 import { buildAnonymousFixedExpenseAccrualSummary } from './managerialResultEngine';
+import {
+  InventoryScanApplyErrorCode,
+  InventoryScanConcurrentConflict,
+  canUserAccessInventoryScan,
+  getEffectiveScanStatus,
+  prepareInventoryApplicationOnState,
+} from './inventoryScanService';
 
 export type SyncOperationStatus = 'pending' | 'processing' | 'confirmed' | 'failed';
 export type SyncEntityType = 'order' | 'customer' | 'product' | 'stock' | 'financial' | 'general';
@@ -85,6 +96,25 @@ export interface LogoutSyncFlushResult {
   reason: 'already_synced' | 'synced' | 'offline' | 'auth_required' | 'timeout' | 'error' | 'still_pending';
   message: string;
   metadata: ReturnType<typeof FirebaseSyncService.getLocalBackupSyncMetadata>;
+}
+
+export interface InventoryScanCloudCommitResult {
+  ok: boolean;
+  code?: InventoryScanApplyErrorCode;
+  message: string;
+  appliedSession?: InventoryCount;
+  conflicts?: InventoryScanConcurrentConflict[];
+  serverBalances?: ProductStockBalance[];
+  serverMovements?: StockMovement[];
+  estimatedDocBytes?: number;
+}
+
+export interface InventoryScanDraftSyncResult {
+  ok: boolean;
+  synced: boolean;
+  message: string;
+  session?: InventoryCount;
+  estimatedDocBytes?: number;
 }
 
 const SYNC_QUEUE_STORAGE_KEY = 'omni_erp_sync_queue_v1';
@@ -3096,6 +3126,554 @@ export class FirebaseSyncService {
       return false;
     } finally {
       this.isRemoteApplying = false;
+    }
+  }
+
+  /**
+   * Valida o tamanho final estimado do documento /erp_sync/{companyId} antes de gravar
+   * alterações atômicas do Inventário Scan, respeitando rigorosamente o limite oficial do
+   * Cloud Firestore (1 MiB) e os tetos operacionais do projeto.
+   */
+  public static validateErpSyncDocumentSizeForInventoryUpdate(params: {
+    existingDoc: Record<string, any>;
+    nextStatePatch: Partial<DatabaseState>;
+    updatedAt: string;
+    updatedBy: string;
+    version: number;
+  }): {
+    ok: boolean;
+    estimatedBytes: number;
+    hardCeilingBytes: number;
+    safeCeilingBytes: number;
+    sanitizedPatch: Record<string, any>;
+  } {
+    const baseState =
+      params.existingDoc && typeof params.existingDoc.state === 'object' && params.existingDoc.state
+        ? { ...(params.existingDoc.state as Record<string, any>) }
+        : {};
+
+    const buildCandidate = (maxAuditLogs: number, maxStockMovements: number) => {
+      const patchObj: Record<string, any> = {};
+      if (params.nextStatePatch.stockBalances !== undefined) {
+        patchObj.stockBalances = sanitizeForFirestore(params.nextStatePatch.stockBalances);
+      }
+      if (params.nextStatePatch.stockMovements !== undefined) {
+        patchObj.stockMovements = sanitizeForFirestore(
+          params.nextStatePatch.stockMovements.slice(0, maxStockMovements)
+        );
+      }
+      if (params.nextStatePatch.inventoryCounts !== undefined) {
+        patchObj.inventoryCounts = sanitizeForFirestore(params.nextStatePatch.inventoryCounts);
+      }
+      if (params.nextStatePatch.auditLogs !== undefined) {
+        patchObj.auditLogs = sanitizeForFirestore(
+          canonicalizeAuditLogs(params.nextStatePatch.auditLogs, maxAuditLogs)
+        );
+      }
+
+      const candidateDoc = {
+        ...params.existingDoc,
+        updatedAt: params.updatedAt,
+        updatedBy: params.updatedBy,
+        version: params.version,
+        clientInstanceId: CLIENT_INSTANCE_ID,
+        state: {
+          ...baseState,
+          ...patchObj,
+        },
+      };
+
+      return {
+        patchObj,
+        estimatedBytes: estimateUtf8ByteSize(candidateDoc),
+      };
+    };
+
+    // Tentativa 1: limites padrão operacionais (auditLogs <= 30, stockMovements <= 150)
+    let attempt = buildCandidate(30, 150);
+
+    // Tentativa 2: compactação segura caso ultrapasse a margem operacional de segurança
+    if (attempt.estimatedBytes > DOC_SIZE_SAFE_CEILING_BYTES) {
+      attempt = buildCandidate(15, 100);
+    }
+
+    // Tentativa 3: compactação emergencial mantendo todas as movimentações recém-criadas do inventário
+    if (attempt.estimatedBytes > DOC_SIZE_SAFE_CEILING_BYTES) {
+      attempt = buildCandidate(10, 60);
+    }
+
+    const ok =
+      attempt.estimatedBytes <= DOC_SIZE_HARD_CEILING_BYTES &&
+      attempt.estimatedBytes < MAX_FIRESTORE_DOC_BYTES;
+
+    return {
+      ok,
+      estimatedBytes: attempt.estimatedBytes,
+      hardCeilingBytes: DOC_SIZE_HARD_CEILING_BYTES,
+      safeCeilingBytes: DOC_SIZE_SAFE_CEILING_BYTES,
+      sanitizedPatch: attempt.patchObj,
+    };
+  }
+
+  /**
+   * Resolve e valida no estado autoritativo do servidor o usuário autenticado para o Inventário Scan.
+   */
+  private static resolveAuthorizedServerActorForInventoryScan(
+    serverState: DatabaseState,
+    sessionCompanyId: string
+  ): { ok: true; actor: User } | { ok: false; code: InventoryScanApplyErrorCode; message: string } {
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      return {
+        ok: false,
+        code: 'OFFLINE_OR_UNAUTHENTICATED',
+        message: 'Usuário não autenticado no Firebase Authentication.',
+      };
+    }
+
+    const users = Array.isArray(serverState.users) ? serverState.users : [];
+    const authEmail = (fbUser.email || '').trim().toLowerCase();
+    const isMasterEmail = authEmail === MASTER_ADMIN_EMAIL.toLowerCase();
+
+    let serverActor =
+      users.find((u) => u.firebaseUid && u.firebaseUid === fbUser.uid) ||
+      (authEmail
+        ? users.find((u) => (u.email || '').trim().toLowerCase() === authEmail)
+        : undefined);
+
+    if (!serverActor && isMasterEmail) {
+      serverActor =
+        users.find((u) => u.login === 'admin' || u.role === 'admin') ||
+        Database.getCurrentUser();
+    }
+
+    if (!serverActor) {
+      return {
+        ok: false,
+        code: 'PERMISSION_DENIED',
+        message:
+          'Perfil do usuário autenticado não foi localizado no cadastro oficial do servidor.',
+      };
+    }
+
+    if (serverActor.status === 'inativo') {
+      return {
+        ok: false,
+        code: 'PERMISSION_DENIED',
+        message: 'Seu perfil de usuário encontra-se inativo no servidor.',
+      };
+    }
+
+    if (!canUserAccessInventoryScan(serverActor)) {
+      return {
+        ok: false,
+        code: 'PERMISSION_DENIED',
+        message:
+          'Permissão negada: seu perfil não possui acesso autorizado ao Gestão Fácil Scan / Inventário Scan.',
+      };
+    }
+
+    // Isolamento de empresa para operadores não-administradores/não-gerentes
+    const isElevated = Database.isAdmin(serverActor) || Database.isGerente(serverActor);
+    if (!isElevated && serverActor.companyId && serverActor.companyId !== sessionCompanyId) {
+      return {
+        ok: false,
+        code: 'INVALID_COMPANY_OR_LOCATION',
+        message:
+          'Seu usuário não está autorizado a efetivar inventários em uma empresa/filial diferente da sua unidade.',
+      };
+    }
+
+    return { ok: true, actor: serverActor };
+  }
+
+  /**
+   * Sincronização transacional dedicada de rascunho/pausa/cancelamento de sessão do Inventário Scan.
+   * Atualiza EXCLUSIVAMENTE `state.inventoryCounts` sem jamais tocar em `stockBalances` ou `stockMovements`,
+   * e sem ampliar chaves graváveis genéricas no mecanismo de sincronização.
+   */
+  public static async commitInventoryScanSessionDraft(params: {
+    session: InventoryCount;
+  }): Promise<InventoryScanDraftSyncResult> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        ok: true,
+        synced: false,
+        message: 'Sessão salva localmente (sem conexão com a nuvem no momento).',
+        session: params.session,
+      };
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      return {
+        ok: true,
+        synced: false,
+        message: 'Sessão salva localmente (autenticação na nuvem pendente).',
+        session: params.session,
+      };
+    }
+
+    const targetCompId = getSyncRootCompanyId();
+    const docRef = doc(db, 'erp_sync', targetCompId);
+
+    try {
+      let committedVersion = 0;
+      let committedUpdatedAt = new Date().toISOString();
+      let committedInventoryCounts: InventoryCount[] = [];
+      let committedBytes = 0;
+
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(docRef);
+        if (!snap.exists()) {
+          throw new Error('INV_SCAN_ABORT:INVALID_SESSION:Documento central do ERP não encontrado no servidor.');
+        }
+
+        const data = snap.data() as Record<string, any>;
+        const serverState = (data.state || {}) as DatabaseState;
+        const actorCheck = this.resolveAuthorizedServerActorForInventoryScan(
+          serverState,
+          params.session.companyId
+        );
+        if (!actorCheck.ok) {
+          throw new Error(`INV_SCAN_ABORT:${actorCheck.code}:${actorCheck.message}`);
+        }
+
+        const existingList = Array.isArray(serverState.inventoryCounts)
+          ? [...serverState.inventoryCounts]
+          : [];
+        const existingIdx = existingList.findIndex((inv) => inv.id === params.session.id);
+
+        // Proteção contra sobrescrita de inventário já aplicado no servidor
+        if (existingIdx >= 0) {
+          const serverRec = existingList[existingIdx];
+          if (
+            getEffectiveScanStatus(serverRec) === 'aplicado' ||
+            serverRec.status === 'concluido' ||
+            Boolean(serverRec.appliedAt)
+          ) {
+            throw new Error(
+              'INV_SCAN_ABORT:ALREADY_APPLIED:Este inventário já foi aplicado no servidor e não pode mais ser editado.'
+            );
+          }
+          existingList[existingIdx] = params.session;
+        } else {
+          existingList.unshift(params.session);
+        }
+
+        const nextVersion = (typeof data.version === 'number' ? data.version : 0) + 1;
+        const nowIso = new Date().toISOString();
+        const sizeCheck = this.validateErpSyncDocumentSizeForInventoryUpdate({
+          existingDoc: data,
+          nextStatePatch: { inventoryCounts: existingList },
+          updatedAt: nowIso,
+          updatedBy: fbUser.uid,
+          version: nextVersion,
+        });
+
+        if (!sizeCheck.ok) {
+          throw new Error(
+            `INV_SCAN_ABORT:DOCUMENT_SIZE_LIMIT_EXCEEDED:O tamanho estimado do documento (${Math.round(
+              sizeCheck.estimatedBytes / 1024
+            )} KB) excede o limite operacional do Firestore.`
+          );
+        }
+
+        tx.update(docRef, {
+          updatedAt: nowIso,
+          updatedBy: fbUser.uid,
+          version: nextVersion,
+          clientInstanceId: CLIENT_INSTANCE_ID,
+          'state.inventoryCounts': sizeCheck.sanitizedPatch.inventoryCounts,
+        });
+
+        committedVersion = nextVersion;
+        committedUpdatedAt = nowIso;
+        committedInventoryCounts = existingList;
+        committedBytes = sizeCheck.estimatedBytes;
+      });
+
+      this.ownWrittenVersions.add(committedVersion);
+      this.lastKnownRemoteVersion = committedVersion;
+      if (this.lastRemoteStateSnapshot) {
+        this.lastRemoteStateSnapshot.inventoryCounts = cloneValue(
+          sanitizeForFirestore(committedInventoryCounts)
+        );
+      }
+      this.updateDocumentSizeMetrics(committedBytes);
+      this.status.lastSyncAt = committedUpdatedAt;
+      this.notify();
+
+      return {
+        ok: true,
+        synced: true,
+        message: 'Sessão de inventário sincronizada com a nuvem.',
+        session: params.session,
+        estimatedDocBytes: committedBytes,
+      };
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.startsWith('INV_SCAN_ABORT:')) {
+        const parts = msg.split(':');
+        return {
+          ok: false,
+          synced: false,
+          message: parts.slice(2).join(':') || 'Não foi possível salvar a sessão no servidor.',
+        };
+      }
+      console.warn('Aviso ao sincronizar rascunho do Inventário Scan:', err);
+      return {
+        ok: true,
+        synced: false,
+        message: 'Contagem mantida localmente. A nuvem será sincronizada quando disponível.',
+        session: params.session,
+      };
+    }
+  }
+
+  /**
+   * Efetivação DEDICADA E ATÔMICA do Inventário Scan via transação no servidor (`runTransaction`).
+   *
+   * GARANTIAS:
+   * - Executa 100% das validações no snapshot autoritativo do Firestore ANTES de alterar
+   *   qualquer dado local (`stockBalances`, `stockMovements`, `inventoryCounts`).
+   * - Valida usuário autenticado e ativo, permissão exata do Gestão Fácil Scan, empresa e depósito,
+   *   integridade de produtos/quantidades, trava de idempotência (nunca reaplica), movimentações
+   *   concorrentes no servidor e teto de tamanho do documento `/erp_sync/{companyId}`.
+   * - Em caso de erro, conflito, limite de espaço, falta de conexão ou falha na escrita,
+   *   NENHUM item é aplicado (nem remotamente nem localmente).
+   */
+  public static async commitInventoryScanApplication(params: {
+    session: InventoryCount;
+    nowIso?: string;
+  }): Promise<InventoryScanCloudCommitResult> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        ok: false,
+        code: 'OFFLINE_OR_UNAUTHENTICATED',
+        message:
+          'Sem conexão com a internet. Para garantir aplicação atômica e evitar conflitos de estoque, conecte-se à internet antes de finalizar o Inventário Scan. Sua contagem continua salva.',
+      };
+    }
+
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      return {
+        ok: false,
+        code: 'OFFLINE_OR_UNAUTHENTICATED',
+        message:
+          'Sessão de autenticação na nuvem expirada ou ausente. Faça login novamente para aplicar o Inventário Scan com segurança.',
+      };
+    }
+
+    const targetCompId = getSyncRootCompanyId();
+    const docRef = doc(db, 'erp_sync', targetCompId);
+
+    class InventoryScanTxAbortError extends Error {
+      public readonly code: InventoryScanApplyErrorCode;
+      public readonly conflicts?: InventoryScanConcurrentConflict[];
+      public readonly serverBalances?: ProductStockBalance[];
+      public readonly serverMovements?: StockMovement[];
+
+      constructor(payload: {
+        code: InventoryScanApplyErrorCode;
+        message: string;
+        conflicts?: InventoryScanConcurrentConflict[];
+        serverBalances?: ProductStockBalance[];
+        serverMovements?: StockMovement[];
+      }) {
+        super(payload.message);
+        this.code = payload.code;
+        this.conflicts = payload.conflicts;
+        this.serverBalances = payload.serverBalances;
+        this.serverMovements = payload.serverMovements;
+      }
+    }
+
+    try {
+      let committedVersion = 0;
+      let committedUpdatedAt = '';
+      let committedBytes = 0;
+      let committedAppliedSession: InventoryCount | null = null;
+      let committedBalances: ProductStockBalance[] = [];
+      let committedMovements: StockMovement[] = [];
+      let committedInventoryCounts: InventoryCount[] = [];
+      let committedAuditLogs: DatabaseState['auditLogs'] = [];
+
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(docRef);
+        if (!snap.exists()) {
+          throw new InventoryScanTxAbortError({
+            code: 'INVALID_SESSION',
+            message: 'Documento oficial do ERP não encontrado no servidor.',
+          });
+        }
+
+        const data = snap.data() as Record<string, any>;
+        const serverState = (data.state || {}) as DatabaseState;
+
+        // 1. Validação de usuário autenticado, ativo e com permissão exata do Gestão Fácil Scan
+        const actorCheck = this.resolveAuthorizedServerActorForInventoryScan(
+          serverState,
+          params.session.companyId
+        );
+        if (!actorCheck.ok) {
+          throw new InventoryScanTxAbortError({
+            code: actorCheck.code,
+            message: actorCheck.message,
+          });
+        }
+
+        // 2. Preparação e validação integral no snapshot autoritativo do servidor
+        const nowIso = params.nowIso || new Date().toISOString();
+        const prepared = prepareInventoryApplicationOnState(
+          serverState,
+          params.session,
+          actorCheck.actor,
+          { nowIso }
+        );
+
+        if (!prepared.ok) {
+          throw new InventoryScanTxAbortError({
+            code: prepared.code,
+            message: prepared.message,
+            conflicts: prepared.conflicts,
+            serverBalances: cloneValue(serverState.stockBalances || []),
+            serverMovements: cloneValue(serverState.stockMovements || []),
+          });
+        }
+
+        // 3. Monta logs de auditoria e valida limite de tamanho do documento /erp_sync/{companyId}
+        const nextAuditLogs = canonicalizeAuditLogs(
+          [prepared.auditLog, ...(serverState.auditLogs || [])],
+          30
+        );
+        const nextVersion = (typeof data.version === 'number' ? data.version : 0) + 1;
+
+        const sizeCheck = this.validateErpSyncDocumentSizeForInventoryUpdate({
+          existingDoc: data,
+          nextStatePatch: {
+            stockBalances: prepared.updatedBalances,
+            stockMovements: prepared.updatedMovements,
+            inventoryCounts: prepared.updatedInventoryCounts,
+            auditLogs: nextAuditLogs,
+          },
+          updatedAt: nowIso,
+          updatedBy: fbUser.uid,
+          version: nextVersion,
+        });
+
+        if (!sizeCheck.ok) {
+          throw new InventoryScanTxAbortError({
+            code: 'DOCUMENT_SIZE_LIMIT_EXCEEDED',
+            message: `Aplicação bloqueada para proteger a integridade do banco: o documento final (${Math.round(
+              sizeCheck.estimatedBytes / 1024
+            )} KB) ultrapassaria o limite operacional seguro do Firestore (${Math.round(
+              sizeCheck.hardCeilingBytes / 1024
+            )} KB). Nenhum item foi aplicado.`,
+          });
+        }
+
+        // 4. Escrita atômica única de TODOS os campos impactados pelo inventário
+        tx.update(docRef, {
+          updatedAt: nowIso,
+          updatedBy: fbUser.uid,
+          version: nextVersion,
+          clientInstanceId: CLIENT_INSTANCE_ID,
+          'state.stockBalances': sizeCheck.sanitizedPatch.stockBalances,
+          'state.stockMovements': sizeCheck.sanitizedPatch.stockMovements,
+          'state.inventoryCounts': sizeCheck.sanitizedPatch.inventoryCounts,
+          'state.auditLogs': sizeCheck.sanitizedPatch.auditLogs,
+        });
+
+        committedVersion = nextVersion;
+        committedUpdatedAt = nowIso;
+        committedBytes = sizeCheck.estimatedBytes;
+        committedAppliedSession = prepared.appliedSession;
+        committedBalances = prepared.updatedBalances;
+        committedMovements = sizeCheck.sanitizedPatch.stockMovements || prepared.updatedMovements;
+        committedInventoryCounts = prepared.updatedInventoryCounts;
+        committedAuditLogs = sizeCheck.sanitizedPatch.auditLogs || nextAuditLogs;
+      });
+
+      // 5. SOMENTE APÓS confirmação efetiva da transação no servidor, aplica no estado local
+      this.ownWrittenVersions.add(committedVersion);
+      this.lastKnownRemoteVersion = committedVersion;
+
+      this.isRemoteApplying = true;
+      try {
+        const localState = Database.getState();
+        localState.stockBalances = cloneValue(committedBalances);
+        localState.stockMovements = cloneValue(committedMovements);
+        localState.inventoryCounts = cloneValue(committedInventoryCounts);
+        localState.auditLogs = cloneValue(committedAuditLogs);
+
+        if (this.lastRemoteStateSnapshot) {
+          this.lastRemoteStateSnapshot.stockBalances = cloneValue(
+            sanitizeForFirestore(committedBalances)
+          );
+          this.lastRemoteStateSnapshot.stockMovements = cloneValue(
+            sanitizeForFirestore(committedMovements)
+          );
+          this.lastRemoteStateSnapshot.inventoryCounts = cloneValue(
+            sanitizeForFirestore(committedInventoryCounts)
+          );
+          this.lastRemoteStateSnapshot.auditLogs = cloneValue(
+            sanitizeForFirestore(committedAuditLogs)
+          );
+        }
+
+        Database.persist();
+      } finally {
+        this.isRemoteApplying = false;
+      }
+
+      this.updateDocumentSizeMetrics(committedBytes);
+      this.status.lastSyncAt = committedUpdatedAt;
+      this.status.lastError = null;
+      this.status.lastErrorCode = null;
+      this.notify();
+
+      const finalAppliedSession = committedAppliedSession as InventoryCount | null;
+      return {
+        ok: true,
+        message: `Inventário ${
+          finalAppliedSession?.code || params.session.id
+        } aplicado atomicamente com sucesso!`,
+        appliedSession: finalAppliedSession || undefined,
+        estimatedDocBytes: committedBytes,
+      };
+    } catch (err: any) {
+      if (err instanceof InventoryScanTxAbortError) {
+        return {
+          ok: false,
+          code: err.code,
+          message: err.message,
+          conflicts: err.conflicts,
+          serverBalances: err.serverBalances,
+          serverMovements: err.serverMovements,
+        };
+      }
+
+      const classified = classifyFirestoreError(err);
+      if (classified.code === 'QUOTA_EXCEEDED') {
+        this.activateQuotaCircuitBreaker(classified.message);
+      }
+
+      const mappedCode: InventoryScanApplyErrorCode =
+        classified.code === 'PERMISSION_DENIED'
+          ? 'PERMISSION_DENIED'
+          : classified.code === 'AUTH_REQUIRED' || classified.code === 'OFFLINE'
+          ? 'OFFLINE_OR_UNAUTHENTICATED'
+          : classified.code === 'DOCUMENT_TOO_LARGE'
+          ? 'DOCUMENT_SIZE_LIMIT_EXCEEDED'
+          : 'TRANSACTION_FAILED';
+
+      return {
+        ok: false,
+        code: mappedCode,
+        message: `${classified.message} Nenhum item do inventário foi aplicado.`,
+      };
     }
   }
 }

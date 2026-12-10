@@ -66,7 +66,6 @@ import {
 } from '../../services/firebaseBackup';
 import { Company, User, UserRole, SidebarMenuConfig } from '../../types';
 import { ThermalPrinterSettings } from './ThermalPrinterSettings';
-import { ProductLabelsView } from './ProductLabelsView';
 import { DataCleanupView } from './DataCleanupView';
 import { MonitoringCenterView } from './MonitoringCenterView';
 import { ChangePasswordModal } from '../auth/ChangePasswordModal';
@@ -98,7 +97,6 @@ interface SettingsViewProps {
     | 'empresas'
     | 'usuarios'
     | 'impressora'
-    | 'etiquetas'
     | 'preferencias'
     | 'menus'
     | 'auditoria'
@@ -151,7 +149,6 @@ export const MENU_SECTIONS_CATALOG: MenuCatalogItem[] = [
     iconName: 'folder-open',
     subItems: [
       { id: 'products', label: 'Produtos & Insumos', description: 'Catálogo de itens para revenda, fabricados e insumos', shortcut: 'F4' },
-      { id: 'gestao_facil_scan', label: 'Gestão Fácil Scan', description: 'Cadastro rápido de códigos de barras em produtos por câmera, leitor Bluetooth/USB ou digitação manual' },
       { id: 'customers', label: 'Clientes', description: 'Cadastro de clientes, crédito e histórico comercial', shortcut: 'F8' },
       { id: 'suppliers', label: 'Fornecedores', description: 'Cadastro de fornecedores de mercadorias e matéria-prima' },
       { id: 'stock_locations', label: 'Locais de Estoque', description: 'Gestão de almoxarifados, lojas e depósitos' },
@@ -242,6 +239,19 @@ export const MENU_SECTIONS_CATALOG: MenuCatalogItem[] = [
     ],
   },
   {
+    id: 'modulos_adicionais',
+    label: 'Módulos Adicionais',
+    description: 'Recursos operacionais adicionais: Gestão Fácil Scan, Etiquetas de Produtos e Inventário Scan.',
+    iconName: 'layout-grid',
+    subItems: [
+      {
+        id: 'gestao_facil_scan',
+        label: 'Gestão Fácil Scan & Inventário Scan',
+        description: 'Cadastro rápido de códigos de barras e contagem/ajuste de estoque por leitura (mesma regra de acesso)',
+      },
+    ],
+  },
+  {
     id: 'importacao',
     label: 'Importação/Exportação',
     description: 'Exportação e carga de dados em massa através de planilhas eletrônicas Excel (.xlsx).',
@@ -303,7 +313,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
     | 'empresas'
     | 'usuarios'
     | 'impressora'
-    | 'etiquetas'
     | 'preferencias'
     | 'menus'
     | 'supabase'
@@ -1717,15 +1726,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
             <span>Configuração de Impressão</span>
           </button>
           <button
-            onClick={() => setActiveTab('etiquetas')}
-            className={`px-3 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 ${
-              activeTab === 'etiquetas' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Tag size={14} />
-            <span>Etiquetas de Produtos</span>
-          </button>
-          <button
             onClick={() => setActiveTab('preferencias')}
             className={`px-3 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 ${
               activeTab === 'preferencias' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
@@ -2903,8 +2903,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
 
       {/* ABA 5: CONFIGURAÇÃO DA IMPRESSORA TÉRMICA */}
       {activeTab === 'impressora' && <ThermalPrinterSettings />}
-
-      {activeTab === 'etiquetas' && <ProductLabelsView />}
 
       {/* ABA 6: PREFERÊNCIAS DO SISTEMA & ALERTAS */}
       {activeTab === 'preferencias' && (() => {

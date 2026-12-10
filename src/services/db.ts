@@ -1110,6 +1110,7 @@ export const DEFAULT_ROLE_MENU_SECTIONS: Record<UserRole, string[]> = {
     'precificacao',
     'financeiro',
     'relatorios',
+    'modulos_adicionais',
     'importacao',
     'configuracoes',
   ],
@@ -1124,9 +1125,10 @@ export const DEFAULT_ROLE_MENU_SECTIONS: Record<UserRole, string[]> = {
     'precificacao',
     'financeiro',
     'relatorios',
+    'modulos_adicionais',
     'configuracoes',
   ],
-  balconista: ['inicio', 'vendas', 'cadastros'],
+  balconista: ['inicio', 'vendas', 'cadastros', 'modulos_adicionais'],
   vendedor_externo: ['inicio', 'vendas', 'cadastros'],
   financeiro: ['inicio', 'financeiro', 'cadastros', 'compras', 'relatorios'],
 };
@@ -6348,6 +6350,15 @@ export class Database {
       return false;
     }
     if (this.isAdmin(user)) return true;
+    // Seção "Módulos Adicionais": visível se e somente se o usuário possuir acesso a ao menos um de seus submódulos reais
+    // (preserva usuários existentes com allowedMenuSections salvo sem ampliar nenhuma permissão).
+    if (sectionId === 'modulos_adicionais') {
+      return (
+        this.isSubItemAllowedForUser('gestao_facil_scan', user) ||
+        this.isSubItemAllowedForUser('settings_labels', user) ||
+        this.isSubItemAllowedForUser('inventario_scan', user)
+      );
+    }
     if (sectionId === 'configuracoes' && !this.isGerente(user)) {
       const allowedSecs = Array.isArray(user.permissions.allowedMenuSections)
         ? user.permissions.allowedMenuSections
@@ -6394,6 +6405,16 @@ export class Database {
     // Regra: Balconista de PDV tem como tela inicial o PDV Balcão e NÃO pode visualizar/acessar o Dashboard com indicadores
     if (subItemId === 'dashboard' && this.isBalconista(u)) {
       return false;
+    }
+
+    // Regra: Inventário Scan reutiliza EXATAMENTE a mesma regra de permissão do Gestão Fácil Scan
+    if (subItemId === 'inventario_scan') {
+      return this.isSubItemAllowedForUser('gestao_facil_scan', u);
+    }
+
+    // Regra: Etiquetas de Produtos mantém a mesma permissão de Configuração de Impressão
+    if (subItemId === 'settings_labels') {
+      return this.isSubItemAllowedForUser('settings_printer', u);
     }
 
     // Regra: Gestão Fácil Scan exige permissão de edição de produtos (nunca concede privilégios adicionais)
@@ -12196,8 +12217,14 @@ export class Database {
       .map((h) => ({ ...h }))
       .sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
 
-    // Se houve alteração de data inicial e há apenas 1 entrada inicial, ajusta effectiveFrom inicial
-    if (nextStartDate !== existing.startDate && history.length === 1 && history[0].effectiveFrom === existing.startDate) {
+    // Se houve alteração de data inicial, mantém a 1ª vigência alinhada ao novo início
+    // (quando há apenas 1 entrada inicial ou quando a data inicial é recuada para antes da 1ª vigência)
+    if (
+      nextStartDate !== existing.startDate &&
+      history.length > 0 &&
+      ((history.length === 1 && history[0].effectiveFrom === existing.startDate) ||
+        nextStartDate < history[0].effectiveFrom)
+    ) {
       history[0].effectiveFrom = nextStartDate;
     }
 
