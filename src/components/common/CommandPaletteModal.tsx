@@ -494,6 +494,21 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       return false;
     }
 
+    // Respeita ocultação configurada em Menus do Sistema para os atalhos de Relatórios Gerenciais
+    if (
+      cmd.targetModule &&
+      (cmd.targetModule === 'reports' ||
+        cmd.targetModule === 'reports_sales' ||
+        cmd.targetModule === 'reports_bonifications' ||
+        cmd.targetModule === 'reports_stock' ||
+        cmd.targetModule === 'reports_production' ||
+        cmd.targetModule === 'reports_dre_gerencial' ||
+        cmd.targetModule === 'managerial_result_analysis') &&
+      Database.isManagerialReportSubItemHiddenByConfig(cmd.targetModule)
+    ) {
+      return false;
+    }
+
     // Filtrar módulos não permitidos para o usuário atual
     if (!isAdmin && cmd.targetModule) {
       const isAllowedSub = Database.isSubItemAllowedForCurrentUser(cmd.targetModule);

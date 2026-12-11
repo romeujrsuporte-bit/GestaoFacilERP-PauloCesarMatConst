@@ -89,6 +89,9 @@ interface ExpenseFormState {
   companyId: string;
   status: 'ativo' | 'inativo';
   notes: string;
+  valueChangeMode: '' | 'correct_original' | 'register_adjustment';
+  originalAmount: string;
+  originalPeriodicity: FixedExpensePeriodicity;
   valueChangeEffectiveFrom: string;
   valueChangeNote: string;
 }
@@ -152,6 +155,9 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
     companyId: currentCompany?.id || 'comp-matriz',
     status: 'ativo',
     notes: '',
+    valueChangeMode: '',
+    originalAmount: '',
+    originalPeriodicity: 'mensal',
     valueChangeEffectiveFrom: todayIso,
     valueChangeNote: '',
   });
@@ -291,6 +297,9 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
       companyId: selectedCompanyId === 'todas' ? currentCompany?.id || companies[0]?.id || 'comp-matriz' : selectedCompanyId,
       status: 'ativo',
       notes: '',
+      valueChangeMode: '',
+      originalAmount: '',
+      originalPeriodicity: 'mensal',
       valueChangeEffectiveFrom: todayIso,
       valueChangeNote: '',
     });
@@ -298,6 +307,10 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
   };
 
   const openEditModal = (expense: ManagerialFixedExpense) => {
+    const sortedHist = [...(expense.valueHistory || [])].sort((a, b) =>
+      a.effectiveFrom.localeCompare(b.effectiveFrom)
+    );
+    const initialEntry = sortedHist[0];
     setEditingExpense(expense);
     setFormState({
       description: expense.description,
@@ -309,18 +322,40 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
       companyId: expense.companyId,
       status: expense.status,
       notes: expense.notes || '',
+      valueChangeMode: '',
+      originalAmount: String(initialEntry?.amount ?? expense.amount),
+      originalPeriodicity: initialEntry?.periodicity ?? expense.periodicity,
       valueChangeEffectiveFrom: todayIso,
       valueChangeNote: '',
     });
     setIsFormOpen(true);
   };
 
+  const editingSortedHistory = editingExpense
+    ? [...(editingExpense.valueHistory || [])].sort((a, b) =>
+        a.effectiveFrom.localeCompare(b.effectiveFrom)
+      )
+    : [];
+
+  const editingOriginalEntry = editingSortedHistory[0] || null;
+  const editingHasSubsequentAdjustments = editingSortedHistory.length > 1;
+
   const parsedFormAmount = Number(String(formState.amount).replace(',', '.'));
-  const isEditingValueChanged = Boolean(
+  const parsedOriginalAmount = Number(String(formState.originalAmount).replace(',', '.'));
+
+  const isEditingCurrentValueChanged = Boolean(
     editingExpense &&
       Number.isFinite(parsedFormAmount) &&
       (Math.abs(parsedFormAmount - editingExpense.amount) > 1e-9 ||
         formState.periodicity !== editingExpense.periodicity)
+  );
+
+  const isEditingOriginalEntryChanged = Boolean(
+    editingExpense &&
+      editingOriginalEntry &&
+      Number.isFinite(parsedOriginalAmount) &&
+      (Math.abs(parsedOriginalAmount - editingOriginalEntry.amount) > 1e-9 ||
+        formState.originalPeriodicity !== editingOriginalEntry.periodicity)
   );
 
   const handleSaveExpense = (e: React.FormEvent) => {
@@ -333,28 +368,115 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
       }
 
       if (editingExpense) {
-        Database.updateFixedExpense(editingExpense.id, {
-          description: formState.description,
-          category: formState.category,
-          amount: numericAmount,
-          periodicity: formState.periodicity,
-          startDate: formState.startDate,
-          endDate: formState.endDate.trim() ? formState.endDate.trim() : null,
-          companyId: formState.companyId,
-          status: formState.status,
-          notes: formState.notes,
-          ...(isEditingValueChanged
-            ? {
-                valueChangeEffectiveFrom: formState.valueChangeEffectiveFrom || todayIso,
-                valueChangeNote: formState.valueChangeNote || 'Reajuste de valor',
-              }
-            : {}),
-        });
-        toast.success(
-          isEditingValueChanged
-            ? 'Despesa atualizada preservando o histórico de valores anteriores.'
-            : 'Despesa fixa gerencial atualizada com sucesso.'
-        );
+        if (!editingHasSubsequentAdjustments) {
+          // Sem reajustes posteriores: se o valor/periodicidade mudou, exige escolha explícita
+          // (impede registrar uma correção de digitação automaticamente como reajuste)
+          if (isEditingCurrentValueChanged && !formState.valueChangeMode) {
+            toast.error(
+              'Selecione se deseja "Corrigir valor do lançamento original" ou "Registrar reajuste de preço" antes de salvar.'
+            );
+            return;
+          }
+
+          const mode = isEditingCurrentValueChanged ? formState.valueChangeMode : undefined;
+
+          Database.updateFixedExpense(editingExpense.id, {
+            description: formState.description,
+            category: formState.category,
+            amount: numericAmount,
+            periodicity: formState.periodicity,
+            startDate: formState.startDate,
+            endDate: formState.endDate.trim() ? formState.endDate.trim() : null,
+            companyId: formState.companyId,
+            status: formState.status,
+            notes: formState.notes,
+            ...(mode === 'correct_original'
+              ? {
+                  valueChangeMode: 'correct_original' as const,
+                  originalAmount: numericAmount,
+                  originalPeriodicity: formState.periodicity,
+                }
+              : mode === 'register_adjustment'
+              ? {
+                  valueChangeMode: 'register_adjustment' as const,
+                  valueChangeEffectiveFrom: formState.valueChangeEffectiveFrom || todayIso,
+                  valueChangeNote: formState.valueChangeNote || 'Reajuste de valor',
+                }
+              : {}),
+          });
+
+          toast.success(
+            mode === 'correct_original'
+              ? 'Valor original da despesa corrigido com recálculo retroativo desde a data inicial (sem criar reajuste).'
+              : mode === 'register_adjustment'
+              ? 'Reajuste registrado preservando integralmente o histórico de valores anteriores.'
+              : 'Despesa fixa gerencial atualizada com sucesso.'
+          );
+        } else {
+          // Com reajustes legítimos posteriores: separa claramente correção do valor original vs novo reajuste
+          if (isEditingCurrentValueChanged && formState.valueChangeMode !== 'register_adjustment') {
+            toast.error(
+              'Para alterar o valor vigente atual, selecione "Registrar reajuste de preço". Para corrigir o valor inicial, selecione "Corrigir valor do lançamento original".'
+            );
+            return;
+          }
+
+          if (formState.valueChangeMode === 'correct_original') {
+            const origNumeric = Number(String(formState.originalAmount).replace(',', '.'));
+            if (!Number.isFinite(origNumeric) || origNumeric <= 0) {
+              toast.error('Informe um valor original corrigido válido maior que zero.');
+              return;
+            }
+            Database.updateFixedExpense(editingExpense.id, {
+              description: formState.description,
+              category: formState.category,
+              amount: editingExpense.amount,
+              periodicity: editingExpense.periodicity,
+              startDate: formState.startDate,
+              endDate: formState.endDate.trim() ? formState.endDate.trim() : null,
+              companyId: formState.companyId,
+              status: formState.status,
+              notes: formState.notes,
+              valueChangeMode: 'correct_original',
+              originalAmount: origNumeric,
+              originalPeriodicity: formState.originalPeriodicity,
+            });
+            toast.success(
+              isEditingOriginalEntryChanged
+                ? 'Valor original corrigido retroativamente. Os reajustes posteriores foram preservados intactos.'
+                : 'Despesa fixa gerencial atualizada com sucesso.'
+            );
+          } else if (formState.valueChangeMode === 'register_adjustment' && isEditingCurrentValueChanged) {
+            Database.updateFixedExpense(editingExpense.id, {
+              description: formState.description,
+              category: formState.category,
+              amount: numericAmount,
+              periodicity: formState.periodicity,
+              startDate: formState.startDate,
+              endDate: formState.endDate.trim() ? formState.endDate.trim() : null,
+              companyId: formState.companyId,
+              status: formState.status,
+              notes: formState.notes,
+              valueChangeMode: 'register_adjustment',
+              valueChangeEffectiveFrom: formState.valueChangeEffectiveFrom || todayIso,
+              valueChangeNote: formState.valueChangeNote || 'Reajuste de valor',
+            });
+            toast.success('Reajuste registrado preservando integralmente o histórico de valores anteriores.');
+          } else {
+            Database.updateFixedExpense(editingExpense.id, {
+              description: formState.description,
+              category: formState.category,
+              amount: editingExpense.amount,
+              periodicity: editingExpense.periodicity,
+              startDate: formState.startDate,
+              endDate: formState.endDate.trim() ? formState.endDate.trim() : null,
+              companyId: formState.companyId,
+              status: formState.status,
+              notes: formState.notes,
+            });
+            toast.success('Despesa fixa gerencial atualizada com sucesso.');
+          }
+        }
       } else {
         Database.createFixedExpense({
           description: formState.description,
@@ -1547,47 +1669,199 @@ export const ManagerialResultAnalysisView: React.FC<ManagerialResultAnalysisView
                 </div>
               </div>
 
-              {/* Vigência do reajuste quando valor/periodicidade muda na edição */}
-              {isEditingValueChanged && (
-                <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
-                  <div className="text-[11px] font-bold text-indigo-900 flex items-center gap-1.5">
-                    <History size={14} />
-                    <span>Preservação de Histórico: vigência do novo valor</span>
+              {/* Escolha explícita na edição: Corrigir valor original vs Registrar reajuste de preço */}
+              {editingExpense && (isEditingCurrentValueChanged || editingHasSubsequentAdjustments || formState.valueChangeMode !== '') && (
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[11px] font-extrabold text-slate-900 flex items-center gap-1.5">
+                      <History size={14} className="text-indigo-600 shrink-0" />
+                      <span>Como aplicar a alteração de valor?</span>
+                    </div>
+                    {isEditingCurrentValueChanged && !formState.valueChangeMode && (
+                      <span className="text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-200 px-2 py-0.5 rounded-md">
+                        Escolha obrigatória
+                      </span>
+                    )}
                   </div>
-                  <p className="text-[11px] text-indigo-800 leading-relaxed">
-                    O valor anterior ({formatCurrency(editingExpense!.amount)} / {editingExpense!.periodicity}) será preservado até a véspera da data abaixo, sem alterar cálculos de períodos passados.
-                  </p>
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="block text-[11px] font-bold text-indigo-900 mb-1">
-                        Novo valor válido a partir de *
-                      </label>
-                      <input
-                        type="date"
-                        required
-                        min={formState.startDate}
-                        value={formState.valueChangeEffectiveFrom}
-                        onChange={(e) =>
-                          setFormState((s) => ({ ...s, valueChangeEffectiveFrom: e.target.value }))
-                        }
-                        className="w-full px-2.5 py-1.5 border border-indigo-300 bg-white rounded-lg text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-bold text-indigo-900 mb-1">
-                        Motivo / Observação (opcional)
-                      </label>
-                      <input
-                        type="text"
-                        value={formState.valueChangeNote}
-                        onChange={(e) =>
-                          setFormState((s) => ({ ...s, valueChangeNote: e.target.value }))
-                        }
-                        placeholder="Ex.: Reajuste anual contrato"
-                        className="w-full px-2.5 py-1.5 border border-indigo-300 bg-white rounded-lg text-xs"
-                      />
-                    </div>
+                    {/* OPÇÃO A: Corrigir valor do lançamento original */}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFormState((s) => ({
+                          ...s,
+                          valueChangeMode: 'correct_original',
+                          ...(editingHasSubsequentAdjustments
+                            ? {
+                                amount: String(editingExpense.amount),
+                                periodicity: editingExpense.periodicity,
+                              }
+                            : {}),
+                        }))
+                      }
+                      className={`text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
+                        formState.valueChangeMode === 'correct_original'
+                          ? 'bg-emerald-50/80 border-emerald-500 ring-1 ring-emerald-500/40'
+                          : 'bg-white border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
+                            formState.valueChangeMode === 'correct_original'
+                              ? 'border-emerald-600 bg-emerald-600'
+                              : 'border-slate-300 bg-white'
+                          }`}
+                        >
+                          {formState.valueChangeMode === 'correct_original' && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                          )}
+                        </span>
+                        <span className="text-[11px] font-extrabold text-slate-900">
+                          Corrigir valor do lançamento original
+                        </span>
+                      </div>
+                      <p className="text-[10.5px] text-slate-600 mt-1.5 leading-snug">
+                        Para erro de digitação no cadastro inicial. Substitui{' '}
+                        <strong>
+                          {formatCurrency(editingOriginalEntry?.amount ?? editingExpense.amount)}
+                        </strong>{' '}
+                        desde <strong>{formatDateBr(formState.startDate)}</strong> sem criar reajuste no histórico
+                        {editingHasSubsequentAdjustments
+                          ? ' (preservando os reajustes posteriores).'
+                          : '.'}
+                      </p>
+                    </button>
+
+                    {/* OPÇÃO B: Registrar reajuste de preço */}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFormState((s) => ({
+                          ...s,
+                          valueChangeMode: 'register_adjustment',
+                        }))
+                      }
+                      className={`text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
+                        formState.valueChangeMode === 'register_adjustment'
+                          ? 'bg-indigo-50/80 border-indigo-500 ring-1 ring-indigo-500/40'
+                          : 'bg-white border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
+                            formState.valueChangeMode === 'register_adjustment'
+                              ? 'border-indigo-600 bg-indigo-600'
+                              : 'border-slate-300 bg-white'
+                          }`}
+                        >
+                          {formState.valueChangeMode === 'register_adjustment' && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                          )}
+                        </span>
+                        <span className="text-[11px] font-extrabold text-slate-900">
+                          Registrar reajuste de preço
+                        </span>
+                      </div>
+                      <p className="text-[10.5px] text-slate-600 mt-1.5 leading-snug">
+                        Para aumento ou redução real do custo. Mantém{' '}
+                        <strong>{formatCurrency(editingExpense.amount)}</strong> no histórico anterior e aplica o novo valor a partir da data abaixo.
+                      </p>
+                    </button>
                   </div>
+
+                  {/* Detalhe OPÇÃO A quando já existem reajustes legítimos posteriores */}
+                  {formState.valueChangeMode === 'correct_original' && editingHasSubsequentAdjustments && editingOriginalEntry && (
+                    <div className="p-3 rounded-lg bg-emerald-50/70 border border-emerald-200 space-y-2">
+                      <p className="text-[10.5px] text-emerald-900 leading-relaxed">
+                        <strong>Vigência original:</strong> {formatDateBr(editingOriginalEntry.effectiveFrom)} até{' '}
+                        {editingOriginalEntry.effectiveTo ? formatDateBr(editingOriginalEntry.effectiveTo) : 'atual'}. Os{' '}
+                        <strong>{editingSortedHistory.length - 1}</strong>{' '}
+                        {editingSortedHistory.length - 1 === 1
+                          ? 'reajuste posterior permanecerá'
+                          : 'reajustes posteriores permanecerão'}{' '}
+                        intactos (valor vigente atual: <strong>{formatCurrency(editingExpense.amount)}</strong>).
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-bold text-emerald-900 mb-1">
+                            Periodicidade original *
+                          </label>
+                          <select
+                            value={formState.originalPeriodicity}
+                            onChange={(e) =>
+                              setFormState((s) => ({
+                                ...s,
+                                originalPeriodicity: e.target.value as FixedExpensePeriodicity,
+                              }))
+                            }
+                            className="w-full px-2.5 py-1.5 border border-emerald-300 bg-white rounded-lg text-xs"
+                          >
+                            <option value="mensal">Mensal</option>
+                            <option value="anual">Anual</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-emerald-900 mb-1">
+                            Valor original corrigido (R$) *
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            required
+                            value={formState.originalAmount}
+                            onChange={(e) =>
+                              setFormState((s) => ({ ...s, originalAmount: e.target.value }))
+                            }
+                            className="w-full px-2.5 py-1.5 border border-emerald-300 bg-white rounded-lg text-xs font-mono"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Detalhe OPÇÃO B: Campos de vigência e motivo do reajuste */}
+                  {formState.valueChangeMode === 'register_adjustment' && (
+                    <div className="p-3 rounded-lg bg-indigo-50/70 border border-indigo-200 space-y-2">
+                      <p className="text-[10.5px] text-indigo-800 leading-relaxed">
+                        O valor anterior ({formatCurrency(editingExpense.amount)} / {editingExpense.periodicity}) será preservado até a véspera da data abaixo, sem alterar cálculos de períodos passados.
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-bold text-indigo-900 mb-1">
+                            Novo valor válido a partir de *
+                          </label>
+                          <input
+                            type="date"
+                            required
+                            min={formState.startDate}
+                            value={formState.valueChangeEffectiveFrom}
+                            onChange={(e) =>
+                              setFormState((s) => ({ ...s, valueChangeEffectiveFrom: e.target.value }))
+                            }
+                            className="w-full px-2.5 py-1.5 border border-indigo-300 bg-white rounded-lg text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-indigo-900 mb-1">
+                            Motivo / Observação (opcional)
+                          </label>
+                          <input
+                            type="text"
+                            value={formState.valueChangeNote}
+                            onChange={(e) =>
+                              setFormState((s) => ({ ...s, valueChangeNote: e.target.value }))
+                            }
+                            placeholder="Ex.: Reajuste anual contrato"
+                            className="w-full px-2.5 py-1.5 border border-indigo-300 bg-white rounded-lg text-xs"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -1620,7 +1620,720 @@ async function main() {
     );
   });
 
-  console.log('\n🎉 Todos os 20 blocos de teste (Lucro Líquido Estimado, Independência de Contas a Pagar, Visibilidade Administrativa, Apropriação Acumulada, Sync, Backup e Regras) passaram com sucesso!');
+  // =========================================================================
+  // 21. MELHORIA NA EDIÇÃO DE DESPESAS FIXAS: CORREÇÃO DE VALOR ORIGINAL VS REAJUSTE
+  // (9 testes obrigatórios conforme especificação aprovada)
+  // =========================================================================
+
+  // 21.1 — Teste 1: Corrigir R$ 79,90 -> R$ 84,90 NÃO cria reajuste de preço
+  await runTest('21.1 [Teste 1] Corrigir valor original (R$ 79,90 -> R$ 84,90) substitui entrada inicial sem criar reajuste', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+
+    const created = Database.createFixedExpense(
+      {
+        description: 'Sistema da Loja - Gestão Fácil ERP',
+        category: 'sistemas_softwares',
+        amount: 79.9,
+        periodicity: 'mensal',
+        startDate: '2026-12-01',
+        companyId: 'comp-matriz',
+      },
+      admin
+    );
+    assert.equal(created.valueHistory.length, 1);
+    const initialHistoryId = created.valueHistory[0].id;
+
+    const corrected = Database.updateFixedExpense(
+      created.id,
+      {
+        amount: 84.9,
+        periodicity: 'mensal',
+        valueChangeMode: 'correct_original',
+      },
+      admin
+    );
+
+    assert.equal(corrected.amount, 84.9);
+    assert.equal(corrected.valueHistory.length, 1, 'Correção do valor original NÃO pode criar entrada de reajuste');
+    assert.equal(corrected.valueHistory[0].id, initialHistoryId, 'Deve atualizar a entrada inicial in-place');
+    assert.equal(corrected.valueHistory[0].amount, 84.9);
+    assert.equal(corrected.valueHistory[0].effectiveFrom, '2026-12-01');
+    assert.equal(corrected.valueHistory[0].effectiveTo, undefined);
+    assert.equal(corrected.valueHistory[0].note, 'Cadastro inicial');
+    assert.ok(
+      corrected.updatedAt > created.updatedAt,
+      'updatedAt deve avançar estritamente (monotônico) para prevalecer na sincronização'
+    );
+
+    const lastAudit = Database.getState().auditLogs[0];
+    assert.ok(
+      lastAudit?.details.includes('valor original corrigido') && lastAudit.details.includes('sem criar reajuste'),
+      'Log de auditoria deve registrar claramente a correção sem criação de reajuste'
+    );
+  });
+
+  // 21.2 — Teste 2: Apropriação passa a considerar R$ 84,90 retroativamente desde a data de início original
+  await runTest('21.2 [Teste 2] Correção do valor original recalcula apropriação retroativamente desde a data de início', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+
+    const exp = Database.createFixedExpense(
+      {
+        description: 'Sistema da Loja - Gestão Fácil ERP',
+        category: 'sistemas_softwares',
+        amount: 79.9,
+        periodicity: 'mensal',
+        startDate: '2026-12-01',
+        companyId: 'comp-matriz',
+      },
+      admin
+    );
+
+    Database.updateFixedExpense(
+      exp.id,
+      {
+        amount: 84.9,
+        periodicity: 'mensal',
+        valueChangeMode: 'correct_original',
+      },
+      admin
+    );
+
+    const dec11Range = resolveManagerialPeriodRange({
+      mode: 'mes',
+      dateIso: '2026-12-11',
+      month: 12,
+      year: 2026,
+      todayIso: '2026-12-11',
+    });
+    assert.equal(dec11Range.startDate, '2026-12-01');
+    assert.equal(dec11Range.endDate, '2026-12-11');
+    assert.equal(dec11Range.daysCount, 11);
+
+    const expenses = Database.getFixedExpenses(undefined, admin);
+    const res = calculateManagerialOperatingResult({
+      range: dec11Range,
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: expenses,
+    });
+
+    const expected11Days = (84.9 / 31) * 11;
+    approxEqual(
+      res.accruedFixedExpenses,
+      expected11Days,
+      1e-6,
+      'Todos os 11 dias desde 01/12 devem usar R$ 84,90 retroativamente'
+    );
+    assert.equal(res.byExpense[0].activeDaysInPeriod, 11);
+    approxEqual(res.byExpense[0].accruedAmount, expected11Days, 1e-6);
+
+    // Verifica apropriação diária no 1º dia (01/12/2026) e em 05/12/2026
+    const day1 = calculateDailyFixedExpenseAccrual(expenses[0], '2026-12-01');
+    const day5 = calculateDailyFixedExpenseAccrual(expenses[0], '2026-12-05');
+    approxEqual(day1.accrued, 84.9 / 31, 1e-6);
+    approxEqual(day5.accrued, 84.9 / 31, 1e-6);
+
+    // Resumo anônimo usado no Dashboard deve bater exatamente
+    const summaryRes = calculateManagerialOperatingResult({
+      range: dec11Range,
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: [],
+      fixedExpenseSummarySegments: Database.getState().fixedExpenseAccrualSummary || [],
+    });
+    approxEqual(summaryRes.accruedFixedExpenses, expected11Days, 1e-6);
+  });
+
+  // 21.3 — Teste 3: Com reajustes legítimos posteriores, corrigir valor original atualiza apenas o período inicial e preserva reajustes posteriores
+  await runTest('21.3 [Teste 3] Corrigir valor original preserva integralmente todos os reajustes legítimos posteriores', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+
+    const exp = Database.createFixedExpense(
+      {
+        description: 'Sistema da Loja - Gestão Fácil ERP',
+        category: 'sistemas_softwares',
+        amount: 79.9,
+        periodicity: 'mensal',
+        startDate: '2026-12-01',
+        companyId: 'comp-matriz',
+      },
+      admin
+    );
+
+    // Registra dois reajustes legítimos posteriores (Jan/2027 e Jul/2027)
+    Database.updateFixedExpense(
+      exp.id,
+      {
+        amount: 100.0,
+        periodicity: 'mensal',
+        valueChangeMode: 'register_adjustment',
+        valueChangeEffectiveFrom: '2027-01-01',
+        valueChangeNote: 'Reajuste contratual Jan/2027',
+      },
+      admin
+    );
+    Database.updateFixedExpense(
+      exp.id,
+      {
+        amount: 115.0,
+        periodicity: 'mensal',
+        valueChangeMode: 'register_adjustment',
+        valueChangeEffectiveFrom: '2027-07-01',
+        valueChangeNote: 'Reajuste plano Jul/2027',
+      },
+      admin
+    );
+
+    // Corrige APENAS o valor do lançamento original (79.90 -> 84.90)
+    const corrected = Database.updateFixedExpense(
+      exp.id,
+      {
+        valueChangeMode: 'correct_original',
+        originalAmount: 84.9,
+        originalPeriodicity: 'mensal',
+      },
+      admin
+    );
+
+    assert.equal(corrected.valueHistory.length, 3, 'Quantidade de faixas do histórico deve permanecer intacta (3)');
+    // Entrada 0: atualizada in-place, mantendo effectiveFrom e effectiveTo
+    assert.equal(corrected.valueHistory[0].amount, 84.9);
+    assert.equal(corrected.valueHistory[0].effectiveFrom, '2026-12-01');
+    assert.equal(corrected.valueHistory[0].effectiveTo, '2026-12-31');
+    assert.equal(corrected.valueHistory[0].note, 'Cadastro inicial');
+    // Entrada 1: preservada integralmente
+    assert.equal(corrected.valueHistory[1].amount, 100.0);
+    assert.equal(corrected.valueHistory[1].effectiveFrom, '2027-01-01');
+    assert.equal(corrected.valueHistory[1].effectiveTo, '2027-06-30');
+    assert.equal(corrected.valueHistory[1].note, 'Reajuste contratual Jan/2027');
+    // Entrada 2: preservada integralmente
+    assert.equal(corrected.valueHistory[2].amount, 115.0);
+    assert.equal(corrected.valueHistory[2].effectiveFrom, '2027-07-01');
+    assert.equal(corrected.valueHistory[2].effectiveTo, undefined);
+    assert.equal(corrected.valueHistory[2].note, 'Reajuste plano Jul/2027');
+    // Campo amount de topo continua refletindo a faixa mais recente (R$ 115,00)
+    assert.equal(corrected.amount, 115.0);
+
+    const expenses = Database.getFixedExpenses(undefined, admin);
+    const decFull = calculateManagerialOperatingResult({
+      range: resolveManagerialPeriodRange({ mode: 'mes', dateIso: '2026-12-31', month: 12, year: 2026, todayIso: '2027-08-01' }),
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: expenses,
+    });
+    const janFull = calculateManagerialOperatingResult({
+      range: resolveManagerialPeriodRange({ mode: 'mes', dateIso: '2027-01-31', month: 1, year: 2027, todayIso: '2027-08-01' }),
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: expenses,
+    });
+    const julFull = calculateManagerialOperatingResult({
+      range: resolveManagerialPeriodRange({ mode: 'mes', dateIso: '2027-07-31', month: 7, year: 2027, todayIso: '2027-08-01' }),
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: expenses,
+    });
+    approxEqual(decFull.accruedFixedExpenses, 84.9, 1e-6, 'Dez/2026 deve refletir R$ 84,90');
+    approxEqual(janFull.accruedFixedExpenses, 100.0, 1e-6, 'Jan/2027 deve preservar R$ 100,00');
+    approxEqual(julFull.accruedFixedExpenses, 115.0, 1e-6, 'Jul/2027 deve preservar R$ 115,00');
+  });
+
+  // 21.4 — Teste 4: Registrar reajuste real de preço continua preservando histórico anterior e fechando vigência em D-1
+  await runTest('21.4 [Teste 4] Registrar reajuste real (register_adjustment) preserva histórico anterior e calcula por vigência', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+
+    const exp = Database.createFixedExpense(
+      {
+        description: 'Internet da Loja',
+        category: 'internet',
+        amount: 84.9,
+        periodicity: 'mensal',
+        startDate: '2026-12-01',
+        companyId: 'comp-matriz',
+      },
+      admin
+    );
+
+    const adjusted = Database.updateFixedExpense(
+      exp.id,
+      {
+        amount: 99.9,
+        periodicity: 'mensal',
+        valueChangeMode: 'register_adjustment',
+        valueChangeEffectiveFrom: '2026-12-16',
+        valueChangeNote: 'Reajuste anual da operadora',
+      },
+      admin
+    );
+
+    assert.equal(adjusted.amount, 99.9);
+    assert.equal(adjusted.valueHistory.length, 2);
+    assert.equal(adjusted.valueHistory[0].amount, 84.9);
+    assert.equal(adjusted.valueHistory[0].effectiveFrom, '2026-12-01');
+    assert.equal(adjusted.valueHistory[0].effectiveTo, '2026-12-15');
+    assert.equal(adjusted.valueHistory[1].amount, 99.9);
+    assert.equal(adjusted.valueHistory[1].effectiveFrom, '2026-12-16');
+    assert.equal(adjusted.valueHistory[1].effectiveTo, undefined);
+    assert.equal(adjusted.valueHistory[1].note, 'Reajuste anual da operadora');
+
+    const firstHalf = calculateManagerialOperatingResult({
+      range: resolveManagerialPeriodRange({
+        mode: 'mes',
+        dateIso: '2026-12-15',
+        month: 12,
+        year: 2026,
+        todayIso: '2026-12-15',
+      }),
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: Database.getFixedExpenses(undefined, admin),
+    });
+    const fullMonth = calculateManagerialOperatingResult({
+      range: resolveManagerialPeriodRange({
+        mode: 'mes',
+        dateIso: '2026-12-31',
+        month: 12,
+        year: 2026,
+        todayIso: '2026-12-31',
+      }),
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [],
+      fixedExpenses: Database.getFixedExpenses(undefined, admin),
+    });
+
+    approxEqual(firstHalf.accruedFixedExpenses, (84.9 / 31) * 15, 1e-6);
+    approxEqual(fullMonth.accruedFixedExpenses, (84.9 / 31) * 15 + (99.9 / 31) * 16, 1e-6);
+  });
+
+  // 21.5 — Teste 5: Recálculo de períodos passados, atuais e resumo anônimo após correção do lançamento original
+  await runTest('21.5 [Teste 5] Períodos passados e atuais recalculam com precisão no motor e no resumo anônimo', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+
+    const exp = Database.createFixedExpense(
+      {
+        description: 'Sistema ERP',
+        category: 'sistemas_softwares',
+        amount: 79.9,
+        periodicity: 'mensal',
+        startDate: '2026-10-01',
+        companyId: 'comp-matriz',
+      },
+      admin
+    );
+    Database.updateFixedExpense(
+      exp.id,
+      {
+        amount: 95.0,
+        valueChangeMode: 'register_adjustment',
+        valueChangeEffectiveFrom: '2026-12-01',
+        valueChangeNote: 'Novo plano Dez/2026',
+      },
+      admin
+    );
+
+    // Corrige valor original de Out/Nov (79.90 -> 84.90)
+    Database.updateFixedExpense(
+      exp.id,
+      {
+        valueChangeMode: 'correct_original',
+        originalAmount: 84.9,
+        originalPeriodicity: 'mensal',
+      },
+      admin
+    );
+
+    const expenses = Database.getFixedExpenses(undefined, admin);
+    const summary = Database.getState().fixedExpenseAccrualSummary || [];
+
+    const checkPeriod = (range: ReturnType<typeof resolveManagerialPeriodRange>, expected: number, label: string) => {
+      const full = calculateManagerialOperatingResult({
+        range,
+        companyFilter: 'comp-matriz',
+        companies: Database.getState().companies,
+        orders: [],
+        products: [],
+        salesReturns: [],
+        paymentMethods: [],
+        users: [],
+        fixedExpenses: expenses,
+      });
+      const anon = calculateManagerialOperatingResult({
+        range,
+        companyFilter: 'comp-matriz',
+        companies: Database.getState().companies,
+        orders: [],
+        products: [],
+        salesReturns: [],
+        paymentMethods: [],
+        users: [],
+        fixedExpenses: [],
+        fixedExpenseSummarySegments: summary,
+      });
+      approxEqual(full.accruedFixedExpenses, expected, 1e-6, `${label} (completo)`);
+      approxEqual(anon.accruedFixedExpenses, expected, 1e-6, `${label} (resumo anônimo Dashboard)`);
+    };
+
+    checkPeriod(
+      resolveManagerialPeriodRange({ mode: 'mes', dateIso: '2026-10-31', month: 10, year: 2026, todayIso: '2026-12-11' }),
+      84.9,
+      'Out/2026 passado'
+    );
+    checkPeriod(
+      resolveManagerialPeriodRange({ mode: 'mes', dateIso: '2026-11-30', month: 11, year: 2026, todayIso: '2026-12-11' }),
+      84.9,
+      'Nov/2026 passado'
+    );
+    checkPeriod(
+      resolveManagerialPeriodRange({ mode: 'mes', dateIso: '2026-12-11', month: 12, year: 2026, todayIso: '2026-12-11' }),
+      (95.0 / 31) * 11,
+      'Dez/2026 atual parcial'
+    );
+  });
+
+  // 21.6 — Teste 6: Painel de Resultado (Lucro Líquido Estimado) e interface de seleção explícita
+  await runTest('21.6 [Teste 6] Painel de Resultado reflete correção no Lucro Líquido Estimado e UI exige escolha explícita', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+
+    const exp = Database.createFixedExpense(
+      {
+        description: 'Sistema da Loja - Gestão Fácil ERP',
+        category: 'sistemas_softwares',
+        amount: 79.9,
+        periodicity: 'mensal',
+        startDate: '2026-12-01',
+        companyId: 'comp-matriz',
+      },
+      admin
+    );
+
+    const sampleOrder: Order = {
+      id: 'ORD-RES-216',
+      orderNumber: 216,
+      companyId: 'comp-matriz',
+      customerId: 'c1',
+      customerName: 'Cliente Teste',
+      sellerId: admin.id,
+      sellerName: admin.name,
+      date: '2026-12-05T14:00:00.000Z',
+      items: [
+        {
+          productId: 'p1',
+          productName: 'Produto Teste',
+          quantity: 10,
+          unitPrice: 100,
+          costPrice: 60,
+          total: 1000,
+          discount: 0,
+        },
+      ],
+      subtotal: 1000,
+      discount: 0,
+      total: 1000,
+      status: 'concluido',
+      paymentMethod: 'PIX',
+      paymentStatus: 'pago',
+    } as any;
+
+    const dec11Range = resolveManagerialPeriodRange({
+      mode: 'mes',
+      dateIso: '2026-12-11',
+      month: 12,
+      year: 2026,
+      todayIso: '2026-12-11',
+    });
+
+    const before = calculateManagerialOperatingResult({
+      range: dec11Range,
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [sampleOrder],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [admin],
+      fixedExpenses: Database.getFixedExpenses(undefined, admin),
+    });
+
+    Database.updateFixedExpense(
+      exp.id,
+      {
+        amount: 84.9,
+        valueChangeMode: 'correct_original',
+      },
+      admin
+    );
+
+    const after = calculateManagerialOperatingResult({
+      range: dec11Range,
+      companyFilter: 'comp-matriz',
+      companies: Database.getState().companies,
+      orders: [sampleOrder],
+      products: [],
+      salesReturns: [],
+      paymentMethods: [],
+      users: [admin],
+      fixedExpenses: Database.getFixedExpenses(undefined, admin),
+    });
+
+    const expectedDelta = ((84.9 - 79.9) / 31) * 11;
+    approxEqual(after.accruedFixedExpenses - before.accruedFixedExpenses, expectedDelta, 1e-6);
+    approxEqual(before.estimatedNetProfit - after.estimatedNetProfit, expectedDelta, 1e-6);
+    approxEqual(after.fixedExpensesDailyAverage, 84.9 / 31, 1e-6);
+
+    // Verifica contrato da interface em ManagerialResultAnalysisView.tsx
+    const viewSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/reports/ManagerialResultAnalysisView.tsx'),
+      'utf-8'
+    );
+    assert.ok(viewSrc.includes('Corrigir valor do lançamento original'), 'UI deve exibir opção explícita de correção');
+    assert.ok(viewSrc.includes('Registrar reajuste de preço'), 'UI deve exibir opção explícita de reajuste');
+    assert.ok(
+      viewSrc.includes("valueChangeMode: 'correct_original'") &&
+        viewSrc.includes("valueChangeMode: 'register_adjustment'"),
+      'UI deve enviar explicitamente o modo escolhido para Database.updateFixedExpense'
+    );
+    assert.ok(
+      viewSrc.includes(
+        'Selecione se deseja "Corrigir valor do lançamento original" ou "Registrar reajuste de preço" antes de salvar.'
+      ),
+      'UI deve exigir escolha explícita ao alterar valor sem reajustes posteriores'
+    );
+  });
+
+  // 21.7 — Teste 7: Persistência local e sincronização/reconciliação com Firebase preservam correção sem restaurar valor antigo
+  await runTest('21.7 [Teste 7] Persistência local e reconciliação Firebase preservam correção sem restaurar R$ 79,90', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+
+    const created = Database.createFixedExpense(
+      {
+        description: 'Sistema da Loja - Gestão Fácil ERP',
+        category: 'sistemas_softwares',
+        amount: 79.9,
+        periodicity: 'mensal',
+        startDate: '2026-12-01',
+        companyId: 'comp-matriz',
+      },
+      admin
+    );
+
+    // Simula snapshot antigo ainda armazenado no Firestore antes do push da correção
+    const staleRemoteDoc: ManagerialFixedExpense = JSON.parse(JSON.stringify(created));
+
+    const corrected = Database.updateFixedExpense(
+      created.id,
+      {
+        amount: 84.9,
+        valueChangeMode: 'correct_original',
+      },
+      admin
+    );
+
+    // 1) Verifica persistência real em localStorage simulando recarga completa da página
+    (Database as any).state = null;
+    Database.load();
+    const storedExp = Database.getFixedExpenses(undefined, admin).find((e) => e.id === created.id);
+    assert.equal(storedExp?.amount, 84.9);
+    assert.equal(storedExp?.valueHistory?.length, 1);
+    assert.equal(storedExp?.valueHistory?.[0]?.amount, 84.9);
+    assert.equal(storedExp?.valueHistory?.[0]?.note, 'Cadastro inicial');
+
+    // 2) Simula chegada de snapshot remoto desatualizado (R$ 79,90) via onSnapshot/reconciliação
+    const staleReconcile = Database.reconcileFixedExpensesFromRemote([staleRemoteDoc]);
+    assert.equal(staleReconcile.merged, false, 'Snapshot remoto antigo NÃO pode sobrescrever a correção local');
+    assert.equal(
+      staleReconcile.localUnsyncedChanges,
+      true,
+      'Deve sinalizar alteração local mais nova pendente de push ao Firestore'
+    );
+
+    const afterStale = Database.getFixedExpenses(undefined, admin).find((e) => e.id === created.id)!;
+    assert.equal(afterStale.amount, 84.9);
+    assert.equal(afterStale.valueHistory.length, 1);
+    assert.equal(afterStale.valueHistory[0].amount, 84.9);
+
+    // 3) Simula retorno do documento já sincronizado na nuvem (mesmo updatedAt e R$ 84,90)
+    const syncedRemoteDoc: ManagerialFixedExpense = JSON.parse(JSON.stringify(corrected));
+    const syncedReconcile = Database.reconcileFixedExpensesFromRemote([syncedRemoteDoc]);
+    assert.equal(syncedReconcile.merged, false);
+    assert.equal(syncedReconcile.localUnsyncedChanges, false);
+
+    // 4) Auditoria estática de syncFixedExpensesToFirebase: merge por updatedAt >= e atualização imediata do resumo anônimo
+    const syncSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/firebaseSync.ts'), 'utf-8');
+    assert.ok(
+      syncSrc.includes('(l.updatedAt || \'\') >= (prev.updatedAt || \'\')'),
+      'syncFixedExpensesToFirebase deve priorizar a versão local corrigida mais recente'
+    );
+    assert.ok(
+      syncSrc.includes('buildAnonymousFixedExpenseAccrualSummary(mergedCommitted.items)'),
+      'syncFixedExpensesToFirebase deve atualizar imediatamente /managerial_fixed_expense_summaries'
+    );
+  });
+
+  // 21.8 — Teste 8: Isolamento total de outras despesas fixas, Contas a Pagar, Contas a Receber, Caixa e Estoque
+  await runTest('21.8 [Teste 8] Correção e reajuste não afetam outras despesas fixas nem Contas a Pagar, Caixa ou Estoque', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+    const state = Database.getState();
+
+    // Popula registros em outros módulos para garantir isolamento absoluto
+    state.accountsPayable = [
+      { id: 'AP-1', description: 'Boleto Fornecedor', amount: 500, status: 'pendente', dueDate: '2026-12-20', companyId: 'comp-matriz' } as any,
+    ];
+    state.accountsReceivable = [
+      { id: 'AR-1', description: 'Recebível Cliente', amount: 1200, status: 'pendente', dueDate: '2026-12-18', companyId: 'comp-matriz' } as any,
+    ];
+    state.cashRegisters = [
+      { id: 'CR-1', companyId: 'comp-matriz', status: 'aberto', openingBalance: 300 } as any,
+    ];
+    state.stockBalances = [
+      { id: 'SB-1', companyId: 'comp-matriz', warehouseId: 'wh-1', productId: 'p1', quantity: 42 } as any,
+    ];
+    state.stockMovements = [
+      { id: 'SM-1', companyId: 'comp-matriz', warehouseId: 'wh-1', productId: 'p1', type: 'entrada', quantity: 42 } as any,
+    ];
+
+    const expSistema = Database.createFixedExpense(
+      { description: 'Sistema da Loja - Gestão Fácil ERP', category: 'sistemas_softwares', amount: 79.9, periodicity: 'mensal', startDate: '2026-12-01', companyId: 'comp-matriz' },
+      admin
+    );
+    const expInternet = Database.createFixedExpense(
+      { description: 'Internet da Loja', category: 'internet', amount: 50.0, periodicity: 'mensal', startDate: '2026-12-01', companyId: 'comp-matriz' },
+      admin
+    );
+    const expAluguel = Database.createFixedExpense(
+      { description: 'Aluguel da Loja', category: 'aluguel', amount: 1500.0, periodicity: 'mensal', startDate: '2026-12-01', companyId: 'comp-matriz' },
+      admin
+    );
+
+    const snapshotOtherModules = JSON.stringify({
+      accountsPayable: state.accountsPayable,
+      accountsReceivable: state.accountsReceivable,
+      cashRegisters: state.cashRegisters,
+      stockBalances: state.stockBalances,
+      stockMovements: state.stockMovements,
+    });
+    const snapshotInternet = JSON.stringify(expInternet);
+    const snapshotAluguel = JSON.stringify(expAluguel);
+
+    // Executa correção do valor original e depois um reajuste na despesa 1
+    Database.updateFixedExpense(expSistema.id, { amount: 84.9, valueChangeMode: 'correct_original' }, admin);
+    Database.updateFixedExpense(
+      expSistema.id,
+      { amount: 94.9, valueChangeMode: 'register_adjustment', valueChangeEffectiveFrom: '2027-01-01', valueChangeNote: 'Reajuste 2027' },
+      admin
+    );
+
+    const afterInternet = Database.getFixedExpenses(undefined, admin).find((e) => e.id === expInternet.id);
+    const afterAluguel = Database.getFixedExpenses(undefined, admin).find((e) => e.id === expAluguel.id);
+    assert.equal(JSON.stringify(afterInternet), snapshotInternet, 'Despesa Internet não pode sofrer qualquer alteração');
+    assert.equal(JSON.stringify(afterAluguel), snapshotAluguel, 'Despesa Aluguel não pode sofrer qualquer alteração');
+
+    const afterOtherModules = JSON.stringify({
+      accountsPayable: state.accountsPayable,
+      accountsReceivable: state.accountsReceivable,
+      cashRegisters: state.cashRegisters,
+      stockBalances: state.stockBalances,
+      stockMovements: state.stockMovements,
+    });
+    assert.equal(afterOtherModules, snapshotOtherModules, 'Contas a Pagar, Receber, Caixa e Estoque devem permanecer 100% intactos');
+  });
+
+  // 21.9 — Teste 9: Regressão dos fluxos existentes (criar, editar sem alterar valor, periodicidade anual, histórico, inativar e reativar)
+  await runTest('21.9 [Teste 9] Fluxos existentes de criação, edição de metadados, periodicidade, inativação e reativação preservados', () => {
+    const { admin } = setupCleanDatabaseWithUsers();
+
+    // 1) Criar
+    const exp = Database.createFixedExpense(
+      {
+        description: 'Seguro da Loja',
+        category: 'seguros',
+        amount: 1200,
+        periodicity: 'mensal',
+        startDate: '2026-12-01',
+        companyId: 'comp-matriz',
+      },
+      admin
+    );
+
+    // 2) Editar descrição/observação sem alterar valor -> não cria entrada no histórico
+    const metaEdited = Database.updateFixedExpense(
+      exp.id,
+      {
+        description: 'Seguro Empresarial Anual',
+        notes: 'Apólice corrigida',
+      },
+      admin
+    );
+    assert.equal(metaEdited.description, 'Seguro Empresarial Anual');
+    assert.equal(metaEdited.valueHistory.length, 1);
+
+    // 3) Corrigir periodicidade do lançamento original (mensal -> anual, R$ 1.200/ano = R$ 100/mês)
+    const periodicityFixed = Database.updateFixedExpense(
+      exp.id,
+      {
+        amount: 1200,
+        periodicity: 'anual',
+        valueChangeMode: 'correct_original',
+      },
+      admin
+    );
+    assert.equal(periodicityFixed.periodicity, 'anual');
+    assert.equal(periodicityFixed.valueHistory.length, 1);
+    assert.equal(periodicityFixed.valueHistory[0].periodicity, 'anual');
+
+    const day1 = calculateDailyFixedExpenseAccrual(periodicityFixed, '2026-12-01');
+    approxEqual(day1.accrued, 1200 / 12 / 31, 1e-6, 'Periodicidade anual corrigida deve ratear por 12 meses e 31 dias');
+
+    // 4) Inativar a partir de 2026-12-11 (apropria 10 dias e zera a partir de 11/12)
+    const inactivated = Database.inactivateFixedExpense(exp.id, '2026-12-11', admin);
+    assert.equal(inactivated.status, 'inativo');
+    assert.equal(inactivated.inactiveFrom, '2026-12-11');
+    const day11Inactive = calculateDailyFixedExpenseAccrual(inactivated, '2026-12-11');
+    assert.equal(day11Inactive.accrued, 0, 'A partir da data de inativação a apropriação diária deve ser zero');
+
+    // 5) Reativar (volta a apropriar normalmente)
+    const reactivated = Database.reactivateFixedExpense(exp.id, admin);
+    assert.equal(reactivated.status, 'ativo');
+    assert.equal(reactivated.inactiveFrom, undefined);
+    const day11Reactivated = calculateDailyFixedExpenseAccrual(reactivated, '2026-12-11');
+    approxEqual(day11Reactivated.accrued, 1200 / 12 / 31, 1e-6, 'Após reativação a apropriação diária deve voltar ao normal');
+  });
+
+  console.log('\n🎉 Todos os 29 testes (20 blocos base + 9 testes de correção de valor original vs reajuste, Sync, Backup, Regras e Regressão) passaram com sucesso!');
 }
 
 main().catch((err) => {

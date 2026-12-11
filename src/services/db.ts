@@ -12198,8 +12198,12 @@ export class Database {
   }
 
   /**
-   * Atualiza uma despesa fixa gerencial preservando o histórico de valores anteriores
-   * para não alterar cálculos retroativos quando o valor ou periodicidade muda.
+   * Atualiza uma despesa fixa gerencial com suporte explícito a dois modos de alteração de valor:
+   * - 'correct_original': corrige o valor/periodicidade do lançamento original (valueHistory[0])
+   *   sem criar evento de reajuste, recalculando retroativamente desde a data de início e
+   *   preservando integralmente eventuais reajustes legítimos posteriores (valueHistory[1..]).
+   * - 'register_adjustment' (padrão legado): preserva o valor anterior no histórico e registra
+   *   um novo evento de reajuste a partir de valueChangeEffectiveFrom.
    */
   public static updateFixedExpense(
     id: string,
@@ -12214,6 +12218,9 @@ export class Database {
       status?: 'ativo' | 'inativo';
       inactiveFrom?: string | null;
       notes?: string;
+      valueChangeMode?: 'correct_original' | 'register_adjustment';
+      originalAmount?: number;
+      originalPeriodicity?: FixedExpensePeriodicity;
       valueChangeEffectiveFrom?: string;
       valueChangeNote?: string;
     },
@@ -12228,8 +12235,12 @@ export class Database {
     }
 
     const existing = list[idx];
-    const nowIso = new Date().toISOString();
-    const todayIso = nowIso.slice(0, 10);
+    const rawNowMs = Date.now();
+    const prevUpdatedMs = existing.updatedAt ? Date.parse(existing.updatedAt) : NaN;
+    const monotonicNowMs =
+      Number.isFinite(prevUpdatedMs) && rawNowMs <= prevUpdatedMs ? prevUpdatedMs + 1 : rawNowMs;
+    const nowIso = new Date(monotonicNowMs).toISOString();
+    const todayIso = new Date(rawNowMs).toISOString().slice(0, 10);
 
     const nextDescription =
       updates.description !== undefined ? updates.description.trim() : existing.description;
@@ -12287,7 +12298,7 @@ export class Database {
               changedAt: existing.createdAt,
               changedByUserId: existing.createdByUserId,
               changedByUserName: existing.createdByUserName,
-              note: 'Vigência inicial',
+              note: 'Cadastro inicial',
             },
           ]
     )
@@ -12305,67 +12316,104 @@ export class Database {
       history[0].effectiveFrom = nextStartDate;
     }
 
-    const latestBefore = history[history.length - 1];
-    const valueOrPeriodicityChanged =
-      Math.abs(nextAmount - latestBefore.amount) > 1e-9 ||
-      nextPeriodicity !== latestBefore.periodicity;
+    let correctedOriginalValue = false;
 
-    if (valueOrPeriodicityChanged) {
-      const effectiveFrom = (updates.valueChangeEffectiveFrom || todayIso).trim();
-      if (!this.isValidDateIsoString(effectiveFrom)) {
-        throw new Error('Data de vigência da alteração de valor inválida (AAAA-MM-DD).');
+    if (updates.valueChangeMode === 'correct_original') {
+      // OPÇÃO A: Corrigir valor/periodicidade do lançamento original (history[0])
+      // sem criar evento de reajuste e preservando integralmente reajustes posteriores (history[1..])
+      const targetOriginalAmount =
+        updates.originalAmount !== undefined ? Number(updates.originalAmount) : nextAmount;
+      if (!Number.isFinite(targetOriginalAmount) || targetOriginalAmount <= 0) {
+        throw new Error('Informe um valor original válido maior que zero.');
       }
-      if (effectiveFrom < nextStartDate) {
-        throw new Error(
-          'A data de vigência da alteração de valor não pode ser anterior à data de início da despesa.'
-        );
-      }
+      const targetOriginalPeriodicity: FixedExpensePeriodicity =
+        updates.originalPeriodicity !== undefined
+          ? updates.originalPeriodicity === 'anual'
+            ? 'anual'
+            : 'mensal'
+          : nextPeriodicity;
 
-      const sameDateIdx = history.findIndex((h) => h.effectiveFrom === effectiveFrom);
-      if (sameDateIdx >= 0) {
-        history[sameDateIdx] = {
-          ...history[sameDateIdx],
-          amount: nextAmount,
-          periodicity: nextPeriodicity,
+      const originalEntry = history[0];
+      const originalChanged =
+        Math.abs(targetOriginalAmount - originalEntry.amount) > 1e-9 ||
+        targetOriginalPeriodicity !== originalEntry.periodicity;
+
+      if (originalChanged) {
+        history[0] = {
+          ...originalEntry,
+          amount: targetOriginalAmount,
+          periodicity: targetOriginalPeriodicity,
           changedAt: nowIso,
           changedByUserId: admin.id,
           changedByUserName: admin.name,
-          note: updates.valueChangeNote?.trim() || history[sameDateIdx].note || 'Atualização de valor',
+          note: originalEntry.note || 'Cadastro inicial',
         };
-      } else {
-        // Fecha a vigência imediatamente anterior em (effectiveFrom - 1 dia) para preservar períodos passados intactos
-        let prevIdx = -1;
-        for (let i = 0; i < history.length; i++) {
-          if (history[i].effectiveFrom < effectiveFrom) {
-            prevIdx = i;
-          }
+        correctedOriginalValue = true;
+      }
+    } else {
+      // OPÇÃO B (ou chamadas legadas sem valueChangeMode): Registrar reajuste de preço preservando histórico anterior
+      const latestBefore = history[history.length - 1];
+      const valueOrPeriodicityChanged =
+        Math.abs(nextAmount - latestBefore.amount) > 1e-9 ||
+        nextPeriodicity !== latestBefore.periodicity;
+
+      if (valueOrPeriodicityChanged) {
+        const effectiveFrom = (updates.valueChangeEffectiveFrom || todayIso).trim();
+        if (!this.isValidDateIsoString(effectiveFrom)) {
+          throw new Error('Data de vigência da alteração de valor inválida (AAAA-MM-DD).');
         }
-        const dayBefore = this.subtractOneCalendarDayIso(effectiveFrom);
-        if (prevIdx >= 0) {
-          if (!history[prevIdx].effectiveTo || history[prevIdx].effectiveTo! >= effectiveFrom) {
-            history[prevIdx] = {
-              ...history[prevIdx],
-              effectiveTo: dayBefore,
-            };
-          }
+        if (effectiveFrom < nextStartDate) {
+          throw new Error(
+            'A data de vigência da alteração de valor não pode ser anterior à data de início da despesa.'
+          );
         }
 
-        const nextEntryAfter = history.find((h) => h.effectiveFrom > effectiveFrom);
-        const newEntry: FixedExpenseValueHistoryEntry = {
-          id: `FXH-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-          effectiveFrom,
-          ...(nextEntryAfter
-            ? { effectiveTo: this.subtractOneCalendarDayIso(nextEntryAfter.effectiveFrom) }
-            : {}),
-          amount: nextAmount,
-          periodicity: nextPeriodicity,
-          changedAt: nowIso,
-          changedByUserId: admin.id,
-          changedByUserName: admin.name,
-          note: updates.valueChangeNote?.trim() || 'Reajuste de valor',
-        };
-        history.push(newEntry);
-        history.sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+        const sameDateIdx = history.findIndex((h) => h.effectiveFrom === effectiveFrom);
+        if (sameDateIdx >= 0) {
+          history[sameDateIdx] = {
+            ...history[sameDateIdx],
+            amount: nextAmount,
+            periodicity: nextPeriodicity,
+            changedAt: nowIso,
+            changedByUserId: admin.id,
+            changedByUserName: admin.name,
+            note: updates.valueChangeNote?.trim() || history[sameDateIdx].note || 'Atualização de valor',
+          };
+        } else {
+          // Fecha a vigência imediatamente anterior em (effectiveFrom - 1 dia) para preservar períodos passados intactos
+          let prevIdx = -1;
+          for (let i = 0; i < history.length; i++) {
+            if (history[i].effectiveFrom < effectiveFrom) {
+              prevIdx = i;
+            }
+          }
+          const dayBefore = this.subtractOneCalendarDayIso(effectiveFrom);
+          if (prevIdx >= 0) {
+            if (!history[prevIdx].effectiveTo || history[prevIdx].effectiveTo! >= effectiveFrom) {
+              history[prevIdx] = {
+                ...history[prevIdx],
+                effectiveTo: dayBefore,
+              };
+            }
+          }
+
+          const nextEntryAfter = history.find((h) => h.effectiveFrom > effectiveFrom);
+          const newEntry: FixedExpenseValueHistoryEntry = {
+            id: `FXH-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            effectiveFrom,
+            ...(nextEntryAfter
+              ? { effectiveTo: this.subtractOneCalendarDayIso(nextEntryAfter.effectiveFrom) }
+              : {}),
+            amount: nextAmount,
+            periodicity: nextPeriodicity,
+            changedAt: nowIso,
+            changedByUserId: admin.id,
+            changedByUserName: admin.name,
+            note: updates.valueChangeNote?.trim() || 'Reajuste de valor',
+          };
+          history.push(newEntry);
+          history.sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+        }
       }
     }
 
@@ -12423,7 +12471,9 @@ export class Database {
       'DESPESA_FIXA_ATUALIZADA',
       'RELATORIOS_GERENCIAIS',
       updated.id,
-      `Despesa fixa gerencial "${updated.description}" atualizada (${updated.periodicity}, R$ ${updated.amount.toFixed(2)}, status: ${updated.status}).`
+      correctedOriginalValue
+        ? `Despesa fixa gerencial "${updated.description}" teve o valor original corrigido para R$ ${history[0].amount.toFixed(2)} (${history[0].periodicity}) sem criar reajuste.`
+        : `Despesa fixa gerencial "${updated.description}" atualizada (${updated.periodicity}, R$ ${updated.amount.toFixed(2)}, status: ${updated.status}).`
     );
     this.persist();
     return {
