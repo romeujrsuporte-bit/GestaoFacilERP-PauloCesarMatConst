@@ -290,11 +290,25 @@ export default function App() {
     }
 
     // Checagem de permissões granulares definidas pelo admin para este usuário
+    const isManagerialReportRoute =
+      targetModule === 'reports' ||
+      targetModule === 'reports_sales' ||
+      targetModule === 'reports_bonifications' ||
+      targetModule === 'reports_stock' ||
+      targetModule === 'reports_production' ||
+      targetModule === 'reports_dre_gerencial';
+
     if (!Database.isAdmin()) {
       const permModule = targetModule === 'orders_history_profit' ? 'orders_history' : targetModule;
       const isAllowedSub = Database.isSubItemAllowedForCurrentUser(permModule);
       const isAllowedSec = Database.isMenuSectionAllowedForCurrentUser(permModule);
-      if ((!isAllowedSub && !isAllowedSec && targetModule !== 'dashboard') || (targetModule === 'orders_history_profit' && !Database.canCurrentUserView('grossProfit'))) {
+      const isHiddenByMenuConfig =
+        isManagerialReportRoute && Database.isManagerialReportSubItemHiddenByConfig(targetModule);
+      if (
+        isHiddenByMenuConfig ||
+        (!isAllowedSub && !isAllowedSec && targetModule !== 'dashboard') ||
+        (targetModule === 'orders_history_profit' && !Database.canCurrentUserView('grossProfit'))
+      ) {
         toast.error(
           'Acesso restrito: seu perfil de usuário não possui permissão concedida pelo administrador para utilizar este recurso.',
           'Módulo Bloqueado'
@@ -899,9 +913,22 @@ export default function App() {
           : currentModule === 'inventario_scan'
           ? 'gestao_facil_scan'
           : currentModule;
+      const isManagerialReportCurrent =
+        currentModule === 'reports' ||
+        currentModule === 'reports_sales' ||
+        currentModule === 'reports_bonifications' ||
+        currentModule === 'reports_stock' ||
+        currentModule === 'reports_production' ||
+        currentModule === 'reports_dre_gerencial';
+      const isHiddenByMenuConfig =
+        isManagerialReportCurrent && Database.isManagerialReportSubItemHiddenByConfig(currentModule);
       const isAllowedSub = Database.isSubItemAllowedForCurrentUser(permModule);
       const isAllowedSec = Database.isMenuSectionAllowedForCurrentUser(permModule);
-      if ((!isAllowedSub && !isAllowedSec && currentModule !== 'dashboard') || (currentModule === 'orders_history_profit' && !Database.canCurrentUserView('grossProfit'))) {
+      if (
+        isHiddenByMenuConfig ||
+        (!isAllowedSub && !isAllowedSec && currentModule !== 'dashboard') ||
+        (currentModule === 'orders_history_profit' && !Database.canCurrentUserView('grossProfit'))
+      ) {
         return (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-50 min-h-[60vh]">
             <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mb-3 border border-amber-200">
@@ -1067,6 +1094,7 @@ export default function App() {
       case 'chart_of_accounts':
         return <FinancialView initialSubTab="plano_contas" />;
       case 'dre_gerencial':
+      case 'reports_dre_gerencial':
         return <FinancialView initialSubTab="dre_gerencial" />;
       case 'cash_register':
         return <FinancialView initialSubTab="caixa_pdv" />;
@@ -1081,7 +1109,14 @@ export default function App() {
       case 'excel_tools':
         return <ExcelToolsView onNavigateHome={() => navigateTo(Database.getDefaultModuleForCurrentUser())} />;
       case 'reports':
-        return <ReportsView />;
+      case 'reports_sales':
+        return <ReportsView initialTab="vendas" standalone />;
+      case 'reports_bonifications':
+        return <ReportsView initialTab="bonificacoes" standalone />;
+      case 'reports_stock':
+        return <ReportsView initialTab="estoque" standalone />;
+      case 'reports_production':
+        return <ReportsView initialTab="producao" standalone />;
       case 'managerial_result_analysis':
         return Database.isGeneralAdminAuthorized() ? (
           <ManagerialResultAnalysisView />

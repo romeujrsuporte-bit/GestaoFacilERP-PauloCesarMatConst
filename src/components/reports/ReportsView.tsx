@@ -24,7 +24,43 @@ import { A4ReportsPreviewModal, A4ReportType } from './A4ReportsPreviewModal';
 import { BonificationsReportPanel } from './BonificationsReportPanel';
 import { ManagerialResultAnalysisView } from './ManagerialResultAnalysisView';
 
-export const ReportsView: React.FC = () => {
+export type ReportsViewTab = 'vendas' | 'bonificacoes' | 'estoque' | 'producao';
+
+interface ReportsViewProps {
+  initialTab?: ReportsViewTab;
+  standalone?: boolean;
+}
+
+const STANDALONE_REPORT_HEADERS: Record<
+  ReportsViewTab,
+  { title: string; subtitle: string }
+> = {
+  vendas: {
+    title: 'Relatório Gerencial — Vendas & Canais',
+    subtitle:
+      'Painel consolidado para tomada de decisão: faturamento, ticket médio, canais de venda, produtos mais vendidos e desempenho por vendedor.',
+  },
+  bonificacoes: {
+    title: 'Relatório Gerencial — Bonificações',
+    subtitle:
+      'Acompanhamento consolidado de bonificações e cortesias concedidas por empresa, período, produto e vendedor.',
+  },
+  estoque: {
+    title: 'Relatório Gerencial — Estoque Crítico',
+    subtitle:
+      'Monitoramento de produtos ativos com saldo disponível zerado ou abaixo do estoque mínimo para reposição.',
+  },
+  producao: {
+    title: 'Relatório Gerencial — Produção Realizada',
+    subtitle:
+      'Histórico detalhado das ordens de produção interna, quantidades fabricadas e consumo real de matérias-primas.',
+  },
+};
+
+export const ReportsView: React.FC<ReportsViewProps> = ({
+  initialTab = 'vendas',
+  standalone = false,
+}) => {
   const [dbState, setDbState] = useState(Database.getState());
   useEffect(() => {
     return Database.subscribe(() => {
@@ -37,9 +73,13 @@ export const ReportsView: React.FC = () => {
 
   const [reportTab, setReportTab] = useState<
     'vendas' | 'bonificacoes' | 'estoque' | 'financeiro' | 'producao' | 'resultado_despesas_fixas'
-  >('vendas');
+  >(initialTab);
   const [selectedCompanyFilter, setSelectedCompanyFilter] = useState<string>(currentCompany.id);
   const [a4ReportModal, setA4ReportModal] = useState<A4ReportType | null>(null);
+
+  useEffect(() => {
+    setReportTab(initialTab);
+  }, [initialTab]);
 
   const companies = dbState.companies || [];
 
@@ -92,6 +132,15 @@ export const ReportsView: React.FC = () => {
     return p.status === 'ativo' && stock.available <= p.minStock;
   });
 
+  const standaloneHeader =
+    standalone &&
+    (reportTab === 'vendas' ||
+      reportTab === 'bonificacoes' ||
+      reportTab === 'estoque' ||
+      reportTab === 'producao')
+      ? STANDALONE_REPORT_HEADERS[reportTab]
+      : null;
+
   return (
     <div className={reportTab === 'estoque' ? 'flex flex-col gap-4 lg:h-[calc(100vh-7rem)]' : 'space-y-4'}>
       {/* Topo / Seletor de Relatórios */}
@@ -99,10 +148,16 @@ export const ReportsView: React.FC = () => {
         <div>
           <h2 className="text-base font-bold text-slate-800 flex items-center gap-2">
             <BarChart3 className="text-indigo-600" size={20} />
-            <span>Indicadores & Relatórios Gerenciais da Pequena Empresa</span>
+            <span>
+              {standaloneHeader
+                ? standaloneHeader.title
+                : 'Indicadores & Relatórios Gerenciais da Pequena Empresa'}
+            </span>
           </h2>
           <p className="text-xs text-slate-500">
-            Painel consolidado para tomada de decisão: faturamento, ticket médio, canais de venda e rentabilidade.
+            {standaloneHeader
+              ? standaloneHeader.subtitle
+              : 'Painel consolidado para tomada de decisão: faturamento, ticket médio, canais de venda e rentabilidade.'}
           </p>
         </div>
 
@@ -125,53 +180,55 @@ export const ReportsView: React.FC = () => {
             </select>
           </div>
 
-          <div className="flex bg-slate-100 p-1 rounded-xl text-xs font-bold overflow-x-auto">
-            <button
-              onClick={() => setReportTab('vendas')}
-              className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                reportTab === 'vendas' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Vendas & Canais
-            </button>
-            <button
-              onClick={() => setReportTab('bonificacoes')}
-              className={`flex items-center gap-1 px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                reportTab === 'bonificacoes' ? 'bg-sky-600 text-white shadow-xs' : 'text-sky-700 hover:bg-sky-50'
-              }`}
-            >
-              <Gift size={13} />
-              <span>Bonificações</span>
-            </button>
-            <button
-              onClick={() => setReportTab('estoque')}
-              className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                reportTab === 'estoque' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Estoque Crítico ({lowStockProducts.length})
-            </button>
-            <button
-              onClick={() => setReportTab('producao')}
-              className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                reportTab === 'producao' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Produção Realizada
-            </button>
-            {isGeneralAdmin && (
+          {!standalone && (
+            <div className="flex bg-slate-100 p-1 rounded-xl text-xs font-bold overflow-x-auto">
               <button
-                onClick={() => setReportTab('resultado_despesas_fixas')}
+                onClick={() => setReportTab('vendas')}
                 className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                  reportTab === 'resultado_despesas_fixas'
-                    ? 'bg-indigo-600 text-white shadow-xs'
-                    : 'text-indigo-700 hover:bg-indigo-50'
+                  reportTab === 'vendas' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Resultado & Despesas Fixas
+                Vendas & Canais
               </button>
-            )}
-          </div>
+              <button
+                onClick={() => setReportTab('bonificacoes')}
+                className={`flex items-center gap-1 px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                  reportTab === 'bonificacoes' ? 'bg-sky-600 text-white shadow-xs' : 'text-sky-700 hover:bg-sky-50'
+                }`}
+              >
+                <Gift size={13} />
+                <span>Bonificações</span>
+              </button>
+              <button
+                onClick={() => setReportTab('estoque')}
+                className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                  reportTab === 'estoque' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Estoque Crítico ({lowStockProducts.length})
+              </button>
+              <button
+                onClick={() => setReportTab('producao')}
+                className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                  reportTab === 'producao' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Produção Realizada
+              </button>
+              {isGeneralAdmin && (
+                <button
+                  onClick={() => setReportTab('resultado_despesas_fixas')}
+                  className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                    reportTab === 'resultado_despesas_fixas'
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-indigo-700 hover:bg-indigo-50'
+                  }`}
+                >
+                  Resultado & Despesas Fixas
+                </button>
+              )}
+            </div>
+          )}
 
           {reportTab !== 'bonificacoes' && reportTab !== 'resultado_despesas_fixas' && (
             <button
@@ -191,8 +248,8 @@ export const ReportsView: React.FC = () => {
         </div>
       </div>
 
-      {/* ABA ANÁLISE DE RESULTADO E DESPESAS FIXAS (EXCLUSIVO ADMINISTRADOR GERAL) */}
-      {reportTab === 'resultado_despesas_fixas' && isGeneralAdmin && (
+      {/* ABA ANÁLISE DE RESULTADO E DESPESAS FIXAS (EXCLUSIVO ADMINISTRADOR GERAL — somente no modo não-standalone) */}
+      {!standalone && reportTab === 'resultado_despesas_fixas' && isGeneralAdmin && (
         <ManagerialResultAnalysisView embeddedCompanyFilter={selectedCompanyFilter} />
       )}
 

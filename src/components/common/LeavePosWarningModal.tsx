@@ -109,7 +109,13 @@ export const LeavePosWarningModal: React.FC<LeavePosWarningModalProps> = ({
       case 'excel_tools':
         return 'Ferramentas Excel';
       case 'reports':
-        return 'Relatórios';
+      case 'reports_sales':
+      case 'reports_bonifications':
+      case 'reports_stock':
+      case 'reports_production':
+      case 'reports_dre_gerencial':
+      case 'managerial_result_analysis':
+        return 'Relatórios Gerenciais';
       case 'settings':
       case 'settings_menus':
       case 'settings_printer':

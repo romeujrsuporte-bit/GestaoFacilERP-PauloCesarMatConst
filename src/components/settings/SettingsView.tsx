@@ -231,11 +231,11 @@ export const MENU_SECTIONS_CATALOG: MenuCatalogItem[] = [
   },
   {
     id: 'relatorios',
-    label: 'Relatórios',
-    description: 'Relatórios analíticos consolidados de faturamento, curva ABC, produtos mais vendidos e margens.',
+    label: 'Relatórios Gerenciais',
+    description: 'Relatórios gerenciais consolidados: Vendas & Canais, Bonificações, Estoque Crítico, Produção Realizada, DRE Gerencial e Resultado e Despesas Fixas.',
     iconName: 'bar-chart-3',
     subItems: [
-      { id: 'reports', label: 'Relatórios Gerenciais', description: 'Gráficos e estatísticas consolidadas da operação' },
+      { id: 'reports', label: 'Relatórios Gerenciais (Vendas, Bonificações, Estoque e Produção)', description: 'Controla visibilidade de Vendas & Canais, Bonificações, Estoque Crítico e Produção Realizada' },
     ],
   },
   {

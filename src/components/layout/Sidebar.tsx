@@ -244,14 +244,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'relatorios',
-      label: 'Relatórios',
+      label: 'Relatórios Gerenciais',
       icon: <BarChart3 size={18} />,
-      defaultModule: 'reports',
+      defaultModule: 'reports_sales',
       subItems: [
-        { id: 'reports', label: 'Relatórios Gerenciais' },
-        { id: 'dre_gerencial', label: 'DRE Gerencial' },
+        { id: 'reports_sales', label: 'Vendas & Canais' },
+        { id: 'reports_bonifications', label: 'Bonificações' },
+        { id: 'reports_stock', label: 'Estoque Crítico' },
+        { id: 'reports_production', label: 'Produção Realizada' },
+        { id: 'reports_dre_gerencial', label: 'DRE Gerencial' },
         ...(Database.isGeneralAdminAuthorized(currentUser)
-          ? [{ id: 'managerial_result_analysis', label: 'Análise de Resultado e Despesas Fixas' }]
+          ? [{ id: 'managerial_result_analysis', label: 'Resultado e Despesas Fixas' }]
           : []),
       ],
     },
@@ -350,26 +353,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
           if (!isAdmin && !isGerente && sub.id === 'settings') {
             return false;
           }
-          // Submenu oculto globalmente nas preferências (protege 'settings' para Admin e Gerente Geral)
-          if (!(sub.id === 'settings' && (isAdmin || isGerente)) && menuConfig.hiddenSubItems.includes(sub.id)) {
+          const canonicalSubId = Database.getCanonicalPermissionSubItemId(sub.id);
+          // Submenu oculto globalmente nas preferências (protege 'settings' para Admin e Gerente Geral; respeita IDs herdados como 'reports' e 'dre_gerencial')
+          if (
+            !(sub.id === 'settings' && (isAdmin || isGerente)) &&
+            (menuConfig.hiddenSubItems.includes(sub.id) ||
+              (canonicalSubId !== sub.id && menuConfig.hiddenSubItems.includes(canonicalSubId)))
+          ) {
+            return false;
+          }
+          // Atalho DRE Gerencial dentro de Relatórios Gerenciais preserva integralmente a exigência de permissão financeira
+          if (!isAdmin && sub.id === 'reports_dre_gerencial' && !permissions.canAccessFinancial) {
             return false;
           }
           // Permissão granular do submenu definida pelo admin para este usuário
-          const permSubId =
-            sub.id === 'settings_labels'
-              ? 'settings_printer'
-              : sub.id === 'inventario_scan'
-              ? 'gestao_facil_scan'
-              : sub.id;
-          if (!isAdmin && !Database.isSubItemAllowedForCurrentUser(permSubId)) {
+          if (!isAdmin && !Database.isSubItemAllowedForCurrentUser(sub.id)) {
             return false;
           }
           return true;
         });
 
+        const resolvedDefaultModule =
+          !isAdmin && !isGerente && section.id === 'configuracoes'
+            ? 'settings_preferences'
+            : section.id === 'relatorios'
+            ? visibleSubs[0]?.id || section.defaultModule
+            : section.defaultModule;
+
         return {
           ...section,
-          defaultModule: !isAdmin && !isGerente && section.id === 'configuracoes' ? 'settings_preferences' : section.defaultModule,
+          defaultModule: resolvedDefaultModule,
           subItems: visibleSubs,
         };
       })
@@ -478,7 +491,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
               const hasSubItems = section.subItems && section.subItems.length > 0;
               const isSectionOpen = openSections[section.id];
-              const effectiveModule = currentModule === 'orders_history_profit' ? 'orders_history' : currentModule;
+              const effectiveModule =
+                currentModule === 'orders_history_profit'
+                  ? 'orders_history'
+                  : currentModule === 'reports'
+                  ? 'reports_sales'
+                  : currentModule;
               const isSectionActive =
                 effectiveModule === section.defaultModule ||
                 (section.subItems && section.subItems.some((s) => s.id === effectiveModule));

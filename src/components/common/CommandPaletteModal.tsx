@@ -344,22 +344,55 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         ]
       : []),
     {
-      id: 'reports',
-      title: 'Relatórios & Inteligência Gerencial',
-      category: 'Gerencial',
-      targetModule: 'reports',
+      id: 'reports-sales',
+      title: 'Vendas & Canais',
+      category: 'Relatórios Gerenciais',
+      targetModule: 'reports_sales',
       icon: <BarChart3 size={16} className="text-indigo-600" />,
-      keywords: ['relatorios', 'metricas', 'graficos', 'vendas'],
+      keywords: ['relatorios gerenciais', 'vendas', 'canais', 'metricas', 'graficos', 'ticket medio'],
+    },
+    {
+      id: 'reports-bonifications',
+      title: 'Bonificações',
+      category: 'Relatórios Gerenciais',
+      targetModule: 'reports_bonifications',
+      icon: <BarChart3 size={16} className="text-sky-600" />,
+      keywords: ['relatorios gerenciais', 'bonificacoes', 'cortesia', 'brinde'],
+    },
+    {
+      id: 'reports-stock',
+      title: 'Estoque Crítico',
+      category: 'Relatórios Gerenciais',
+      targetModule: 'reports_stock',
+      icon: <BarChart3 size={16} className="text-amber-600" />,
+      keywords: ['relatorios gerenciais', 'estoque critico', 'estoque minimo', 'reposicao', 'zerados'],
+    },
+    {
+      id: 'reports-production',
+      title: 'Produção Realizada',
+      category: 'Relatórios Gerenciais',
+      targetModule: 'reports_production',
+      icon: <BarChart3 size={16} className="text-indigo-600" />,
+      keywords: ['relatorios gerenciais', 'producao realizada', 'ordens de producao', 'consumo'],
+    },
+    {
+      id: 'reports-dre-gerencial',
+      title: 'DRE Gerencial',
+      category: 'Relatórios Gerenciais',
+      targetModule: 'reports_dre_gerencial',
+      icon: <BarChart3 size={16} className="text-emerald-600" />,
+      keywords: ['relatorios gerenciais', 'dre', 'dre gerencial', 'demonstrativo', 'resultado'],
     },
     ...(isGeneralAdmin
       ? [
           {
             id: 'managerial-result-analysis',
-            title: 'Análise de Resultado e Despesas Fixas (Competência)',
-            category: 'Gerencial',
+            title: 'Resultado e Despesas Fixas (Competência)',
+            category: 'Relatórios Gerenciais',
             targetModule: 'managerial_result_analysis',
             icon: <BarChart3 size={16} className="text-indigo-700" />,
             keywords: [
+              'relatorios gerenciais',
               'resultado operacional',
               'despesas fixas',
               'competencia',
@@ -446,6 +479,21 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     if (!isAdmin && !Database.isGerente() && cmd.targetModule === 'settings') {
       return false;
     }
+    // Respeita ocultação configurada em Menus do Sistema para os atalhos de Relatórios Gerenciais
+    if (
+      cmd.targetModule &&
+      (cmd.targetModule === 'reports' ||
+        cmd.targetModule === 'reports_sales' ||
+        cmd.targetModule === 'reports_bonifications' ||
+        cmd.targetModule === 'reports_stock' ||
+        cmd.targetModule === 'reports_production' ||
+        cmd.targetModule === 'reports_dre_gerencial' ||
+        cmd.targetModule === 'managerial_result_analysis') &&
+      Database.isManagerialReportSubItemHiddenByConfig(cmd.targetModule)
+    ) {
+      return false;
+    }
+
     // Filtrar módulos não permitidos para o usuário atual
     if (!isAdmin && cmd.targetModule) {
       const isAllowedSub = Database.isSubItemAllowedForCurrentUser(cmd.targetModule);

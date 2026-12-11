@@ -6339,32 +6339,65 @@ export class Database {
     };
   }
 
-  public static isMenuSectionAllowedForCurrentUser(sectionId: string): boolean {
-    const user = this.getCurrentUser();
+  public static getCanonicalPermissionSubItemId(subItemId: string): string {
+    switch (subItemId) {
+      case 'orders_history_profit':
+        return 'orders_history';
+      case 'settings_labels':
+        return 'settings_printer';
+      case 'inventario_scan':
+        return 'gestao_facil_scan';
+      case 'reports_sales':
+      case 'reports_bonifications':
+      case 'reports_stock':
+      case 'reports_production':
+        return 'reports';
+      case 'reports_dre_gerencial':
+        return 'dre_gerencial';
+      default:
+        return subItemId;
+    }
+  }
+
+  public static isManagerialReportSubItemHiddenByConfig(subItemId: string): boolean {
+    const menuConfig = this.getSidebarMenuConfig();
+    if (menuConfig.hiddenSections.includes('relatorios')) {
+      return true;
+    }
+    const canonical = this.getCanonicalPermissionSubItemId(subItemId);
+    return (
+      menuConfig.hiddenSubItems.includes(subItemId) ||
+      (canonical !== subItemId && menuConfig.hiddenSubItems.includes(canonical))
+    );
+  }
+
+  public static isMenuSectionAllowedForUser(sectionId: string, user?: User): boolean {
+    const u = user || this.getCurrentUser();
+    if (!u || u.status === 'inativo') return false;
     // Regra de segurança exclusiva: Importação/Exportação Excel apenas para romeujr.suporte@gmail.com (nem outros admins possuem acesso)
     if (sectionId === 'importacao') {
-      return this.isMasterAdmin(user);
+      return this.isMasterAdmin(u);
     }
     // Seção "Início": para balconista representa PDV Balcão; para os demais representa o botão Dashboard
-    if (sectionId === 'inicio' && !this.isBalconista(user) && !this.isDashboardButtonEnabledForUser(user)) {
+    if (sectionId === 'inicio' && !this.isBalconista(u) && !this.isDashboardButtonEnabledForUser(u)) {
       return false;
     }
-    if (this.isAdmin(user)) return true;
+    if (this.isAdmin(u)) return true;
     // Seção "Módulos Adicionais": visível se e somente se o usuário possuir acesso a ao menos um de seus submódulos reais
     // (preserva usuários existentes com allowedMenuSections salvo sem ampliar nenhuma permissão).
     if (sectionId === 'modulos_adicionais') {
       return (
-        this.isSubItemAllowedForUser('gestao_facil_scan', user) ||
-        this.isSubItemAllowedForUser('settings_labels', user) ||
-        this.isSubItemAllowedForUser('inventario_scan', user)
+        this.isSubItemAllowedForUser('gestao_facil_scan', u) ||
+        this.isSubItemAllowedForUser('settings_labels', u) ||
+        this.isSubItemAllowedForUser('inventario_scan', u)
       );
     }
-    if (sectionId === 'configuracoes' && !this.isGerente(user)) {
-      const allowedSecs = Array.isArray(user.permissions.allowedMenuSections)
-        ? user.permissions.allowedMenuSections
+    if (sectionId === 'configuracoes' && !this.isGerente(u)) {
+      const allowedSecs = Array.isArray(u.permissions.allowedMenuSections)
+        ? u.permissions.allowedMenuSections
         : [];
-      const allowedSubs = Array.isArray(user.permissions.allowedSubItems)
-        ? user.permissions.allowedSubItems
+      const allowedSubs = Array.isArray(u.permissions.allowedSubItems)
+        ? u.permissions.allowedSubItems
         : [];
       return (
         allowedSecs.includes('configuracoes') &&
@@ -6372,15 +6405,19 @@ export class Database {
       );
     }
 
-    if (Array.isArray(user.permissions.allowedMenuSections)) {
-      return user.permissions.allowedMenuSections.includes(sectionId);
+    if (Array.isArray(u.permissions.allowedMenuSections)) {
+      return u.permissions.allowedMenuSections.includes(sectionId);
     }
-    const role = user.role || 'balconista';
+    const role = u.role || 'balconista';
     const roleDefaults = DEFAULT_ROLE_MENU_SECTIONS[role];
     if (roleDefaults) {
       return roleDefaults.includes(sectionId);
     }
     return true;
+  }
+
+  public static isMenuSectionAllowedForCurrentUser(sectionId: string): boolean {
+    return this.isMenuSectionAllowedForUser(sectionId, this.getCurrentUser());
   }
 
   public static isSubItemAllowedForUser(subItemId: string, user?: User): boolean {
@@ -6389,6 +6426,10 @@ export class Database {
     // Regra de segurança exclusiva: Planilhas Excel e Limpeza de Dados apenas para romeujr.suporte@gmail.com (nem outros admins possuem acesso)
     if (subItemId === 'excel_tools' || subItemId === 'settings_cleanup') {
       return this.isMasterAdmin(u);
+    }
+    // Regra de segurança exclusiva: Resultado e Despesas Fixas é estritamente exclusivo do Administrador Geral
+    if (subItemId === 'managerial_result_analysis') {
+      return this.isGeneralAdminAuthorized(u);
     }
     // Controle administrativo de visibilidade do Dashboard (aplica-se inclusive a rotas/atalhos diretos)
     if (subItemId === 'dashboard' && !this.isDashboardButtonEnabledForUser(u)) {
@@ -6415,6 +6456,42 @@ export class Database {
     // Regra: Etiquetas de Produtos mantém a mesma permissão de Configuração de Impressão
     if (subItemId === 'settings_labels') {
       return this.isSubItemAllowedForUser('settings_printer', u);
+    }
+
+    // Regra: Submenus diretos de Relatórios Gerenciais herdam estritamente a permissão já existente de 'reports' + seção 'relatorios'
+    if (
+      subItemId === 'reports_sales' ||
+      subItemId === 'reports_bonifications' ||
+      subItemId === 'reports_stock' ||
+      subItemId === 'reports_production'
+    ) {
+      if (!this.isMenuSectionAllowedForUser('relatorios', u)) {
+        return false;
+      }
+      return this.isSubItemAllowedForUser('reports', u);
+    }
+
+    // Regra: Rota legada 'reports' também exige permissão da seção 'relatorios'
+    if (subItemId === 'reports' && !this.isMenuSectionAllowedForUser('relatorios', u)) {
+      return false;
+    }
+
+    // Regra: Atalho DRE Gerencial em Relatórios Gerenciais exige acesso financeiro + seção 'relatorios' + permissão original de 'dre_gerencial'
+    if (subItemId === 'reports_dre_gerencial') {
+      if (!u.permissions?.canAccessFinancial) {
+        return false;
+      }
+      if (!this.isMenuSectionAllowedForUser('relatorios', u)) {
+        return false;
+      }
+      return this.isSubItemAllowedForUser('dre_gerencial', u);
+    }
+
+    // Regra: DRE Gerencial exige permissão financeira original (nunca libera DRE a quem não tem acesso financeiro)
+    if (subItemId === 'dre_gerencial') {
+      if (!u.permissions?.canAccessFinancial) {
+        return false;
+      }
     }
 
     // Regra: Gestão Fácil Scan exige permissão de edição de produtos (nunca concede privilégios adicionais)
