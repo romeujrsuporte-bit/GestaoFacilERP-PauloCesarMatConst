@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Building2,
   Home,
@@ -39,6 +39,11 @@ import { MonitoringClient } from '../../services/monitoringClient';
 import { useExclusiveMasterAdmin } from '../../hooks/useExclusiveMasterAdmin';
 import { toast } from '../../services/toast';
 import { CashRegister } from '../common/icons/CashRegisterIcon';
+import {
+  computeSmartSidebarScrollTarget,
+  measureRelativeGroupBounds,
+  scrollElementVertically,
+} from '../../utils/sidebarScroll';
 
 interface SidebarProps {
   currentModule: string;
@@ -118,12 +123,94 @@ export const Sidebar: React.FC<SidebarProps> = ({
     configuracoes: false,
   });
 
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const lastExpandedSectionRef = useRef<string | null>(null);
+
   const toggleSection = (sectionKey: string) => {
+    const willOpen = !openSections[sectionKey];
+    lastExpandedSectionRef.current = willOpen ? sectionKey : null;
     setOpenSections((prev) => ({
       ...prev,
       [sectionKey]: !prev[sectionKey],
     }));
   };
+
+  // Rolagem automática inteligente ao expandir um menu com submenus fora da área visível
+  useEffect(() => {
+    const expandedSectionId = lastExpandedSectionRef.current;
+    if (!expandedSectionId) return;
+    lastExpandedSectionRef.current = null;
+
+    if (!openSections[expandedSectionId]) return;
+
+    const scrollContainer = scrollContainerRef.current;
+    const sectionEl = sectionRefs.current[expandedSectionId];
+    if (!scrollContainer || !sectionEl || scrollContainer.clientHeight <= 0) {
+      return;
+    }
+
+    let cancelled = false;
+    let rafId: number | null = null;
+
+    const cleanupManualListeners = () => {
+      scrollContainer.removeEventListener('wheel', handleManualInteraction);
+      scrollContainer.removeEventListener('touchstart', handleManualInteraction);
+      scrollContainer.removeEventListener('pointerdown', handleManualInteraction);
+    };
+
+    function handleManualInteraction() {
+      cancelled = true;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      cleanupManualListeners();
+    }
+
+    scrollContainer.addEventListener('wheel', handleManualInteraction, { passive: true });
+    scrollContainer.addEventListener('touchstart', handleManualInteraction, { passive: true });
+    scrollContainer.addEventListener('pointerdown', handleManualInteraction, { passive: true });
+
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      cleanupManualListeners();
+      if (cancelled) return;
+
+      const currentContainer = scrollContainerRef.current;
+      const currentSection = sectionRefs.current[expandedSectionId];
+      if (!currentContainer || !currentSection || currentContainer.clientHeight <= 0) {
+        return;
+      }
+
+      const bounds = measureRelativeGroupBounds(
+        currentContainer.getBoundingClientRect(),
+        currentSection.getBoundingClientRect(),
+        currentContainer.scrollTop
+      );
+
+      const targetScrollTop = computeSmartSidebarScrollTarget({
+        currentScrollTop: currentContainer.scrollTop,
+        clientHeight: currentContainer.clientHeight,
+        scrollHeight: currentContainer.scrollHeight,
+        groupTop: bounds.groupTop,
+        groupBottom: bounds.groupBottom,
+        groupHeight: bounds.groupHeight,
+      });
+
+      if (targetScrollTop !== null) {
+        scrollElementVertically(currentContainer, targetScrollTop);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+      }
+      cleanupManualListeners();
+    };
+  }, [openSections]);
 
   const isBalconista = currentUser?.role === 'balconista';
 
@@ -416,7 +503,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         } ${isMinimized ? 'w-64 lg:w-[68px]' : 'w-64'}`}
       >
         {/* Topo / Lista de Menus */}
-        <div className="flex-1 overflow-y-auto">
+        <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
           {/* Cabeçalho Mobile */}
           <div className="p-3.5 flex items-center justify-between lg:hidden border-b border-zinc-800/80">
             <span className="font-bold text-white text-sm">Menu de Navegação</span>
@@ -534,7 +621,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
               // Modo Completo com Accordions
               return (
-                <div key={section.id} className="space-y-0.5">
+                <div
+                  key={section.id}
+                  ref={(el) => {
+                    sectionRefs.current[section.id] = el;
+                  }}
+                  className="space-y-0.5"
+                >
                   <button
                     type="button"
                     onClick={() => {
