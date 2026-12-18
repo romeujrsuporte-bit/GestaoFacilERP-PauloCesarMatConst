@@ -341,7 +341,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'reports_production', label: 'Produção Realizada' },
         { id: 'reports_dre_gerencial', label: 'DRE Gerencial' },
         ...(Database.isGeneralAdminAuthorized(currentUser)
-          ? [{ id: 'managerial_result_analysis', label: 'Resultado e Despesas Fixas' }]
+          ? [
+              { id: 'managerial_result_analysis', label: 'Resultado e Despesas Fixas' },
+              { id: 'order_profitability', label: 'Rentabilidade por Pedido' },
+            ]
           : []),
       ],
     },
@@ -430,6 +433,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }
           // Análise de Resultado e Despesas Fixas é estritamente exclusiva do Administrador Geral
           if (sub.id === 'managerial_result_analysis') {
+            return Database.isGeneralAdminAuthorized(currentUser);
+          }
+          // Rentabilidade Estimada por Pedido é estritamente exclusiva do Administrador Geral
+          if (sub.id === 'order_profitability') {
             return Database.isGeneralAdminAuthorized(currentUser);
           }
           // Menus do Sistema é exclusivo do usuário "admin" (oculto inclusive para Gerente Geral)

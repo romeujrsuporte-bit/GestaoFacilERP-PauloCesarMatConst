@@ -1396,6 +1396,8 @@ export interface SalesReturn {
   sellerName?: string;
   sellerCommissionRate?: number;
   reversedCommissionAmount?: number;
+  /** Estorno efetivo e comprovado da taxa do meio de pagamento junto à operadora (opcional; nunca presumido) */
+  reversedPaymentFeeAmount?: number;
   origin: OrderOrigin;
   channelLabel: string;
   date: string;
@@ -1564,3 +1566,84 @@ export interface ManagerialFixedExpense {
   updatedByUserName?: string;
 }
 
+// ==========================================
+// RELATÓRIOS GERENCIAIS: DESPESAS VARIÁVEIS GERENCIAIS
+// (CADASTRO EXCLUSIVAMENTE GERENCIAL — SEM IMPACTO EM CONTAS A PAGAR, FLUXO DE CAIXA OU ESTOQUE)
+// ==========================================
+
+export type VariableExpenseCategory =
+  | 'impostos_sobre_vendas'
+  | 'comissoes_extras'
+  | 'taxas_financeiras'
+  | 'frete_entrega'
+  | 'embalagens'
+  | 'taxas_marketplace'
+  | 'bonificacoes_promocionais'
+  | 'royalties_franquia'
+  | 'outras_despesas_variaveis';
+
+export type VariableExpenseScope = 'geral' | 'produto';
+
+export type VariableExpenseCalculationType =
+  | 'percentual'
+  | 'valor_fixo_unidade'
+  | 'valor_fixo_pedido';
+
+export type VariableExpenseBase =
+  | 'faturamento_liquido'
+  | 'faturamento_bruto'
+  | 'lucro_bruto';
+
+export type VariableExpenseApplicationRule =
+  | 'adicional'
+  | 'substituir_geral_categoria';
+
+export interface VariableExpenseValueHistoryEntry {
+  id: string;
+  /** Alíquota percentual (ex: 6 = 6%) quando calculationType === 'percentual', ou valor em R$ quando fixo */
+  rate: number;
+  calculationType: VariableExpenseCalculationType;
+  base?: VariableExpenseBase;
+  effectiveFrom: string; // YYYY-MM-DD (data inicial de vigência desta faixa)
+  effectiveTo?: string; // YYYY-MM-DD (opcional; preenchido automaticamente ao haver reajuste futuro)
+  note?: string;
+  notes?: string;
+  changedAt?: string;
+  changedByUserId?: string;
+  changedByUserName?: string;
+  createdAt?: string;
+  createdBy?: string;
+}
+
+export interface ManagerialVariableExpense {
+  id: string;
+  companyId: string; // Empresa vinculada (Matriz ou Filial) — isolamento rigoroso por unidade
+  description: string;
+  category: VariableExpenseCategory;
+  scope: VariableExpenseScope;
+  /** Obrigatório quando scope === 'produto' */
+  productId?: string;
+  productCode?: string;
+  productDescription?: string;
+  /** Para scope === 'produto': soma à regra geral ('adicional') ou substitui a geral da mesma categoria ('substituir_geral_categoria') */
+  applicationRule: VariableExpenseApplicationRule;
+  calculationType: VariableExpenseCalculationType;
+  /** Obrigatório quando calculationType === 'percentual' */
+  base?: VariableExpenseBase;
+  /** Alíquota (%) ou valor fixo (R$) vigente atual */
+  rate: number;
+  startDate: string; // YYYY-MM-DD
+  endDate?: string; // YYYY-MM-DD (opcional)
+  status: 'ativo' | 'inativo';
+  inactiveFrom?: string; // YYYY-MM-DD (preserva histórico anterior à inativação)
+  notes?: string;
+  valueHistory: VariableExpenseValueHistoryEntry[];
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+  updatedBy?: string;
+  createdByUserId?: string;
+  createdByUserName?: string;
+  updatedByUserId?: string;
+  updatedByUserName?: string;
+}

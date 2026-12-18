@@ -4,6 +4,7 @@ import {
   createRequireAuthenticatedUserMiddleware,
   createRequirePlatformOwnerMiddleware,
   FIREBASE_RUNTIME_CONFIG,
+  isServerStagingEnvironment,
   PLATFORM_OWNER_EMAIL,
   type MonitoringAuthenticatedRequest,
 } from './monitoringAuth.ts';
@@ -26,6 +27,7 @@ import {
   dispatchAdminAlertEmail,
   getEmailProviderConfigStatus,
   getMonitoringCooldownConfig,
+  STAGING_EMAIL_DISABLED_MESSAGE,
 } from './monitoringEmail.ts';
 
 function sanitizeText(value: unknown, maxLen: number, fallback = ''): string {
@@ -765,7 +767,9 @@ export function createMonitoringRouter(store: MonitoringStore): Router {
         events: healthEvents,
       },
       emailNotifications: {
-        config: getEmailProviderConfigStatus(),
+        config: getEmailProviderConfigStatus(process.env, {
+          forceStagingDisabled: !store.isAutoEmailAllowed(),
+        }),
         logs: emailLogs,
       },
     });
@@ -792,6 +796,42 @@ export function createMonitoringRouter(store: MonitoringStore): Router {
   // 5. TESTE DE ENVIO DE E-MAIL EXCLUSIVO PARA romeujr.suporte@gmail.com
   // =========================================================================
   router.post('/test-email', requirePlatformOwner, async (req: MonitoringAuthenticatedRequest, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const companyName = sanitizeText(body.companyName, 140, 'Gestão Fácil ERP (Teste Administrativo)');
+    const companyId = sanitizeText(body.companyId, 64, 'comp-matriz');
+    const installationId = buildInstallationId({
+      installationMode: 'cloud',
+      projectId: FIREBASE_RUNTIME_CONFIG.projectId,
+      companyId,
+    });
+
+    if (!store.isAutoEmailAllowed() || isServerStagingEnvironment()) {
+      const log = await dispatchAdminAlertEmail(store, {
+        installationId,
+        companyId,
+        companyName,
+        eventType: 'TEST_NOTIFICATION',
+        occurrenceTitle: 'Teste de Notificação da Central de Monitoramento',
+        description:
+          'Solicitação manual de envio de e-mail bloqueada automaticamente no ambiente de homologação.',
+        severity: 'informativo',
+        interventionGuidance: STAGING_EMAIL_DISABLED_MESSAGE,
+        dedupKey: `${installationId}:manual_test_email`,
+        cooldownMs: 0,
+        bypassDedup: true,
+      });
+
+      res.status(403).json({
+        ok: false,
+        blocked: true,
+        disabledInStaging: true,
+        error: STAGING_EMAIL_DISABLED_MESSAGE,
+        log,
+        config: getEmailProviderConfigStatus(process.env, { forceStagingDisabled: true }),
+      });
+      return;
+    }
+
     const caller = req.verifiedCaller!;
     const lastSent = testEmailLastSentMap.get(caller.uid) || 0;
     if (Date.now() - lastSent < 15_000) {
@@ -802,15 +842,6 @@ export function createMonitoringRouter(store: MonitoringStore): Router {
       return;
     }
     testEmailLastSentMap.set(caller.uid, Date.now());
-
-    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-    const companyName = sanitizeText(body.companyName, 140, 'Gestão Fácil ERP (Teste Administrativo)');
-    const companyId = sanitizeText(body.companyId, 64, 'comp-matriz');
-    const installationId = buildInstallationId({
-      installationMode: 'cloud',
-      projectId: FIREBASE_RUNTIME_CONFIG.projectId,
-      companyId,
-    });
 
     const log = await dispatchAdminAlertEmail(store, {
       installationId,

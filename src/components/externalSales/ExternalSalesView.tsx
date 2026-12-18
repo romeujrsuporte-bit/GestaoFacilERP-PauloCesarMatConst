@@ -37,6 +37,8 @@ import {
   CloudOff,
   RefreshCw,
   Loader2,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { Database } from '../../services/db';
 import { FirebaseSyncService, FirebaseSyncStatus } from '../../services/firebaseSync';
@@ -92,6 +94,7 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
   const currentUser = Database.getCurrentUser();
   const currentCompany = Database.resolveAuthorizedCompanyForUser(currentUser, dbState.currentCompanyId);
   const canAlterUnitPrice = Database.canCurrentUserAlterUnitPrice(currentUser);
+  const canViewCosts = Database.canCurrentUserView('productCosts');
   const unitPriceOverrideRole: 'admin' | 'gerente' = Database.isAdmin(currentUser) ? 'admin' : 'gerente';
 
   useEffect(() => {
@@ -323,6 +326,19 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
   // Edição rápida de preço unitário antes de informar quantidade / adicionar (somente Admin / Gerente Geral)
   const [catalogPriceDrafts, setCatalogPriceDrafts] = useState<Record<string, string>>({});
   const [editingCatalogPriceId, setEditingCatalogPriceId] = useState<string | null>(null);
+  // Controle de exibição sob demanda do Custo Unitário por produto (sempre oculto por padrão)
+  const [revealedCostProductIds, setRevealedCostProductIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setRevealedCostProductIds({});
+  }, [currentCompany.id]);
+
+  const toggleProductCostVisibility = (productId: string) => {
+    setRevealedCostProductIds((prev) => ({
+      ...prev,
+      [productId]: !prev[productId],
+    }));
+  };
 
   const getProductAvailableCommercialStock = (productId: string) => {
     const locBalance = StockEngine.getBalance(dbState.stockBalances, productId, commercialLocation.id);
@@ -1753,6 +1769,8 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
                   const availableQty = Math.max(0, (locStock?.quantity || 0) - (locStock?.reserved || 0));
                   const inCart = cart.find((i) => i.productId === p.id);
                   const price = StockEngine.getProductPriceForCompany(p, currentCompany.id);
+                  const unitCost = StockEngine.getProductCostForCompany(p, currentCompany.id);
+                  const isCostVisible = Boolean(revealedCostProductIds[p.id]);
                   const rankIndex = !isSearching ? top10Products.findIndex((tp) => tp.id === p.id) : -1;
 
                   return (
@@ -1790,6 +1808,46 @@ export const ExternalSalesView: React.FC<ExternalSalesViewProps> = ({
                               </span>
                             )}
                           </div>
+                          {canViewCosts && (
+                            <div className="mt-2">
+                              <button
+                                type="button"
+                                onClick={() => toggleProductCostVisibility(p.id)}
+                                aria-pressed={isCostVisible}
+                                aria-label={
+                                  isCostVisible
+                                    ? `Ocultar custo unitário de ${p.description}`
+                                    : `Visualizar custo unitário de ${p.description}`
+                                }
+                                title={
+                                  isCostVisible
+                                    ? 'Clique para ocultar o custo unitário'
+                                    : 'Clique para visualizar o custo unitário'
+                                }
+                                className={`inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1 rounded-xl border text-xs font-bold transition-all active:scale-95 cursor-pointer ${
+                                  isCostVisible
+                                    ? 'bg-amber-50 hover:bg-amber-100/80 text-amber-950 border-amber-300'
+                                    : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'
+                                }`}
+                              >
+                                {isCostVisible ? (
+                                  <EyeOff size={13} className="text-amber-700 shrink-0" />
+                                ) : (
+                                  <Eye size={13} className="text-slate-500 shrink-0" />
+                                )}
+                                <span>Custo Unit.:</span>
+                                {isCostVisible ? (
+                                  <span className="font-mono font-black text-amber-950">
+                                    {formatCurrency(unitCost)}
+                                  </span>
+                                ) : (
+                                  <span className="font-mono tracking-wider text-slate-400">
+                                    ••••
+                                  </span>
+                                )}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
 

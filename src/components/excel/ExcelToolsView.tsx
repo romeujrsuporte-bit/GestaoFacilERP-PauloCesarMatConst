@@ -15,7 +15,7 @@ import {
   FileCode,
   Lock,
 } from 'lucide-react';
-import { Database } from '../../services/db';
+import { Database, STORAGE_ISOLATION_CONFIG } from '../../services/db';
 import { ExcelService, ImportPreview, StockImportRow } from '../../services/excelService';
 import { Product, Customer, CityItem, NeighborhoodItem } from '../../types';
 import { formatCurrency } from '../../services/pricingEngine';
@@ -576,7 +576,7 @@ export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNa
 
       state.cities.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
       try {
-        localStorage.removeItem('gestaofacil_erp_cities_cleared');
+        localStorage.removeItem(STORAGE_ISOLATION_CONFIG.erpCitiesClearedKey);
       } catch {}
 
       Database.addAuditLog(
@@ -631,7 +631,7 @@ export const ExcelToolsView: React.FC<{ onNavigateHome?: () => void }> = ({ onNa
       });
 
       try {
-        localStorage.removeItem('gestaofacil_erp_neighborhoods_cleared');
+        localStorage.removeItem(STORAGE_ISOLATION_CONFIG.erpNeighborhoodsClearedKey);
       } catch {}
 
       Database.addAuditLog(

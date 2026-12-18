@@ -150,6 +150,38 @@
         }
       },
       "required": ["companyId", "updatedAt", "updatedBy", "segments"]
+    },
+    "ManagerialVariableExpensesDoc": {
+      "title": "ManagerialVariableExpensesDoc",
+      "description": "Cadastro exclusivamente gerencial de despesas variáveis por unidade empresarial para o relatório Rentabilidade Estimada por Pedido (acesso estritamente exclusivo do Administrador Geral; documentos independentes para Matriz e Filial; sem resumo anônimo)",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "pattern": "^comp-[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128,
+          "description": "Identificador obrigatório da empresa ou filial dona do documento (ex: comp-matriz, comp-filial)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Timestamp ISO da última atualização"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID do Administrador Geral responsável pela gravação"
+        },
+        "version": {
+          "type": "number",
+          "description": "Versão numérica monotônica da gravação"
+        },
+        "items": {
+          "type": "array",
+          "description": "Lista de despesas variáveis gerenciais pertencentes exclusivamente à empresa do documento, com histórico de vigências e reajustes (valueHistory)"
+        }
+      },
+      "required": ["companyId", "updatedAt", "updatedBy", "items"]
     }
   },
   "firestore": {
@@ -168,6 +200,10 @@
     "/managerial_fixed_expense_summaries/{companyId}": {
       "schema": "ManagerialFixedExpenseSummaryDoc",
       "description": "Resumo agregado anônimo somente leitura para usuários explicitamente autorizados pelo Administrador Geral a visualizar o Lucro Líquido Estimado no Dashboard"
+    },
+    "/managerial_variable_expenses/{companyId}": {
+      "schema": "ManagerialVariableExpensesDoc",
+      "description": "Coleção estritamente exclusiva do Administrador Geral para despesas variáveis gerenciais da Rentabilidade Estimada por Pedido, com documentos independentes por empresa (Matriz e Filial)"
     }
   }
 }

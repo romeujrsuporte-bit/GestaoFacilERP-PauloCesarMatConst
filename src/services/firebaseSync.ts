@@ -10,6 +10,10 @@ import { onAuthStateChanged } from 'firebase/auth';
 import {
   db,
   auth,
+  APP_ENV,
+  FIREBASE_PROJECT_ID,
+  PRODUCTION_FIREBASE_PROJECT_ID,
+  AppEnvironmentMode,
   MASTER_ADMIN_EMAIL,
   handleFirestoreError,
   OperationType,
@@ -24,6 +28,7 @@ import {
   FixedExpenseAccrualSummarySegment,
   InventoryCount,
   ManagerialFixedExpense,
+  ManagerialVariableExpense,
   ProductStockBalance,
   StockMovement,
   User,
@@ -117,8 +122,58 @@ export interface InventoryScanDraftSyncResult {
   estimatedDocBytes?: number;
 }
 
-const SYNC_QUEUE_STORAGE_KEY = 'omni_erp_sync_queue_v1';
-const QUOTA_PAUSE_STORAGE_KEY = 'omni_erp_firestore_quota_pause_until_v1';
+export interface SyncStorageKeysConfig {
+  appEnv: AppEnvironmentMode;
+  projectId: string;
+  syncQueueKey: string;
+  quotaPauseKey: string;
+}
+
+export function resolveSyncStorageKeys(options?: {
+  appEnv?: AppEnvironmentMode;
+  projectId?: string;
+}): SyncStorageKeysConfig {
+  const effectiveEnv: AppEnvironmentMode = options?.appEnv ?? APP_ENV;
+  const effectiveProjectId = String(options?.projectId ?? FIREBASE_PROJECT_ID ?? '').trim();
+
+  if (effectiveEnv === 'homologacao') {
+    if (!effectiveProjectId) {
+      throw new Error(
+        '[Sincronização • Homologação] Bloqueado: projectId de homologação é obrigatório para isolar a fila offline e o controle de quota.'
+      );
+    }
+    if (
+      PRODUCTION_FIREBASE_PROJECT_ID &&
+      effectiveProjectId.toLowerCase() === PRODUCTION_FIREBASE_PROJECT_ID.toLowerCase()
+    ) {
+      throw new Error(
+        `[Sincronização • Homologação] Bloqueado: não é permitido associar fila/quota de homologação ao projeto de produção (${PRODUCTION_FIREBASE_PROJECT_ID}).`
+      );
+    }
+    const slug = effectiveProjectId
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64) || 'staging';
+    return {
+      appEnv: 'homologacao',
+      projectId: effectiveProjectId,
+      syncQueueKey: `omni_erp_sync_queue_v1_hml_${slug}`,
+      quotaPauseKey: `omni_erp_firestore_quota_pause_until_v1_hml_${slug}`,
+    };
+  }
+
+  return {
+    appEnv: 'producao',
+    projectId: effectiveProjectId,
+    syncQueueKey: 'omni_erp_sync_queue_v1',
+    quotaPauseKey: 'omni_erp_firestore_quota_pause_until_v1',
+  };
+}
+
+const RESOLVED_SYNC_STORAGE_KEYS = resolveSyncStorageKeys();
+const SYNC_QUEUE_STORAGE_KEY = RESOLVED_SYNC_STORAGE_KEYS.syncQueueKey;
+const QUOTA_PAUSE_STORAGE_KEY = RESOLVED_SYNC_STORAGE_KEYS.quotaPauseKey;
 const SYNC_DEBOUNCE_MS = 1500; // Coalesce alterações rápidas (>= 1s) sem perder agilidade multi-computador
 const MAX_FIRESTORE_DOC_BYTES = 1048576; // 1 MiB (limite oficial por documento do Cloud Firestore)
 const DOC_SIZE_WARNING_THRESHOLD = 0.75; // Alerta preventivo a partir de 75% (~786 KB)
@@ -525,6 +580,286 @@ export function verifyCompanyRegisteredForSync(
   return registry[companyId] === true;
 }
 
+export const MANAGERIAL_VARIABLE_EXPENSES_COLLECTION = 'managerial_variable_expenses';
+export const VALID_VARIABLE_EXPENSE_COMPANY_ID_REGEX = /^comp-[a-zA-Z0-9_-]{1,120}$/;
+
+export function isValidVariableExpenseCompanyId(companyId: unknown): companyId is string {
+  return (
+    typeof companyId === 'string' &&
+    VALID_VARIABLE_EXPENSE_COMPANY_ID_REGEX.test(companyId.trim())
+  );
+}
+
+/**
+ * Valida estruturalmente um registro de Despesa Variável Gerencial (alinhado às Firestore Rules),
+ * garantindo vínculo obrigatório de empresa (companyId), vigências íntegras e bloqueio de
+ * valor_fixo_pedido para escopo de produto.
+ */
+export function isValidManagerialVariableExpenseRecord(
+  item: unknown,
+  expectedCompanyId?: string
+): item is ManagerialVariableExpense {
+  if (!item || typeof item !== 'object') return false;
+  const rec = item as Record<string, any>;
+  if (typeof rec.id !== 'string' || rec.id.trim().length === 0 || rec.id.length > 128) return false;
+  if (!isValidVariableExpenseCompanyId(rec.companyId)) return false;
+  if (expectedCompanyId && rec.companyId !== expectedCompanyId) return false;
+  if (
+    typeof rec.description !== 'string' ||
+    rec.description.trim().length === 0 ||
+    rec.description.length > 200
+  ) {
+    return false;
+  }
+  if (rec.scope !== 'geral' && rec.scope !== 'produto') return false;
+  if (
+    rec.calculationType !== 'percentual' &&
+    rec.calculationType !== 'valor_fixo_unidade' &&
+    rec.calculationType !== 'valor_fixo_pedido'
+  ) {
+    return false;
+  }
+  if (rec.scope === 'produto') {
+    if (rec.calculationType === 'valor_fixo_pedido') return false;
+    if (typeof rec.productId !== 'string' || rec.productId.trim().length === 0) return false;
+  }
+  if (typeof rec.rate !== 'number' || !Number.isFinite(rec.rate) || rec.rate <= 0) return false;
+  if (typeof rec.startDate !== 'string' || rec.startDate.length !== 10) return false;
+  if (rec.endDate !== undefined && rec.endDate !== null && (typeof rec.endDate !== 'string' || rec.endDate.length !== 10)) {
+    return false;
+  }
+  if (rec.status !== 'ativo' && rec.status !== 'inativo') return false;
+  if (!Array.isArray(rec.valueHistory) || rec.valueHistory.length < 1 || rec.valueHistory.length > 200) {
+    return false;
+  }
+  for (const h of rec.valueHistory) {
+    if (!h || typeof h !== 'object') return false;
+    if (typeof h.id !== 'string' || h.id.trim().length === 0) return false;
+    if (typeof h.rate !== 'number' || !Number.isFinite(h.rate) || h.rate <= 0) return false;
+    if (
+      h.calculationType !== 'percentual' &&
+      h.calculationType !== 'valor_fixo_unidade' &&
+      h.calculationType !== 'valor_fixo_pedido'
+    ) {
+      return false;
+    }
+    if (rec.scope === 'produto' && h.calculationType === 'valor_fixo_pedido') return false;
+    if (typeof h.effectiveFrom !== 'string' || h.effectiveFrom.length !== 10) return false;
+    if (
+      h.effectiveTo !== undefined &&
+      h.effectiveTo !== null &&
+      (typeof h.effectiveTo !== 'string' || h.effectiveTo.length !== 10)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Filtra, valida e deduplica por `id` (mantendo maior `updatedAt`) somente as despesas
+ * variáveis pertencentes estritamente à empresa informada.
+ */
+export function filterValidVariableExpensesForCompany(
+  items: unknown,
+  companyId: string
+): ManagerialVariableExpense[] {
+  if (!isValidVariableExpenseCompanyId(companyId) || !Array.isArray(items)) {
+    return [];
+  }
+  const byId = new Map<string, ManagerialVariableExpense>();
+  for (const raw of items) {
+    if (!isValidManagerialVariableExpenseRecord(raw, companyId)) continue;
+    const prev = byId.get(raw.id);
+    if (!prev || (raw.updatedAt || '') >= (prev.updatedAt || '')) {
+      byId.set(raw.id, cloneValue(raw));
+    }
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => (b.createdAt || '').localeCompare(a.createdAt || '') || a.id.localeCompare(b.id)
+  );
+}
+
+export interface ReconcileCompanyVariableExpensesResult {
+  mergedItems: ManagerialVariableExpense[];
+  localUnsyncedChanges: boolean;
+  remoteChanged: boolean;
+  rejectedCrossCompanyCount: number;
+  rejectedInvalidCount: number;
+}
+
+/**
+ * Reconcilia de forma determinística as despesas variáveis de UMA única empresa
+ * (/managerial_variable_expenses/{companyId}), garantindo:
+ * - Isolamento absoluto entre Matriz e Filial (rejeita itens de outra empresa ou sem companyId).
+ * - Preservação da versão mais recente por `id` e `updatedAt` (nunca sobrescreve mais nova por antiga).
+ * - Preservação integral do histórico (`valueHistory`) e de correções no lançamento original.
+ * - Suporte seguro a criação/edição concorrente, reconexão offline e exclusões intencionais.
+ */
+export function reconcileCompanyVariableExpenses(
+  localItems: ManagerialVariableExpense[] | undefined,
+  remoteItems: ManagerialVariableExpense[] | undefined,
+  companyId: string,
+  options?: { baseRemoteItems?: ManagerialVariableExpense[] | null }
+): ReconcileCompanyVariableExpensesResult {
+  if (!isValidVariableExpenseCompanyId(companyId)) {
+    return {
+      mergedItems: [],
+      localUnsyncedChanges: false,
+      remoteChanged: false,
+      rejectedCrossCompanyCount: 0,
+      rejectedInvalidCount:
+        (Array.isArray(localItems) ? localItems.length : 0) +
+        (Array.isArray(remoteItems) ? remoteItems.length : 0),
+    };
+  }
+
+  let rejectedCrossCompanyCount = 0;
+  let rejectedInvalidCount = 0;
+
+  const indexValidForCompany = (list: unknown): Map<string, ManagerialVariableExpense> => {
+    const map = new Map<string, ManagerialVariableExpense>();
+    if (!Array.isArray(list)) return map;
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') {
+        rejectedInvalidCount += 1;
+        continue;
+      }
+      const rawCompanyId = (raw as Record<string, any>).companyId;
+      if (isValidVariableExpenseCompanyId(rawCompanyId) && rawCompanyId !== companyId) {
+        rejectedCrossCompanyCount += 1;
+        continue;
+      }
+      if (!isValidManagerialVariableExpenseRecord(raw, companyId)) {
+        rejectedInvalidCount += 1;
+        continue;
+      }
+      const prev = map.get(raw.id);
+      if (!prev || (raw.updatedAt || '') >= (prev.updatedAt || '')) {
+        map.set(raw.id, cloneValue(raw));
+      }
+    }
+    return map;
+  };
+
+  const localById = indexValidForCompany(localItems);
+  const remoteById = indexValidForCompany(remoteItems);
+  const hasBase = Array.isArray(options?.baseRemoteItems);
+  const baseById = new Map<string, ManagerialVariableExpense>();
+  if (hasBase && options?.baseRemoteItems) {
+    for (const b of options.baseRemoteItems) {
+      if (isValidManagerialVariableExpenseRecord(b, companyId)) {
+        baseById.set(b.id, cloneValue(b));
+      }
+    }
+  }
+
+  const allIds = new Set<string>([...localById.keys(), ...remoteById.keys()]);
+  const mergedList: ManagerialVariableExpense[] = [];
+  let localUnsyncedChanges = false;
+  let remoteChanged = false;
+
+  for (const id of allIds) {
+    const local = localById.get(id);
+    const remote = remoteById.get(id);
+    const base = baseById.get(id);
+
+    if (local && remote) {
+      const localTs = local.updatedAt || '';
+      const remoteTs = remote.updatedAt || '';
+      if (localTs > remoteTs) {
+        mergedList.push(cloneValue(local));
+        localUnsyncedChanges = true;
+      } else if (remoteTs > localTs) {
+        mergedList.push(cloneValue(remote));
+        remoteChanged = true;
+      } else {
+        const localJson = JSON.stringify(sanitizeForFirestore(local));
+        const remoteJson = JSON.stringify(sanitizeForFirestore(remote));
+        if (localJson === remoteJson) {
+          mergedList.push(cloneValue(remote));
+        } else if (local.valueHistory.length >= remote.valueHistory.length) {
+          mergedList.push(cloneValue(local));
+          localUnsyncedChanges = true;
+        } else {
+          mergedList.push(cloneValue(remote));
+          remoteChanged = true;
+        }
+      }
+    } else if (local && !remote) {
+      // Se existia na base remota anterior e não foi alterado localmente após a base, respeita exclusão remota
+      if (hasBase && base && (local.updatedAt || '') <= (base.updatedAt || '')) {
+        remoteChanged = true;
+      } else {
+        mergedList.push(cloneValue(local));
+        localUnsyncedChanges = true;
+      }
+    } else if (!local && remote) {
+      // Se existia na base remota anterior, não foi alterado remotamente após a base e sumiu localmente -> exclusão local intencional
+      if (hasBase && base && (remote.updatedAt || '') <= (base.updatedAt || '')) {
+        localUnsyncedChanges = true;
+      } else {
+        mergedList.push(cloneValue(remote));
+        remoteChanged = true;
+      }
+    }
+  }
+
+  mergedList.sort(
+    (a, b) => (b.createdAt || '').localeCompare(a.createdAt || '') || a.id.localeCompare(b.id)
+  );
+
+  return {
+    mergedItems: mergedList,
+    localUnsyncedChanges,
+    remoteChanged,
+    rejectedCrossCompanyCount,
+    rejectedInvalidCount,
+  };
+}
+
+export interface ManagerialVariableExpensesDocPayload {
+  companyId: string;
+  updatedAt: string;
+  updatedBy: string;
+  version: number;
+  items: ManagerialVariableExpense[];
+}
+
+/**
+ * Monta o payload oficial de um documento `/managerial_variable_expenses/{companyId}`
+ * com versão monotônica não decrescente e itens estritamente filtrados pela empresa.
+ */
+export function buildManagerialVariableExpensesDocPayload(params: {
+  companyId: string;
+  updatedByUid: string;
+  items: ManagerialVariableExpense[];
+  previousVersion?: number | null;
+  nowIso?: string;
+}): ManagerialVariableExpensesDocPayload {
+  const { companyId, updatedByUid, items, previousVersion, nowIso } = params;
+  if (!isValidVariableExpenseCompanyId(companyId)) {
+    throw new Error(`companyId inválido para documento de despesas variáveis: '${String(companyId)}'.`);
+  }
+  if (typeof updatedByUid !== 'string' || updatedByUid.trim().length === 0) {
+    throw new Error('updatedByUid obrigatório para montar payload de despesas variáveis.');
+  }
+  const filtered = filterValidVariableExpensesForCompany(items, companyId);
+  const sanitizedItems = sanitizeForFirestore(filtered) as ManagerialVariableExpense[];
+  const candidateVersion = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+  const minVersion =
+    typeof previousVersion === 'number' && Number.isFinite(previousVersion) && previousVersion >= 0
+      ? Math.floor(previousVersion) + 1
+      : 1;
+  return {
+    companyId,
+    updatedAt: nowIso || new Date().toISOString(),
+    updatedBy: updatedByUid,
+    version: Math.max(candidateVersion, minVersion),
+    items: sanitizedItems,
+  };
+}
+
 /**
  * Remove qualquer campo de senha em texto claro de uma lista de usuários sem alterar os demais dados
  */
@@ -864,6 +1199,7 @@ export class FirebaseSyncService {
   private static snapshotUnsubscribe: Unsubscribe | null = null;
   private static fixedExpensesUnsubscribe: Unsubscribe | null = null;
   private static fixedExpenseSummaryUnsubscribe: Unsubscribe | null = null;
+  private static variableExpensesUnsubscribes: Map<string, Unsubscribe> = new Map();
   private static persistUnsubscribe: (() => void) | null = null;
   private static authUnsubscribe: (() => void) | null = null;
   private static onlineListener: (() => void) | null = null;
@@ -884,6 +1220,7 @@ export class FirebaseSyncService {
   private static lastRemoteUsersSnapshot: DatabaseState['users'] | null = null;
   private static lastRemoteRegisteredCompanyIds: Record<string, boolean> | null = null;
   private static lastRemoteFixedExpensesSnapshot: ManagerialFixedExpense[] | null = null;
+  private static lastRemoteVariableExpensesByCompany: Map<string, ManagerialVariableExpense[]> = new Map();
 
   // Controle de instância e versão para sincronização confiável entre dispositivos com o mesmo UID
   private static ownWrittenVersions = new Set<number>();
@@ -1470,6 +1807,11 @@ export class FirebaseSyncService {
       } else if (this.lastRemoteStateSnapshot && localFixed.length > 0) {
         unsyncedModules.push('fixedExpenses');
       }
+
+      // Despesas Variáveis Gerenciais (exclusivo Administrador Geral — coleção isolada /managerial_variable_expenses/{companyId})
+      if (this.hasUnsyncedVariableExpenses(stateToInspect.variableExpenses, stateToInspect)) {
+        unsyncedModules.push('variableExpenses');
+      }
     }
 
     const hasRemoteSnapshot = Boolean(this.lastRemoteStateSnapshot);
@@ -1581,6 +1923,7 @@ export class FirebaseSyncService {
         this.lastRemoteUsersSnapshot = null;
         this.lastRemoteRegisteredCompanyIds = null;
         this.lastRemoteFixedExpensesSnapshot = null;
+        this.lastRemoteVariableExpensesByCompany.clear();
         this.lastKnownRemoteVersion = null;
         this.lastAppliedSnapshotKey = null;
         const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -1913,6 +2256,10 @@ export class FirebaseSyncService {
           console.warn('Listener de despesas fixas gerenciais indisponível:', err?.message || err);
         }
       );
+
+      // Listeners dedicados e independentes por empresa para Despesas Variáveis Gerenciais:
+      // /managerial_variable_expenses/{companyId} (estritamente exclusivo do Administrador Geral; sem resumo anônimo)
+      this.startVariableExpensesRealtimeListeners(Database.getState());
     } else if (Database.isEstimatedNetProfitAuthorizedForUser()) {
       // Listener somente leitura no resumo agregado anônimo para não-admins autorizados pelo Admin Geral
       const summaryRef = doc(db, 'managerial_fixed_expense_summaries', companyId);
@@ -1958,6 +2305,16 @@ export class FirebaseSyncService {
     if (this.fixedExpenseSummaryUnsubscribe) {
       this.fixedExpenseSummaryUnsubscribe();
       this.fixedExpenseSummaryUnsubscribe = null;
+    }
+    if (this.variableExpensesUnsubscribes.size > 0) {
+      for (const unsub of this.variableExpensesUnsubscribes.values()) {
+        try {
+          unsub();
+        } catch {
+          // ignore
+        }
+      }
+      this.variableExpensesUnsubscribes.clear();
     }
   }
 
@@ -2048,6 +2405,266 @@ export class FirebaseSyncService {
         MonitoringClient.recordFirebaseOps({ writes: 1 });
       } catch (summaryErr) {
         console.warn('Aviso ao sincronizar resumo agregado anônimo de despesas fixas:', summaryErr);
+      }
+    }
+    return true;
+  }
+
+  private static resolveTargetCompanyIdsForVariableExpenses(
+    stateRef?: DatabaseState | null,
+    localItems?: ManagerialVariableExpense[]
+  ): string[] {
+    const ids = new Set<string>();
+    const rootComp = getSyncRootCompanyId();
+    if (isValidVariableExpenseCompanyId(rootComp)) {
+      ids.add(rootComp);
+    }
+    if (this.lastRemoteRegisteredCompanyIds) {
+      for (const [k, v] of Object.entries(this.lastRemoteRegisteredCompanyIds)) {
+        if (v === true && isValidVariableExpenseCompanyId(k)) {
+          ids.add(k);
+        }
+      }
+    }
+    const companies = stateRef?.companies;
+    if (Array.isArray(companies)) {
+      for (const c of companies) {
+        if (c && isValidVariableExpenseCompanyId(c.id)) {
+          ids.add(c.id);
+        }
+      }
+    }
+    if (Array.isArray(localItems)) {
+      for (const item of localItems) {
+        if (item && isValidVariableExpenseCompanyId(item.companyId)) {
+          ids.add(item.companyId);
+        }
+      }
+    }
+    for (const cachedCompId of this.lastRemoteVariableExpensesByCompany.keys()) {
+      if (isValidVariableExpenseCompanyId(cachedCompId)) {
+        ids.add(cachedCompId);
+      }
+    }
+    return Array.from(ids).sort();
+  }
+
+  private static startVariableExpensesRealtimeListeners(stateRef?: DatabaseState | null): void {
+    const effectiveState = stateRef || Database.getState();
+    if (!this.isCurrentSessionAdminQuick(effectiveState)) return;
+
+    const targetCompanies = this.resolveTargetCompanyIdsForVariableExpenses(
+      effectiveState,
+      effectiveState.variableExpenses
+    );
+
+    for (const compId of targetCompanies) {
+      if (this.variableExpensesUnsubscribes.has(compId)) continue;
+      const varRef = doc(db, MANAGERIAL_VARIABLE_EXPENSES_COLLECTION, compId);
+      const unsub = onSnapshot(
+        varRef,
+        (varSnap) => {
+          if (varSnap.metadata.hasPendingWrites) return;
+          const currentState = Database.getState();
+          if (!this.isCurrentSessionAdminQuick(currentState)) return;
+
+          const prevBase = this.lastRemoteVariableExpensesByCompany.get(compId) ?? null;
+          if (!varSnap.exists()) {
+            this.lastRemoteVariableExpensesByCompany.set(compId, []);
+            const localForComp = filterValidVariableExpensesForCompany(
+              currentState.variableExpenses,
+              compId
+            );
+            if (localForComp.length > 0 && auth.currentUser && !this.isQuotaPaused()) {
+              setTimeout(() => {
+                if (!this.isQuotaPaused()) {
+                  this.syncToFirebase().catch(console.warn);
+                }
+              }, 1200);
+            }
+            return;
+          }
+
+          const data = varSnap.data() as Record<string, any>;
+          const remoteItemsForComp = filterValidVariableExpensesForCompany(data?.items, compId);
+          this.lastRemoteVariableExpensesByCompany.set(compId, cloneValue(remoteItemsForComp));
+
+          try {
+            const localForComp = filterValidVariableExpensesForCompany(
+              currentState.variableExpenses,
+              compId
+            );
+            const compRec = reconcileCompanyVariableExpenses(
+              localForComp,
+              remoteItemsForComp,
+              compId,
+              { baseRemoteItems: prevBase }
+            );
+            this.isRemoteApplying = true;
+            Database.reconcileVariableExpensesFromRemote(remoteItemsForComp);
+            if (compRec.localUnsyncedChanges && auth.currentUser && !this.isQuotaPaused()) {
+              setTimeout(() => {
+                if (!this.isQuotaPaused()) {
+                  this.syncToFirebase().catch(console.warn);
+                }
+              }, 1200);
+            }
+          } catch (err) {
+            console.warn(
+              `Erro ao reconciliar despesas variáveis gerenciais (${compId}):`,
+              err
+            );
+          } finally {
+            this.isRemoteApplying = false;
+          }
+        },
+        (err) => {
+          console.warn(
+            `Listener de despesas variáveis gerenciais (${compId}) indisponível:`,
+            err?.message || err
+          );
+        }
+      );
+      this.variableExpensesUnsubscribes.set(compId, unsub);
+    }
+  }
+
+  public static primeRemoteVariableExpensesSnapshot(
+    companyId: string,
+    items: ManagerialVariableExpense[] | null
+  ): void {
+    if (!isValidVariableExpenseCompanyId(companyId)) return;
+    if (items === null) {
+      this.lastRemoteVariableExpensesByCompany.delete(companyId);
+      return;
+    }
+    this.lastRemoteVariableExpensesByCompany.set(
+      companyId,
+      filterValidVariableExpensesForCompany(items, companyId)
+    );
+  }
+
+  public static clearRemoteVariableExpensesSnapshots(): void {
+    this.lastRemoteVariableExpensesByCompany.clear();
+  }
+
+  public static getRemoteVariableExpensesSnapshot(
+    companyId: string
+  ): ManagerialVariableExpense[] | null {
+    const cached = this.lastRemoteVariableExpensesByCompany.get(companyId);
+    return cached ? cloneValue(cached) : null;
+  }
+
+  public static hasUnsyncedVariableExpenses(
+    localItems: ManagerialVariableExpense[] | undefined,
+    stateRef?: DatabaseState | null
+  ): boolean {
+    const targetCompanies = this.resolveTargetCompanyIdsForVariableExpenses(stateRef, localItems);
+    for (const compId of targetCompanies) {
+      const localForComp = filterValidVariableExpensesForCompany(localItems, compId);
+      const remoteForComp = this.lastRemoteVariableExpensesByCompany.get(compId);
+      if (remoteForComp === undefined) {
+        if (localForComp.length > 0) return true;
+        continue;
+      }
+      try {
+        const localStr = JSON.stringify(sanitizeForFirestore(localForComp));
+        const remoteStr = JSON.stringify(sanitizeForFirestore(remoteForComp));
+        if (localStr !== remoteStr) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static async syncVariableExpensesToFirebase(
+    updatedByUid: string,
+    localItems: ManagerialVariableExpense[] | undefined,
+    stateRef?: DatabaseState | null
+  ): Promise<boolean> {
+    const targetCompanies = this.resolveTargetCompanyIdsForVariableExpenses(stateRef, localItems);
+    for (const compId of targetCompanies) {
+      const localForComp = filterValidVariableExpensesForCompany(localItems, compId);
+      const cachedRemote = this.lastRemoteVariableExpensesByCompany.get(compId);
+
+      // Evita leituras/gravações desnecessárias para empresas sem diferença pendente
+      if (cachedRemote === undefined && localForComp.length === 0) {
+        continue;
+      }
+      if (cachedRemote !== undefined) {
+        try {
+          if (
+            JSON.stringify(sanitizeForFirestore(localForComp)) ===
+            JSON.stringify(sanitizeForFirestore(cachedRemote))
+          ) {
+            continue;
+          }
+        } catch {
+          // prossegue para reconciliação transacional
+        }
+      }
+
+      const varRef = doc(db, MANAGERIAL_VARIABLE_EXPENSES_COLLECTION, compId);
+      const txOutcome = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(varRef);
+        const snapData = snap.exists() ? (snap.data() as Record<string, any>) : null;
+        const remoteForComp = snapData
+          ? filterValidVariableExpensesForCompany(snapData.items, compId)
+          : [];
+        const previousVersion =
+          snapData && typeof snapData.version === 'number' ? snapData.version : null;
+
+        const reconciled = reconcileCompanyVariableExpenses(
+          localForComp,
+          remoteForComp,
+          compId,
+          { baseRemoteItems: cachedRemote ?? null }
+        );
+
+        const sanitizedMerged = sanitizeForFirestore(
+          reconciled.mergedItems
+        ) as ManagerialVariableExpense[];
+        const sanitizedRemote = sanitizeForFirestore(
+          remoteForComp
+        ) as ManagerialVariableExpense[];
+
+        if (
+          snap.exists() &&
+          JSON.stringify(sanitizedMerged) === JSON.stringify(sanitizedRemote)
+        ) {
+          return {
+            wrote: false,
+            items: sanitizedMerged,
+            remoteChanged: reconciled.remoteChanged,
+          };
+        }
+
+        const payload = buildManagerialVariableExpensesDocPayload({
+          companyId: compId,
+          updatedByUid,
+          items: sanitizedMerged,
+          previousVersion,
+        });
+        tx.set(varRef, payload);
+        return {
+          wrote: true,
+          items: payload.items,
+          remoteChanged: reconciled.remoteChanged,
+        };
+      });
+
+      this.lastRemoteVariableExpensesByCompany.set(compId, cloneValue(txOutcome.items));
+      if (txOutcome.wrote) {
+        MonitoringClient.recordFirebaseOps({ reads: 1, writes: 1 });
+      }
+      if (txOutcome.remoteChanged) {
+        try {
+          this.isRemoteApplying = true;
+          Database.reconcileVariableExpensesFromRemote(txOutcome.items);
+        } finally {
+          this.isRemoteApplying = false;
+        }
       }
     }
     return true;
@@ -2481,6 +3098,19 @@ export class FirebaseSyncService {
                 localSnapshotBeforeTx.fixedExpenses
               );
             }
+            if (
+              isCurrentAdmin &&
+              this.hasUnsyncedVariableExpenses(
+                localSnapshotBeforeTx.variableExpenses,
+                localSnapshotBeforeTx
+              )
+            ) {
+              await this.syncVariableExpensesToFirebase(
+                currentUser.uid,
+                localSnapshotBeforeTx.variableExpenses,
+                localSnapshotBeforeTx
+              );
+            }
             this.markProcessingItemsConfirmed();
             this.status.status = 'connected';
             this.status.lastError = null;
@@ -2886,6 +3516,20 @@ export class FirebaseSyncService {
           );
         }
 
+        if (
+          isCurrentAdmin &&
+          this.hasUnsyncedVariableExpenses(
+            localSnapshotBeforeTx.variableExpenses,
+            localSnapshotBeforeTx
+          )
+        ) {
+          await this.syncVariableExpensesToFirebase(
+            currentUser.uid,
+            localSnapshotBeforeTx.variableExpenses,
+            localSnapshotBeforeTx
+          );
+        }
+
         this.markProcessingItemsConfirmed();
         this.retryAttemptCount = 0;
         this.status.status = 'connected';
@@ -3091,6 +3735,66 @@ export class FirebaseSyncService {
               }
             } catch (fixedErr) {
               console.warn('Aviso ao consultar despesas fixas gerenciais no Firestore:', fixedErr);
+            }
+
+            // Consulta independente por empresa na coleção dedicada /managerial_variable_expenses/{companyId}
+            try {
+              const latestState = Database.getState();
+              const targetCompIds = this.resolveTargetCompanyIdsForVariableExpenses(
+                latestState,
+                latestState.variableExpenses
+              );
+              let hasVariableLocalUnsynced = false;
+              for (const compId of targetCompIds) {
+                try {
+                  const varSnap = await getDoc(
+                    doc(db, MANAGERIAL_VARIABLE_EXPENSES_COLLECTION, compId)
+                  );
+                  const prevBase = this.lastRemoteVariableExpensesByCompany.get(compId) ?? null;
+                  const remoteForComp = varSnap.exists()
+                    ? filterValidVariableExpensesForCompany(
+                        (varSnap.data() as Record<string, any>)?.items,
+                        compId
+                      )
+                    : [];
+                  this.lastRemoteVariableExpensesByCompany.set(compId, cloneValue(remoteForComp));
+                  const localForComp = filterValidVariableExpensesForCompany(
+                    Database.getState().variableExpenses,
+                    compId
+                  );
+                  const compRec = reconcileCompanyVariableExpenses(
+                    localForComp,
+                    remoteForComp,
+                    compId,
+                    { baseRemoteItems: prevBase }
+                  );
+                  if (compRec.localUnsyncedChanges) {
+                    hasVariableLocalUnsynced = true;
+                  }
+                  if (remoteForComp.length > 0) {
+                    this.isRemoteApplying = true;
+                    Database.reconcileVariableExpensesFromRemote(remoteForComp);
+                    this.isRemoteApplying = false;
+                  }
+                } catch (compVarErr) {
+                  console.warn(
+                    `Aviso ao consultar despesas variáveis gerenciais (${compId}) no Firestore:`,
+                    compVarErr
+                  );
+                }
+              }
+              if (this.snapshotUnsubscribe) {
+                this.startVariableExpensesRealtimeListeners(Database.getState());
+              }
+              if (hasVariableLocalUnsynced && auth.currentUser && !this.isQuotaPaused()) {
+                setTimeout(() => {
+                  if (!this.isQuotaPaused()) {
+                    this.syncToFirebase().catch(console.warn);
+                  }
+                }, 1200);
+              }
+            } catch (varErr) {
+              console.warn('Aviso ao consultar despesas variáveis gerenciais no Firestore:', varErr);
             }
           } else if (Database.isEstimatedNetProfitAuthorizedForUser()) {
             try {

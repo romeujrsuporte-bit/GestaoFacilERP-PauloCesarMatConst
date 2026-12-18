@@ -401,6 +401,24 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               'gerencial',
             ],
           },
+          {
+            id: 'order-profitability',
+            title: 'Rentabilidade por Pedido (Lucro Bruto e Líquido Estimado)',
+            category: 'Relatórios Gerenciais',
+            targetModule: 'order_profitability',
+            icon: <BarChart3 size={16} className="text-emerald-700" />,
+            keywords: [
+              'relatorios gerenciais',
+              'rentabilidade',
+              'rentabilidade por pedido',
+              'lucro por pedido',
+              'lucro bruto',
+              'lucro liquido estimado',
+              'despesas variaveis',
+              'rateio',
+              'margem',
+            ],
+          },
         ]
       : []),
     {
@@ -467,8 +485,12 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       return false;
     }
 
-    // Regra: Análise de Resultado e Despesas Fixas é estritamente exclusiva do Administrador Geral
-    if (!isGeneralAdmin && cmd.targetModule === 'managerial_result_analysis') {
+    // Regra: Análise de Resultado e Despesas Fixas e Rentabilidade por Pedido são estritamente exclusivas do Administrador Geral
+    if (
+      !isGeneralAdmin &&
+      (cmd.targetModule === 'managerial_result_analysis' ||
+        cmd.targetModule === 'order_profitability')
+    ) {
       return false;
     }
 
@@ -488,22 +510,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         cmd.targetModule === 'reports_stock' ||
         cmd.targetModule === 'reports_production' ||
         cmd.targetModule === 'reports_dre_gerencial' ||
-        cmd.targetModule === 'managerial_result_analysis') &&
-      Database.isManagerialReportSubItemHiddenByConfig(cmd.targetModule)
-    ) {
-      return false;
-    }
-
-    // Respeita ocultação configurada em Menus do Sistema para os atalhos de Relatórios Gerenciais
-    if (
-      cmd.targetModule &&
-      (cmd.targetModule === 'reports' ||
-        cmd.targetModule === 'reports_sales' ||
-        cmd.targetModule === 'reports_bonifications' ||
-        cmd.targetModule === 'reports_stock' ||
-        cmd.targetModule === 'reports_production' ||
-        cmd.targetModule === 'reports_dre_gerencial' ||
-        cmd.targetModule === 'managerial_result_analysis') &&
+        cmd.targetModule === 'managerial_result_analysis' ||
+        cmd.targetModule === 'order_profitability') &&
       Database.isManagerialReportSubItemHiddenByConfig(cmd.targetModule)
     ) {
       return false;

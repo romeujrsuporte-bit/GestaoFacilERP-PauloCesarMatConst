@@ -3,6 +3,7 @@
  * Fornece persistência imediata, integridade relacional e carga inicial completa.
  */
 
+import firebaseConfigJson from '../../firebase-applet-config.json';
 import {
   Company,
   User,
@@ -64,6 +65,13 @@ import {
   FixedExpensePeriodicity,
   FixedExpenseValueHistoryEntry,
   ManagerialFixedExpense,
+  ManagerialVariableExpense,
+  VariableExpenseApplicationRule,
+  VariableExpenseBase,
+  VariableExpenseCalculationType,
+  VariableExpenseCategory,
+  VariableExpenseScope,
+  VariableExpenseValueHistoryEntry,
 } from '../types';
 import { DEFAULT_CHART_OF_ACCOUNTS } from './defaultChartOfAccounts';
 import {
@@ -111,8 +119,338 @@ export const DEFAULT_PRINTER_CONFIG: ThermalPrinterConfig = {
   orderColorMode: 'colorido',
 };
 
-const DB_KEY_PREFIX = 'omnicomercio_v1_';
-const ACTIVE_FIREBASE_PROJECT_ID = 'gestaofacilerp-paulocesarmc';
+export interface LocalStorageIsolationConfig {
+  appEnv: 'producao' | 'homologacao';
+  isStaging: boolean;
+  activeProjectId: string;
+  activeDatabaseId: string;
+  dbKeyPrefix: string;
+  authSessionKey: string;
+  authRememberLoginKey: string;
+  rememberedLoginKey: string;
+  needsMatrizSetupKey: string;
+  sidebarMinimizedKey: string;
+  hideDashboardKpisKey: string;
+  hideOverdueAlertKey: string;
+  sidebarMenuConfigKey: string;
+  userDashboardPrefsKey: string;
+  discountTypeKey: string;
+  erpCitiesClearedKey: string;
+  erpNeighborhoodsClearedKey: string;
+}
+
+function sanitizeStorageProjectSlug(projectId: string): string {
+  const slug = String(projectId || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return slug || 'staging';
+}
+
+/**
+ * Resolve o isolamento de chaves de armazenamento local por ambiente e projeto:
+ * - Produção: preserva rigorosamente todas as chaves atuais (zero migração ou perda de dados).
+ * - Homologação: isola todas as chaves com sufixo de ambiente + projectId e bloqueia uso do projeto/banco de produção.
+ */
+export function resolveLocalStorageIsolationConfig(
+  envSource: Record<string, any> = (import.meta as any).env || {}
+): LocalStorageIsolationConfig {
+  const safeEnv = envSource || {};
+  const normalizedEnv = String(safeEnv.VITE_APP_ENV || '')
+    .trim()
+    .toLowerCase();
+  const isStaging =
+    normalizedEnv === 'homologacao' ||
+    normalizedEnv === 'homologação' ||
+    normalizedEnv === 'staging';
+
+  if (isStaging) {
+    const stagingProjectId = String(safeEnv.VITE_FIREBASE_PROJECT_ID || '').trim();
+    const stagingDatabaseId = String(safeEnv.VITE_FIREBASE_DATABASE_ID || '').trim();
+    const prodProjectId = String(firebaseConfigJson.projectId || '').trim();
+    const prodDatabaseId = String(firebaseConfigJson.firestoreDatabaseId || '').trim();
+    if (!stagingProjectId) {
+      throw new Error(
+        '[Gestão Fácil ERP • Homologação] Armazenamento local bloqueado: VITE_FIREBASE_PROJECT_ID é obrigatório em homologação.'
+      );
+    }
+    if (prodProjectId && stagingProjectId.toLowerCase() === prodProjectId.toLowerCase()) {
+      throw new Error(
+        `[Gestão Fácil ERP • Homologação] Armazenamento local bloqueado: não é permitido vincular homologação ao projeto de produção (${prodProjectId}).`
+      );
+    }
+    if (
+      stagingDatabaseId &&
+      prodDatabaseId &&
+      stagingDatabaseId.toLowerCase() === prodDatabaseId.toLowerCase()
+    ) {
+      throw new Error(
+        `[Gestão Fácil ERP • Homologação] Armazenamento local bloqueado: não é permitido vincular homologação ao banco Firestore de produção (${prodDatabaseId}).`
+      );
+    }
+    const slug = sanitizeStorageProjectSlug(stagingProjectId);
+    return {
+      appEnv: 'homologacao',
+      isStaging: true,
+      activeProjectId: stagingProjectId,
+      activeDatabaseId: stagingDatabaseId || '(default)',
+      dbKeyPrefix: `omnicomercio_v1_hml_${slug}_`,
+      authSessionKey: `omni_erp_auth_active_hml_${slug}`,
+      authRememberLoginKey: `omni_erp_remembered_login_hml_${slug}`,
+      rememberedLoginKey: `gestaofacil_remembered_login_hml_${slug}`,
+      needsMatrizSetupKey: `gestaofacil_needs_matriz_setup_hml_${slug}`,
+      sidebarMinimizedKey: `omni_sidebar_minimized_hml_${slug}`,
+      hideDashboardKpisKey: `omni_hide_dashboard_kpis_hml_${slug}`,
+      hideOverdueAlertKey: `gestaofacil_hide_overdue_alert_hml_${slug}`,
+      sidebarMenuConfigKey: `gestaofacil_sidebar_menu_config_hml_${slug}`,
+      userDashboardPrefsKey: `gestaofacil_user_dashboard_prefs_v1_hml_${slug}`,
+      discountTypeKey: `omni_discount_type_hml_${slug}`,
+      erpCitiesClearedKey: `gestaofacil_erp_cities_cleared_hml_${slug}`,
+      erpNeighborhoodsClearedKey: `gestaofacil_erp_neighborhoods_cleared_hml_${slug}`,
+    };
+  }
+
+  const prodActiveProjectId = String(
+    safeEnv.VITE_FIREBASE_PROJECT_ID || firebaseConfigJson.projectId || 'gestaofacilerp-paulocesarmc'
+  ).trim();
+  const prodActiveDatabaseId = String(
+    safeEnv.VITE_FIREBASE_DATABASE_ID || firebaseConfigJson.firestoreDatabaseId || '(default)'
+  ).trim();
+  return {
+    appEnv: 'producao',
+    isStaging: false,
+    activeProjectId: prodActiveProjectId,
+    activeDatabaseId: prodActiveDatabaseId || '(default)',
+    dbKeyPrefix: 'omnicomercio_v1_',
+    authSessionKey: 'omni_erp_auth_active',
+    authRememberLoginKey: 'omni_erp_remembered_login',
+    rememberedLoginKey: 'gestaofacil_remembered_login',
+    needsMatrizSetupKey: 'gestaofacil_needs_matriz_setup',
+    sidebarMinimizedKey: 'omni_sidebar_minimized',
+    hideDashboardKpisKey: 'omni_hide_dashboard_kpis',
+    hideOverdueAlertKey: 'gestaofacil_hide_overdue_alert',
+    sidebarMenuConfigKey: 'gestaofacil_sidebar_menu_config',
+    userDashboardPrefsKey: 'gestaofacil_user_dashboard_prefs_v1',
+    discountTypeKey: 'omni_discount_type',
+    erpCitiesClearedKey: 'gestaofacil_erp_cities_cleared',
+    erpNeighborhoodsClearedKey: 'gestaofacil_erp_neighborhoods_cleared',
+  };
+}
+
+export const STORAGE_ISOLATION_CONFIG = resolveLocalStorageIsolationConfig();
+const DB_KEY_PREFIX = STORAGE_ISOLATION_CONFIG.dbKeyPrefix;
+const ACTIVE_FIREBASE_PROJECT_ID = STORAGE_ISOLATION_CONFIG.activeProjectId;
+const REMEMBERED_LOGIN_STORAGE_KEY = STORAGE_ISOLATION_CONFIG.rememberedLoginKey;
+const NEEDS_MATRIZ_SETUP_STORAGE_KEY = STORAGE_ISOLATION_CONFIG.needsMatrizSetupKey;
+const HIDE_OVERDUE_ALERT_STORAGE_KEY = STORAGE_ISOLATION_CONFIG.hideOverdueAlertKey;
+const SIDEBAR_MENU_CONFIG_STORAGE_KEY = STORAGE_ISOLATION_CONFIG.sidebarMenuConfigKey;
+
+export interface DatabaseJsonBackupOriginMetadata {
+  ambiente: 'producao' | 'homologacao';
+  projectId: string;
+  firestoreDatabaseId: string;
+  exportedAt: string;
+}
+
+export interface DatabaseJsonOriginValidationContext {
+  appEnv?: 'producao' | 'homologacao';
+  projectId?: string;
+  databaseId?: string;
+}
+
+export interface DatabaseJsonOriginValidationResult {
+  allowed: boolean;
+  hasOriginMetadata: boolean;
+  backupEnv: 'producao' | 'homologacao' | 'desconhecido';
+  backupProjectId: string;
+  backupDatabaseId: string;
+  currentEnv: 'producao' | 'homologacao';
+  currentProjectId: string;
+  currentDatabaseId: string;
+  reason?: string;
+}
+
+/**
+ * Valida a origem de um backup JSON antes de qualquer alteração no estado local ou sincronização.
+ * Regras:
+ * - Bloqueia produção -> homologação e homologação -> produção.
+ * - Bloqueia projectId ou firestoreDatabaseId divergentes.
+ * - Bloqueia arquivos sem metadados de origem em homologação (fail-closed) e casos ambíguos em qualquer ambiente.
+ * - Em produção, preserva compatibilidade exclusivamente com backups JSON legados (sem metadados `_backupOrigin`),
+ *   bloqueando qualquer metadado parcial, inválido ou proveniente de homologação.
+ */
+export function validateDatabaseJsonImportOrigin(
+  parsedPayload: unknown,
+  targetContext?: DatabaseJsonOriginValidationContext
+): DatabaseJsonOriginValidationResult {
+  const currentEnv: 'producao' | 'homologacao' =
+    targetContext?.appEnv ?? STORAGE_ISOLATION_CONFIG.appEnv;
+  const currentProjectId = String(
+    targetContext?.projectId ?? STORAGE_ISOLATION_CONFIG.activeProjectId ?? ''
+  ).trim();
+  const currentDatabaseId = String(
+    targetContext?.databaseId ?? STORAGE_ISOLATION_CONFIG.activeDatabaseId ?? '(default)'
+  ).trim();
+
+  const prodProjectLower = String(firebaseConfigJson.projectId || '').trim().toLowerCase();
+  const prodDbLower = String(firebaseConfigJson.firestoreDatabaseId || '').trim().toLowerCase();
+
+  const obj =
+    parsedPayload && typeof parsedPayload === 'object'
+      ? (parsedPayload as Record<string, any>)
+      : null;
+  const rawOrigin =
+    obj && obj._backupOrigin && typeof obj._backupOrigin === 'object'
+      ? (obj._backupOrigin as Record<string, any>)
+      : obj && obj.projetoFirebase && typeof obj.projetoFirebase === 'object'
+      ? {
+          ambiente: obj.ambienteOrigem ?? obj.projetoFirebase.ambiente,
+          projectId: obj.projetoFirebase.projectId,
+          firestoreDatabaseId: obj.projetoFirebase.firestoreDatabaseId,
+        }
+      : null;
+
+  if (!rawOrigin) {
+    if (currentEnv === 'homologacao') {
+      return {
+        allowed: false,
+        hasOriginMetadata: false,
+        backupEnv: 'desconhecido',
+        backupProjectId: '',
+        backupDatabaseId: '',
+        currentEnv,
+        currentProjectId,
+        currentDatabaseId,
+        reason:
+          'Restauração bloqueada em homologação: o arquivo JSON não possui metadados de origem (_backupOrigin) identificando ambiente, projeto Firebase e banco Firestore.',
+      };
+    }
+
+    // Compatibilidade controlada em produção apenas para backups JSON legados sem _backupOrigin
+    return {
+      allowed: true,
+      hasOriginMetadata: false,
+      backupEnv: 'desconhecido',
+      backupProjectId: '',
+      backupDatabaseId: '',
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+    };
+  }
+
+  const rawEnvStr = String(rawOrigin.ambiente || '')
+    .trim()
+    .toLowerCase();
+  const backupProjectId = String(rawOrigin.projectId || '').trim();
+  const backupDatabaseId = String(rawOrigin.firestoreDatabaseId || '').trim();
+
+  let backupEnv: 'producao' | 'homologacao' | 'desconhecido' = 'desconhecido';
+  if (rawEnvStr === 'homologacao' || rawEnvStr === 'homologação' || rawEnvStr === 'staging') {
+    backupEnv = 'homologacao';
+  } else if (rawEnvStr === 'producao' || rawEnvStr === 'produção' || rawEnvStr === 'production') {
+    backupEnv = 'producao';
+  }
+
+  // Metadados presentes porém incompletos ou ambíguos -> bloqueio obrigatório
+  if (backupEnv === 'desconhecido' || !backupProjectId || !backupDatabaseId) {
+    return {
+      allowed: false,
+      hasOriginMetadata: true,
+      backupEnv,
+      backupProjectId,
+      backupDatabaseId,
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+      reason:
+        'Restauração bloqueada por segurança: os metadados de origem (_backupOrigin) estão incompletos ou ambíguos (ambiente, projectId e firestoreDatabaseId são obrigatórios).',
+    };
+  }
+
+  // 1) Bloqueio estrito entre produção e homologação
+  if (backupEnv !== currentEnv) {
+    return {
+      allowed: false,
+      hasOriginMetadata: true,
+      backupEnv,
+      backupProjectId,
+      backupDatabaseId,
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+      reason: `Restauração bloqueada por segurança: não é permitido importar backup JSON do ambiente "${backupEnv}" no ambiente "${currentEnv}".`,
+    };
+  }
+
+  // 2) Em homologação, bloquear identificadores de produção
+  if (
+    currentEnv === 'homologacao' &&
+    ((prodProjectLower && backupProjectId.toLowerCase() === prodProjectLower) ||
+      (prodDbLower && backupDatabaseId.toLowerCase() === prodDbLower))
+  ) {
+    return {
+      allowed: false,
+      hasOriginMetadata: true,
+      backupEnv: 'producao',
+      backupProjectId,
+      backupDatabaseId,
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+      reason: `Restauração bloqueada por segurança: o backup JSON pertence ao ambiente de produção (${firebaseConfigJson.projectId}).`,
+    };
+  }
+
+  // 3) Bloqueio entre projetos Firebase distintos
+  if (
+    currentProjectId &&
+    backupProjectId.toLowerCase() !== currentProjectId.toLowerCase()
+  ) {
+    return {
+      allowed: false,
+      hasOriginMetadata: true,
+      backupEnv,
+      backupProjectId,
+      backupDatabaseId,
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+      reason: `Restauração bloqueada por segurança: o projeto Firebase do backup (${backupProjectId}) difere do projeto ativo (${currentProjectId}).`,
+    };
+  }
+
+  // 4) Bloqueio entre bancos Firestore distintos
+  if (
+    currentDatabaseId &&
+    backupDatabaseId.toLowerCase() !== currentDatabaseId.toLowerCase()
+  ) {
+    return {
+      allowed: false,
+      hasOriginMetadata: true,
+      backupEnv,
+      backupProjectId,
+      backupDatabaseId,
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+      reason: `Restauração bloqueada por segurança: o banco Firestore do backup (${backupDatabaseId}) difere do banco ativo (${currentDatabaseId}).`,
+    };
+  }
+
+  return {
+    allowed: true,
+    hasOriginMetadata: true,
+    backupEnv,
+    backupProjectId,
+    backupDatabaseId,
+    currentEnv,
+    currentProjectId,
+    currentDatabaseId,
+  };
+}
 
 export interface DatabaseState {
   companies: Company[];
@@ -165,6 +503,8 @@ export interface DatabaseState {
   fixedExpenses?: ManagerialFixedExpense[];
   /** Resumo agregado anônimo de apropriação de despesas fixas (usado apenas no Dashboard por usuários explicitamente autorizados pelo Admin) */
   fixedExpenseAccrualSummary?: FixedExpenseAccrualSummarySegment[];
+  /** Cadastro exclusivamente gerencial de despesas variáveis para Rentabilidade Estimada por Pedido (acesso exclusivo Administrador Geral) */
+  variableExpenses?: ManagerialVariableExpense[];
 }
 
 export const DEFAULT_PAYMENT_METHODS: PaymentMethodRecord[] = [
@@ -1421,6 +1761,8 @@ export class Database {
     if (s.supplierProductMappings) s.supplierProductMappings = [...s.supplierProductMappings];
     if (s.salesReturns) s.salesReturns = [...s.salesReturns];
     if (s.customerVouchers) s.customerVouchers = [...s.customerVouchers];
+    if (s.fixedExpenses) s.fixedExpenses = [...s.fixedExpenses];
+    if (s.variableExpenses) s.variableExpenses = [...s.variableExpenses];
   }
 
   private static notify() {
@@ -1949,7 +2291,7 @@ export class Database {
             DB_KEY_PREFIX + 'cash_registers_cleared',
             DB_KEY_PREFIX + 'audit_logs_cleared',
             this.AUTH_SESSION_KEY,
-            'gestaofacil_remembered_login',
+            REMEMBERED_LOGIN_STORAGE_KEY,
           ];
           keysToReset.forEach((k) => {
             try {
@@ -1963,7 +2305,7 @@ export class Database {
           }
           localStorage.setItem(DB_KEY_PREFIX + 'firebase_project', ACTIVE_FIREBASE_PROJECT_ID);
           localStorage.setItem(DB_KEY_PREFIX + 'clean_start', 'true');
-          localStorage.setItem('gestaofacil_needs_matriz_setup', 'true');
+          localStorage.setItem(NEEDS_MATRIZ_SETUP_STORAGE_KEY, 'true');
         }
       }
 
@@ -3010,6 +3352,9 @@ export class Database {
         if (this.state && !this.state.salesReturns) {
           this.state.salesReturns = [];
         }
+        if (this.state && !Array.isArray(this.state.variableExpenses)) {
+          this.state.variableExpenses = [];
+        }
 
         if (this.state) {
           this.initializeSyncTrackingBaseline(this.state);
@@ -3157,7 +3502,7 @@ export class Database {
     if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       localStorage.setItem(DB_KEY_PREFIX + 'clean_start', 'true');
       localStorage.setItem(DB_KEY_PREFIX + 'pending_factory_reset', 'true');
-      localStorage.setItem('gestaofacil_needs_matriz_setup', 'true');
+      localStorage.setItem(NEEDS_MATRIZ_SETUP_STORAGE_KEY, 'true');
       localStorage.setItem(DB_KEY_PREFIX + 'orders_cleared', 'true');
       localStorage.setItem(DB_KEY_PREFIX + 'receivables_cleared', 'true');
       localStorage.setItem(DB_KEY_PREFIX + 'manifests_cleared', 'true');
@@ -3176,7 +3521,7 @@ export class Database {
       localStorage.setItem(DB_KEY_PREFIX + 'payables_cleared', 'true');
       localStorage.setItem(DB_KEY_PREFIX + 'cash_registers_cleared', 'true');
       localStorage.removeItem(DB_KEY_PREFIX + 'last_remote_sync');
-      localStorage.removeItem('gestaofacil_remembered_login');
+      localStorage.removeItem(REMEMBERED_LOGIN_STORAGE_KEY);
     }
     const preservedCities = (this.state?.cities || []).filter(
       (c) => c.isSystemDefault === true
@@ -3544,8 +3889,20 @@ export class Database {
     return result;
   }
 
-  public static exportDatabaseJSON(): string {
-    return JSON.stringify(this.getState(), null, 2);
+  public static exportDatabaseJSON(
+    originOverride?: Partial<DatabaseJsonBackupOriginMetadata>
+  ): string {
+    const payload = {
+      ...this.getState(),
+      _backupOrigin: {
+        ambiente: originOverride?.ambiente ?? STORAGE_ISOLATION_CONFIG.appEnv,
+        projectId: originOverride?.projectId ?? STORAGE_ISOLATION_CONFIG.activeProjectId,
+        firestoreDatabaseId:
+          originOverride?.firestoreDatabaseId ?? STORAGE_ISOLATION_CONFIG.activeDatabaseId,
+        exportedAt: originOverride?.exportedAt ?? new Date().toISOString(),
+      },
+    };
+    return JSON.stringify(payload, null, 2);
   }
 
   public static normalizeUsersList(users: User[]): { users: User[]; changed: boolean } {
@@ -3764,23 +4121,69 @@ export class Database {
     return { users: normalized, changed: anyChanged };
   }
 
-  public static importDatabaseJSON(jsonString: string): boolean {
+  public static importDatabaseJSONWithResult(
+    jsonString: string,
+    targetContext?: DatabaseJsonOriginValidationContext
+  ): { ok: boolean; error?: string; originValidation?: DatabaseJsonOriginValidationResult } {
     try {
-      const parsed = JSON.parse(jsonString) as DatabaseState;
-      if (!parsed.companies || !parsed.products || !parsed.users) {
-        throw new Error('Estrutura de dados inválida');
+      const parsed = JSON.parse(jsonString) as DatabaseState & {
+        _backupOrigin?: DatabaseJsonBackupOriginMetadata;
+      };
+
+      // 1. Validação obrigatória de origem ANTES de qualquer alteração no estado local ou sincronização
+      const originValidation = validateDatabaseJsonImportOrigin(parsed, targetContext);
+      if (!originValidation.allowed) {
+        return {
+          ok: false,
+          error:
+            originValidation.reason ||
+            'Restauração bloqueada: backup JSON incompatível com o ambiente atual.',
+          originValidation,
+        };
       }
-      const normalized = this.normalizeUsersList(parsed.users);
+
+      if (!parsed || !parsed.companies || !parsed.products || !parsed.users) {
+        return {
+          ok: false,
+          error: 'Estrutura de dados inválida no backup JSON.',
+          originValidation,
+        };
+      }
+
+      const { _backupOrigin: _removedOrigin, ...cleanParsedState } = parsed;
+      const normalized = this.normalizeUsersList(cleanParsedState.users);
+      const restoredVariableExpenses = Array.isArray(cleanParsedState.variableExpenses)
+        ? cleanParsedState.variableExpenses
+            .filter(
+              (item) =>
+                item &&
+                typeof item.id === 'string' &&
+                typeof item.companyId === 'string' &&
+                item.companyId.trim().length > 0
+            )
+            .map((item) => this.cloneVariableExpense(item))
+        : [];
       this.state = {
-        ...parsed,
+        ...cleanParsedState,
         users: normalized.users,
+        variableExpenses: restoredVariableExpenses,
       };
       this.persist();
-      return true;
+      return { ok: true, originValidation };
     } catch (e) {
       console.error('Falha ao restaurar banco:', e);
-      return false;
+      return {
+        ok: false,
+        error: 'Falha ao restaurar: o formato do JSON informado é inválido.',
+      };
     }
+  }
+
+  public static importDatabaseJSON(
+    jsonString: string,
+    targetContext?: DatabaseJsonOriginValidationContext
+  ): boolean {
+    return this.importDatabaseJSONWithResult(jsonString, targetContext).ok;
   }
 
   public static getLastRemoteSyncTime(): string | null {
@@ -3816,9 +4219,16 @@ export class Database {
       const normalized = Array.isArray(remoteState.users)
         ? this.normalizeUsersList(remoteState.users)
         : { users: [], changed: false };
+      const preservedLocalVariableExpenses =
+        remoteState.variableExpenses !== undefined
+          ? remoteState.variableExpenses.map((item) => this.cloneVariableExpense(item))
+          : Array.isArray(this.state?.variableExpenses)
+          ? this.state.variableExpenses.map((item) => this.cloneVariableExpense(item))
+          : [];
       this.state = {
         ...remoteState,
         users: normalized.users,
+        variableExpenses: preservedLocalVariableExpenses,
       };
       this.writeStateToLocalStorage();
       if (typeof window !== 'undefined' && typeof localStorage !== 'undefined' && remoteSyncTime) {
@@ -5029,6 +5439,9 @@ export class Database {
         ...(local.fixedExpenseAccrualSummary && local.fixedExpenseAccrualSummary.length > 0
           ? { fixedExpenseAccrualSummary: local.fixedExpenseAccrualSummary }
           : {}),
+        ...(local.variableExpenses && local.variableExpenses.length > 0
+          ? { variableExpenses: local.variableExpenses }
+          : {}),
       };
       return {
         merged: true,
@@ -5410,6 +5823,10 @@ export class Database {
       ...(local.fixedExpenseAccrualSummary !== undefined
         ? { fixedExpenseAccrualSummary: local.fixedExpenseAccrualSummary }
         : {}),
+      // Despesas Variáveis Gerenciais são exclusivas do Administrador Geral e do relatório de Rentabilidade por Pedido
+      ...(local.variableExpenses !== undefined
+        ? { variableExpenses: local.variableExpenses }
+        : {}),
     };
 
     // Impede que dados legados de SP/Sudeste vindos do Firestore reapareçam após a migração para Bahia
@@ -5465,7 +5882,7 @@ export class Database {
       if (remoteMatriz && remoteMatriz.cnpjCpf && remoteMatriz.cnpjCpf.trim() !== '') {
         try {
           if (this.isStorageAvailable()) {
-            localStorage.removeItem('gestaofacil_needs_matriz_setup');
+            localStorage.removeItem(NEEDS_MATRIZ_SETUP_STORAGE_KEY);
           }
         } catch {}
       }
@@ -5749,8 +6166,8 @@ export class Database {
     return activeCompanies;
   }
 
-  public static readonly AUTH_SESSION_KEY = 'omni_erp_auth_active';
-  public static readonly AUTH_REMEMBER_LOGIN_KEY = 'omni_erp_remembered_login';
+  public static readonly AUTH_SESSION_KEY = STORAGE_ISOLATION_CONFIG.authSessionKey;
+  public static readonly AUTH_REMEMBER_LOGIN_KEY = STORAGE_ISOLATION_CONFIG.authRememberLoginKey;
 
   public static isSessionAuthenticated(): boolean {
     if (typeof window === 'undefined') return true;
@@ -6429,6 +6846,10 @@ export class Database {
     }
     // Regra de segurança exclusiva: Resultado e Despesas Fixas é estritamente exclusivo do Administrador Geral
     if (subItemId === 'managerial_result_analysis') {
+      return this.isGeneralAdminAuthorized(u);
+    }
+    // Regra de segurança exclusiva: Rentabilidade Estimada por Pedido é estritamente exclusiva do Administrador Geral
+    if (subItemId === 'order_profitability') {
       return this.isGeneralAdminAuthorized(u);
     }
     // Controle administrativo de visibilidade do Dashboard (aplica-se inclusive a rotas/atalhos diretos)
@@ -8126,14 +8547,14 @@ export class Database {
     if (typeof s.hideOverdueAlert === 'boolean') {
       return s.hideOverdueAlert;
     }
-    const stored = localStorage.getItem('gestaofacil_hide_overdue_alert');
+    const stored = localStorage.getItem(HIDE_OVERDUE_ALERT_STORAGE_KEY);
     return stored === 'true';
   }
 
   public static setHideOverdueAlert(hidden: boolean): boolean {
     const s = this.getState();
     s.hideOverdueAlert = hidden;
-    localStorage.setItem('gestaofacil_hide_overdue_alert', String(hidden));
+    localStorage.setItem(HIDE_OVERDUE_ALERT_STORAGE_KEY, String(hidden));
     this.persist();
     this.notify();
     return hidden;
@@ -8310,7 +8731,7 @@ export class Database {
       return s.sidebarMenuConfig;
     }
     try {
-      const stored = localStorage.getItem('gestaofacil_sidebar_menu_config');
+      const stored = localStorage.getItem(SIDEBAR_MENU_CONFIG_STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored);
         if (parsed && Array.isArray(parsed.hiddenSections)) {
@@ -8328,7 +8749,7 @@ export class Database {
     const s = this.getState();
     s.sidebarMenuConfig = config;
     try {
-      localStorage.setItem('gestaofacil_sidebar_menu_config', JSON.stringify(config));
+      localStorage.setItem(SIDEBAR_MENU_CONFIG_STORAGE_KEY, JSON.stringify(config));
     } catch (e) {
       // ignore
     }
@@ -8340,7 +8761,7 @@ export class Database {
     const s = this.getState();
     s.sidebarMenuConfig = { hiddenSections: [], hiddenSubItems: [] };
     try {
-      localStorage.removeItem('gestaofacil_sidebar_menu_config');
+      localStorage.removeItem(SIDEBAR_MENU_CONFIG_STORAGE_KEY);
     } catch (e) {
       // ignore
     }
@@ -11624,6 +12045,7 @@ export class Database {
       chartOfAccounts: [...DEFAULT_CHART_OF_ACCOUNTS],
       salesReturns: [],
       customerVouchers: [],
+      variableExpenses: [],
     };
   }
 
@@ -11634,7 +12056,7 @@ export class Database {
   public static isNeedsMatrizSetup(): boolean {
     try {
       if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-        if (localStorage.getItem('gestaofacil_needs_matriz_setup') === 'true') {
+        if (localStorage.getItem(NEEDS_MATRIZ_SETUP_STORAGE_KEY) === 'true') {
           return true;
         }
       }
@@ -11716,7 +12138,7 @@ export class Database {
 
     try {
       if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-        localStorage.removeItem('gestaofacil_needs_matriz_setup');
+        localStorage.removeItem(NEEDS_MATRIZ_SETUP_STORAGE_KEY);
       }
     } catch {}
 
@@ -11910,6 +12332,7 @@ export class Database {
       customerVouchers: [],
       userDashboardPreferences: {},
       fixedExpenses: [],
+      variableExpenses: [],
     };
   }
 
@@ -11917,7 +12340,8 @@ export class Database {
   // PREFERÊNCIAS INDIVIDUAIS DO DASHBOARD POR USUÁRIO
   // =========================================================================
 
-  private static readonly USER_DASHBOARD_PREFS_STORAGE_KEY = 'gestaofacil_user_dashboard_prefs_v1';
+  private static readonly USER_DASHBOARD_PREFS_STORAGE_KEY =
+    STORAGE_ISOLATION_CONFIG.userDashboardPrefsKey;
 
   private static readLocalDashboardPrefsCache(): Record<string, UserDashboardPreference> {
     if (!this.isStorageAvailable()) return {};
@@ -12623,6 +13047,842 @@ export class Database {
       this.writeStateToLocalStorage();
       this.notify();
     }
+    return { merged: changed, localUnsyncedChanges };
+  }
+
+  // =========================================================================
+  // DESPESAS VARIÁVEIS GERENCIAIS — RENTABILIDADE ESTIMADA POR PEDIDO
+  // (EXCLUSIVO ADMINISTRADOR GERAL — ISOLAMENTO EMPRESARIAL ESTRITO)
+  // =========================================================================
+
+  private static readonly VALID_VARIABLE_EXPENSE_CATEGORIES: ReadonlySet<VariableExpenseCategory> =
+    new Set<VariableExpenseCategory>([
+      'impostos_sobre_vendas',
+      'comissoes_extras',
+      'taxas_financeiras',
+      'frete_entrega',
+      'embalagens',
+      'taxas_marketplace',
+      'bonificacoes_promocionais',
+      'royalties_franquia',
+      'outras_despesas_variaveis',
+    ]);
+
+  private static readonly VALID_VARIABLE_EXPENSE_CALC_TYPES: ReadonlySet<VariableExpenseCalculationType> =
+    new Set<VariableExpenseCalculationType>([
+      'percentual',
+      'valor_fixo_unidade',
+      'valor_fixo_pedido',
+    ]);
+
+  private static readonly VALID_VARIABLE_EXPENSE_BASES: ReadonlySet<VariableExpenseBase> =
+    new Set<VariableExpenseBase>([
+      'faturamento_liquido',
+      'faturamento_bruto',
+      'lucro_bruto',
+    ]);
+
+  private static cloneVariableExpense(item: ManagerialVariableExpense): ManagerialVariableExpense {
+    return {
+      ...item,
+      valueHistory: Array.isArray(item.valueHistory)
+        ? item.valueHistory.map((h) => ({ ...h }))
+        : [],
+    };
+  }
+
+  private static validateVariableExpenseCompanyId(
+    rawCompanyId: string | undefined | null,
+    companies: Company[]
+  ): string {
+    const companyId = (rawCompanyId || '').trim();
+    if (!companyId || companyId === 'todas') {
+      throw new Error(
+        'O vínculo empresarial (companyId) é obrigatório para cadastrar ou alterar uma despesa variável gerencial.'
+      );
+    }
+    if (!companies.some((c) => c.id === companyId)) {
+      throw new Error('Empresa/unidade (Matriz ou Filial) selecionada é inválida.');
+    }
+    return companyId;
+  }
+
+  private static normalizeVariableExpenseCategory(
+    category?: VariableExpenseCategory
+  ): VariableExpenseCategory {
+    if (category && this.VALID_VARIABLE_EXPENSE_CATEGORIES.has(category)) {
+      return category;
+    }
+    return 'outras_despesas_variaveis';
+  }
+
+  private static normalizeVariableExpenseCalculationType(
+    calculationType: VariableExpenseCalculationType | undefined,
+    scope: VariableExpenseScope
+  ): VariableExpenseCalculationType {
+    if (!calculationType || !this.VALID_VARIABLE_EXPENSE_CALC_TYPES.has(calculationType)) {
+      throw new Error(
+        'Tipo de cálculo inválido. Utilize percentual, valor_fixo_unidade ou valor_fixo_pedido.'
+      );
+    }
+    if (scope === 'produto' && calculationType === 'valor_fixo_pedido') {
+      throw new Error(
+        'Despesas específicas por produto não suportam valor fixo por pedido. Utilize percentual ou valor fixo por unidade.'
+      );
+    }
+    return calculationType;
+  }
+
+  private static normalizeVariableExpenseBase(
+    calculationType: VariableExpenseCalculationType,
+    base?: VariableExpenseBase
+  ): VariableExpenseBase | undefined {
+    if (calculationType !== 'percentual') {
+      return undefined;
+    }
+    if (base && this.VALID_VARIABLE_EXPENSE_BASES.has(base)) {
+      return base;
+    }
+    return 'faturamento_liquido';
+  }
+
+  /**
+   * Consulta despesas variáveis gerenciais (exclusivo para Administrador Geral).
+   * Retorna lista vazia para qualquer outro perfil.
+   * Isolamento empresarial estrito: quando `companyId` específico é informado (Matriz ou Filial),
+   * retorna exclusivamente registros daquela unidade; quando `'todas'` ou omitido, retorna todas
+   * as unidades válidas preservando o `companyId` individual de cada registro (para Consolidado).
+   */
+  public static getVariableExpenses(
+    companyId?: string,
+    actor?: User
+  ): ManagerialVariableExpense[] {
+    if (!this.isGeneralAdminAuthorized(actor)) {
+      return [];
+    }
+    const list = Array.isArray(this.getState().variableExpenses)
+      ? this.getState().variableExpenses!
+      : [];
+    const validRecords = list.filter(
+      (item) =>
+        item &&
+        typeof item.id === 'string' &&
+        typeof item.companyId === 'string' &&
+        item.companyId.trim().length > 0 &&
+        item.companyId.trim() !== 'todas'
+    );
+
+    const trimmedFilter = (companyId || '').trim();
+    if (!trimmedFilter || trimmedFilter === 'todas') {
+      return validRecords.map((item) => this.cloneVariableExpense(item));
+    }
+    return validRecords
+      .filter((item) => item.companyId === trimmedFilter)
+      .map((item) => this.cloneVariableExpense(item));
+  }
+
+  /**
+   * Cadastra uma nova despesa variável exclusivamente gerencial para o relatório de
+   * Rentabilidade Estimada por Pedido (exclusivo Administrador Geral).
+   * NÃO altera Despesas Fixas, Painel de Resultado, Dashboard, Contas a Pagar ou Caixa.
+   */
+  public static createVariableExpense(
+    input: {
+      companyId: string;
+      description: string;
+      category: VariableExpenseCategory;
+      scope: VariableExpenseScope;
+      productId?: string;
+      applicationRule?: VariableExpenseApplicationRule;
+      calculationType: VariableExpenseCalculationType;
+      base?: VariableExpenseBase;
+      rate: number;
+      startDate: string;
+      endDate?: string;
+      status?: 'ativo' | 'inativo';
+      notes?: string;
+    },
+    actor?: User
+  ): ManagerialVariableExpense {
+    const admin = this.assertGeneralAdminForManagerialModule(
+      'Cadastro de Despesas Variáveis Gerenciais',
+      actor
+    );
+    const state = this.getState();
+
+    // Obrigatoriedade estrita de companyId (sem fallback silencioso)
+    const companyId = this.validateVariableExpenseCompanyId(input.companyId, state.companies);
+
+    const description = (input.description || '').trim();
+    if (!description) {
+      throw new Error('Informe a descrição da despesa variável.');
+    }
+
+    const scope: VariableExpenseScope =
+      input.scope === 'produto' ? 'produto' : input.scope === 'geral' ? 'geral' : (() => {
+        throw new Error('Escopo inválido. Utilize "geral" ou "produto".');
+      })();
+
+    const category = this.normalizeVariableExpenseCategory(input.category);
+    const calculationType = this.normalizeVariableExpenseCalculationType(
+      input.calculationType,
+      scope
+    );
+    const base = this.normalizeVariableExpenseBase(calculationType, input.base);
+
+    const rate = Number(input.rate);
+    if (!Number.isFinite(rate) || rate <= 0) {
+      throw new Error('Informe uma taxa ou valor válido maior que zero para a despesa variável.');
+    }
+
+    const startDate = (input.startDate || '').trim();
+    if (!this.isValidDateIsoString(startDate)) {
+      throw new Error('Informe uma data de início de vigência válida (AAAA-MM-DD).');
+    }
+
+    const endDate = input.endDate && input.endDate.trim() ? input.endDate.trim() : undefined;
+    if (endDate && !this.isValidDateIsoString(endDate)) {
+      throw new Error('Informe uma data de término de vigência válida (AAAA-MM-DD).');
+    }
+    if (endDate && endDate < startDate) {
+      throw new Error('A data de término não pode ser anterior à data de início.');
+    }
+
+    let productId: string | undefined;
+    let productCode: string | undefined;
+    let productDescription: string | undefined;
+    let applicationRule: VariableExpenseApplicationRule = 'adicional';
+
+    if (scope === 'produto') {
+      const pid = (input.productId || '').trim();
+      if (!pid) {
+        throw new Error('Selecione um produto válido para despesas variáveis com escopo por produto.');
+      }
+      const product = (state.products || []).find((p) => p.id === pid);
+      if (!product) {
+        throw new Error('O produto selecionado para a despesa variável não foi encontrado no cadastro.');
+      }
+      productId = product.id;
+      productCode = product.code;
+      productDescription = product.description;
+      applicationRule =
+        input.applicationRule === 'substituir_geral_categoria'
+          ? 'substituir_geral_categoria'
+          : 'adicional';
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = `MVE-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const initialHistory: VariableExpenseValueHistoryEntry = {
+      id: `MVH-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      effectiveFrom: startDate,
+      rate,
+      calculationType,
+      ...(base ? { base } : {}),
+      changedAt: nowIso,
+      changedByUserId: admin.id,
+      changedByUserName: admin.name,
+      note: 'Cadastro inicial',
+    };
+
+    const record: ManagerialVariableExpense = {
+      id,
+      companyId,
+      description,
+      category,
+      scope,
+      ...(productId ? { productId } : {}),
+      ...(productCode ? { productCode } : {}),
+      ...(productDescription ? { productDescription } : {}),
+      applicationRule,
+      calculationType,
+      ...(base ? { base } : {}),
+      rate,
+      startDate,
+      ...(endDate ? { endDate } : {}),
+      status: input.status === 'inativo' ? 'inativo' : 'ativo',
+      ...(input.status === 'inativo' ? { inactiveFrom: startDate } : {}),
+      ...(input.notes && input.notes.trim() ? { notes: input.notes.trim() } : {}),
+      valueHistory: [initialHistory],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      createdByUserId: admin.id,
+      createdByUserName: admin.name,
+      updatedByUserId: admin.id,
+      updatedByUserName: admin.name,
+    };
+
+    if (!Array.isArray(state.variableExpenses)) {
+      state.variableExpenses = [];
+    }
+    state.variableExpenses.unshift(record);
+
+    this.addAuditLog(
+      'DESPESA_VARIAVEL_CRIADA',
+      'RELATORIOS_GERENCIAIS',
+      record.id,
+      `Despesa variável gerencial "${record.description}" (${record.scope}, ${record.calculationType}, taxa/valor ${record.rate}, início ${record.startDate}) criada para unidade ${record.companyId}.`
+    );
+    this.persist();
+    return this.cloneVariableExpense(record);
+  }
+
+  /**
+   * Atualiza uma despesa variável gerencial com isolamento empresarial estrito e dois modos
+   * explícitos para alteração de taxa/valor:
+   * - 'correct_original': corrige o lançamento original (`valueHistory[0]`) sem criar reajuste
+   *   artificial, preservando integralmente reajustes legítimos posteriores (`valueHistory[1..]`).
+   * - 'register_adjustment' (padrão quando há alteração de valor/tipo/base): cria nova vigência
+   *   a partir de `valueChangeEffectiveFrom`, fechando a vigência anterior e preservando o histórico.
+   */
+  public static updateVariableExpense(
+    id: string,
+    updates: {
+      description?: string;
+      category?: VariableExpenseCategory;
+      scope?: VariableExpenseScope;
+      productId?: string | null;
+      applicationRule?: VariableExpenseApplicationRule;
+      calculationType?: VariableExpenseCalculationType;
+      base?: VariableExpenseBase | null;
+      rate?: number;
+      startDate?: string;
+      endDate?: string | null;
+      companyId?: string;
+      /** Opcional: valida explicitamente que o registro pertence à unidade em contexto */
+      expectedCompanyId?: string;
+      status?: 'ativo' | 'inativo';
+      inactiveFrom?: string | null;
+      notes?: string;
+      valueChangeMode?: 'correct_original' | 'register_adjustment';
+      originalRate?: number;
+      originalCalculationType?: VariableExpenseCalculationType;
+      originalBase?: VariableExpenseBase | null;
+      valueChangeEffectiveFrom?: string;
+      valueChangeNote?: string;
+    },
+    actor?: User
+  ): ManagerialVariableExpense {
+    const admin = this.assertGeneralAdminForManagerialModule(
+      'Edição de Despesas Variáveis Gerenciais',
+      actor
+    );
+    const state = this.getState();
+    const list = Array.isArray(state.variableExpenses) ? state.variableExpenses : [];
+    const idx = list.findIndex((item) => item.id === id);
+    if (idx < 0) {
+      throw new Error('Despesa variável gerencial não encontrada.');
+    }
+
+    const existing = list[idx];
+
+    // Isolamento empresarial estrito: impede acesso ou migração entre Matriz e Filial
+    if (updates.expectedCompanyId !== undefined) {
+      const expected = updates.expectedCompanyId.trim();
+      if (!expected || expected !== existing.companyId) {
+        throw new Error(
+          'Isolamento empresarial: não é permitido alterar uma despesa variável pertencente a outra empresa/unidade.'
+        );
+      }
+    }
+    if (updates.companyId !== undefined) {
+      const requestedCompanyId = this.validateVariableExpenseCompanyId(
+        updates.companyId,
+        state.companies
+      );
+      if (requestedCompanyId !== existing.companyId) {
+        throw new Error(
+          'Isolamento empresarial: não é permitido transferir uma despesa variável entre Matriz e Filial.'
+        );
+      }
+    }
+
+    const rawNowMs = Date.now();
+    const prevUpdatedMs = existing.updatedAt ? Date.parse(existing.updatedAt) : NaN;
+    const monotonicNowMs =
+      Number.isFinite(prevUpdatedMs) && rawNowMs <= prevUpdatedMs ? prevUpdatedMs + 1 : rawNowMs;
+    const nowIso = new Date(monotonicNowMs).toISOString();
+    const todayIso = new Date(rawNowMs).toISOString().slice(0, 10);
+
+    const nextDescription =
+      updates.description !== undefined ? updates.description.trim() : existing.description;
+    if (!nextDescription) {
+      throw new Error('A descrição da despesa variável não pode ficar vazia.');
+    }
+
+    const nextCategory =
+      updates.category !== undefined
+        ? this.normalizeVariableExpenseCategory(updates.category)
+        : existing.category;
+
+    const nextScope: VariableExpenseScope =
+      updates.scope !== undefined
+        ? updates.scope === 'produto'
+          ? 'produto'
+          : updates.scope === 'geral'
+          ? 'geral'
+          : (() => {
+              throw new Error('Escopo inválido. Utilize "geral" ou "produto".');
+            })()
+        : existing.scope;
+
+    let nextProductId: string | undefined = existing.productId;
+    let nextProductCode: string | undefined = existing.productCode;
+    let nextProductDescription: string | undefined = existing.productDescription;
+    let nextApplicationRule: VariableExpenseApplicationRule =
+      updates.applicationRule !== undefined ? updates.applicationRule : existing.applicationRule;
+
+    if (nextScope === 'produto') {
+      const candidatePid =
+        updates.productId !== undefined
+          ? (updates.productId || '').trim()
+          : (existing.productId || '').trim();
+      if (!candidatePid) {
+        throw new Error(
+          'Selecione um produto válido para despesas variáveis com escopo por produto.'
+        );
+      }
+      const product = (state.products || []).find((p) => p.id === candidatePid);
+      if (!product) {
+        throw new Error('O produto selecionado para a despesa variável não foi encontrado.');
+      }
+      nextProductId = product.id;
+      nextProductCode = product.code;
+      nextProductDescription = product.description;
+      nextApplicationRule =
+        nextApplicationRule === 'substituir_geral_categoria'
+          ? 'substituir_geral_categoria'
+          : 'adicional';
+    } else {
+      nextProductId = undefined;
+      nextProductCode = undefined;
+      nextProductDescription = undefined;
+      nextApplicationRule = 'adicional';
+    }
+
+    const nextStartDate =
+      updates.startDate !== undefined ? updates.startDate.trim() : existing.startDate;
+    if (!this.isValidDateIsoString(nextStartDate)) {
+      throw new Error('Data de início de vigência inválida (AAAA-MM-DD).');
+    }
+
+    let nextEndDate: string | undefined = existing.endDate;
+    if (updates.endDate === null || updates.endDate === '') {
+      nextEndDate = undefined;
+    } else if (updates.endDate !== undefined) {
+      const trimmedEnd = updates.endDate.trim();
+      if (!this.isValidDateIsoString(trimmedEnd)) {
+        throw new Error('Data de término de vigência inválida (AAAA-MM-DD).');
+      }
+      nextEndDate = trimmedEnd;
+    }
+    if (nextEndDate && nextEndDate < nextStartDate) {
+      throw new Error('A data de término não pode ser anterior à data de início.');
+    }
+
+    const nextCalculationType = this.normalizeVariableExpenseCalculationType(
+      updates.calculationType !== undefined ? updates.calculationType : existing.calculationType,
+      nextScope
+    );
+    const nextBase = this.normalizeVariableExpenseBase(
+      nextCalculationType,
+      updates.base !== undefined ? updates.base || undefined : existing.base
+    );
+
+    const nextRate = updates.rate !== undefined ? Number(updates.rate) : existing.rate;
+    if (!Number.isFinite(nextRate) || nextRate <= 0) {
+      throw new Error('Informe uma taxa ou valor válido maior que zero.');
+    }
+
+    // Clona histórico ordenado por effectiveFrom crescente
+    const history: VariableExpenseValueHistoryEntry[] = (
+      Array.isArray(existing.valueHistory) && existing.valueHistory.length > 0
+        ? existing.valueHistory
+        : [
+            {
+              id: `MVH-INIT-${existing.id}`,
+              effectiveFrom: existing.startDate,
+              rate: existing.rate,
+              calculationType: existing.calculationType,
+              ...(existing.base ? { base: existing.base } : {}),
+              changedAt: existing.createdAt,
+              changedByUserId: existing.createdByUserId,
+              changedByUserName: existing.createdByUserName,
+              note: 'Cadastro inicial',
+            },
+          ]
+    )
+      .map((h) => ({ ...h }))
+      .sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+
+    if (
+      nextStartDate !== existing.startDate &&
+      history.length > 0 &&
+      ((history.length === 1 && history[0].effectiveFrom === existing.startDate) ||
+        nextStartDate < history[0].effectiveFrom)
+    ) {
+      history[0].effectiveFrom = nextStartDate;
+    }
+
+    let correctedOriginalValue = false;
+
+    if (updates.valueChangeMode === 'correct_original') {
+      // MODO A: Corrigir lançamento original (valueHistory[0]) sem criar reajuste artificial,
+      // preservando integralmente eventuais reajustes posteriores (valueHistory[1..]).
+      const targetOriginalRate =
+        updates.originalRate !== undefined ? Number(updates.originalRate) : nextRate;
+      if (!Number.isFinite(targetOriginalRate) || targetOriginalRate <= 0) {
+        throw new Error('Informe uma taxa ou valor original válido maior que zero.');
+      }
+      const targetOriginalCalcType = this.normalizeVariableExpenseCalculationType(
+        updates.originalCalculationType !== undefined
+          ? updates.originalCalculationType
+          : updates.calculationType !== undefined
+          ? nextCalculationType
+          : history[0].calculationType,
+        nextScope
+      );
+      const targetOriginalBase = this.normalizeVariableExpenseBase(
+        targetOriginalCalcType,
+        updates.originalBase !== undefined
+          ? updates.originalBase || undefined
+          : updates.base !== undefined
+          ? nextBase
+          : history[0].base
+      );
+
+      const originalEntry = history[0];
+      const originalChanged =
+        Math.abs(targetOriginalRate - originalEntry.rate) > 1e-9 ||
+        targetOriginalCalcType !== originalEntry.calculationType ||
+        (targetOriginalBase || undefined) !== (originalEntry.base || undefined);
+
+      if (originalChanged) {
+        const updatedOrigin: VariableExpenseValueHistoryEntry = {
+          ...originalEntry,
+          rate: targetOriginalRate,
+          calculationType: targetOriginalCalcType,
+          ...(targetOriginalBase ? { base: targetOriginalBase } : {}),
+          changedAt: nowIso,
+          changedByUserId: admin.id,
+          changedByUserName: admin.name,
+          note: originalEntry.note || 'Cadastro inicial',
+        };
+        if (!targetOriginalBase) delete updatedOrigin.base;
+        history[0] = updatedOrigin;
+        correctedOriginalValue = true;
+      }
+    } else {
+      // MODO B: Registro de reajuste — cria nova vigência preservando todo histórico anterior
+      const latestBefore = history[history.length - 1];
+      const valueOrConfigChanged =
+        Math.abs(nextRate - latestBefore.rate) > 1e-9 ||
+        nextCalculationType !== latestBefore.calculationType ||
+        (nextBase || undefined) !== (latestBefore.base || undefined);
+
+      if (valueOrConfigChanged) {
+        const effectiveFrom = (updates.valueChangeEffectiveFrom || todayIso).trim();
+        if (!this.isValidDateIsoString(effectiveFrom)) {
+          throw new Error('Data de vigência do reajuste inválida (AAAA-MM-DD).');
+        }
+        if (effectiveFrom < nextStartDate) {
+          throw new Error(
+            'A data de vigência do reajuste não pode ser anterior à data de início da despesa.'
+          );
+        }
+
+        const sameDateIdx = history.findIndex((h) => h.effectiveFrom === effectiveFrom);
+        if (sameDateIdx >= 0) {
+          const updatedSameDate: VariableExpenseValueHistoryEntry = {
+            ...history[sameDateIdx],
+            rate: nextRate,
+            calculationType: nextCalculationType,
+            ...(nextBase ? { base: nextBase } : {}),
+            changedAt: nowIso,
+            changedByUserId: admin.id,
+            changedByUserName: admin.name,
+            note:
+              updates.valueChangeNote?.trim() ||
+              history[sameDateIdx].note ||
+              'Atualização de taxa/valor',
+          };
+          if (!nextBase) delete updatedSameDate.base;
+          history[sameDateIdx] = updatedSameDate;
+        } else {
+          // Fecha a vigência imediatamente anterior em (effectiveFrom - 1 dia)
+          let prevIdx = -1;
+          for (let i = 0; i < history.length; i++) {
+            if (history[i].effectiveFrom < effectiveFrom) {
+              prevIdx = i;
+            }
+          }
+          if (prevIdx >= 0) {
+            const dayBefore = this.subtractOneCalendarDayIso(effectiveFrom);
+            if (!history[prevIdx].effectiveTo || history[prevIdx].effectiveTo! >= effectiveFrom) {
+              history[prevIdx] = {
+                ...history[prevIdx],
+                effectiveTo: dayBefore,
+              };
+            }
+          }
+
+          const nextEntryAfter = history.find((h) => h.effectiveFrom > effectiveFrom);
+          const newEntry: VariableExpenseValueHistoryEntry = {
+            id: `MVH-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            effectiveFrom,
+            ...(nextEntryAfter
+              ? { effectiveTo: this.subtractOneCalendarDayIso(nextEntryAfter.effectiveFrom) }
+              : {}),
+            rate: nextRate,
+            calculationType: nextCalculationType,
+            ...(nextBase ? { base: nextBase } : {}),
+            changedAt: nowIso,
+            changedByUserId: admin.id,
+            changedByUserName: admin.name,
+            note: updates.valueChangeNote?.trim() || 'Reajuste de taxa/valor',
+          };
+          history.push(newEntry);
+          history.sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+        }
+      }
+    }
+
+    const latestEntry = history[history.length - 1];
+    const nextStatus: 'ativo' | 'inativo' =
+      updates.status !== undefined ? updates.status : existing.status;
+
+    let nextInactiveFrom: string | undefined = existing.inactiveFrom;
+    if (nextStatus === 'ativo') {
+      nextInactiveFrom = undefined;
+    } else if (updates.inactiveFrom === null || updates.inactiveFrom === '') {
+      nextInactiveFrom = undefined;
+    } else if (updates.inactiveFrom !== undefined) {
+      if (!this.isValidDateIsoString(updates.inactiveFrom.trim())) {
+        throw new Error('Data de inativação inválida (AAAA-MM-DD).');
+      }
+      nextInactiveFrom = updates.inactiveFrom.trim();
+    } else if (existing.status === 'ativo' && nextStatus === 'inativo' && !nextInactiveFrom) {
+      nextInactiveFrom = todayIso;
+    }
+
+    const updated: ManagerialVariableExpense = {
+      ...existing,
+      description: nextDescription,
+      category: nextCategory,
+      scope: nextScope,
+      ...(nextProductId ? { productId: nextProductId } : {}),
+      ...(nextProductCode ? { productCode: nextProductCode } : {}),
+      ...(nextProductDescription ? { productDescription: nextProductDescription } : {}),
+      applicationRule: nextApplicationRule,
+      calculationType: latestEntry.calculationType,
+      ...(latestEntry.base ? { base: latestEntry.base } : {}),
+      rate: latestEntry.rate,
+      startDate: nextStartDate,
+      ...(nextEndDate ? { endDate: nextEndDate } : {}),
+      status: nextStatus,
+      ...(nextInactiveFrom ? { inactiveFrom: nextInactiveFrom } : {}),
+      ...(updates.notes !== undefined
+        ? updates.notes.trim()
+          ? { notes: updates.notes.trim() }
+          : {}
+        : existing.notes
+        ? { notes: existing.notes }
+        : {}),
+      valueHistory: history,
+      updatedAt: nowIso,
+      updatedByUserId: admin.id,
+      updatedByUserName: admin.name,
+    };
+
+    if (!nextProductId) {
+      delete updated.productId;
+      delete updated.productCode;
+      delete updated.productDescription;
+    }
+    if (!latestEntry.base) delete updated.base;
+    if (!nextEndDate) delete updated.endDate;
+    if (!nextInactiveFrom) delete updated.inactiveFrom;
+    if (updates.notes !== undefined && !updates.notes.trim()) delete updated.notes;
+
+    list[idx] = updated;
+    state.variableExpenses = list;
+
+    this.addAuditLog(
+      'DESPESA_VARIAVEL_ATUALIZADA',
+      'RELATORIOS_GERENCIAIS',
+      updated.id,
+      correctedOriginalValue
+        ? `Despesa variável gerencial "${updated.description}" teve o lançamento original corrigido para ${history[0].rate} (${history[0].calculationType}) sem criar reajuste.`
+        : `Despesa variável gerencial "${updated.description}" atualizada (${updated.calculationType}, taxa/valor ${updated.rate}, status: ${updated.status}).`
+    );
+    this.persist();
+    return this.cloneVariableExpense(updated);
+  }
+
+  /**
+   * Alterna o status de uma despesa variável gerencial entre ativo e inativo,
+   * preservando integralmente o histórico de vigências e períodos anteriores.
+   */
+  public static toggleVariableExpenseStatus(
+    id: string,
+    options?: string | { inactiveFrom?: string; expectedCompanyId?: string },
+    actor?: User
+  ): ManagerialVariableExpense {
+    this.assertGeneralAdminForManagerialModule(
+      'Alteração de Status de Despesas Variáveis Gerenciais',
+      actor
+    );
+    const list = Array.isArray(this.getState().variableExpenses)
+      ? this.getState().variableExpenses!
+      : [];
+    const existing = list.find((item) => item.id === id);
+    if (!existing) {
+      throw new Error('Despesa variável gerencial não encontrada.');
+    }
+
+    const opts = typeof options === 'string' ? { inactiveFrom: options } : options || {};
+    if (opts.expectedCompanyId !== undefined) {
+      const expected = opts.expectedCompanyId.trim();
+      if (!expected || expected !== existing.companyId) {
+        throw new Error(
+          'Isolamento empresarial: não é permitido alterar o status de uma despesa variável de outra empresa/unidade.'
+        );
+      }
+    }
+
+    if (existing.status === 'ativo') {
+      const effectiveInactiveDate =
+        opts.inactiveFrom && opts.inactiveFrom.trim()
+          ? opts.inactiveFrom.trim()
+          : new Date().toISOString().slice(0, 10);
+      return this.updateVariableExpense(
+        id,
+        {
+          status: 'inativo',
+          inactiveFrom: effectiveInactiveDate,
+          ...(opts.expectedCompanyId ? { expectedCompanyId: opts.expectedCompanyId } : {}),
+        },
+        actor
+      );
+    }
+
+    return this.updateVariableExpense(
+      id,
+      {
+        status: 'ativo',
+        inactiveFrom: null,
+        ...(opts.expectedCompanyId ? { expectedCompanyId: opts.expectedCompanyId } : {}),
+      },
+      actor
+    );
+  }
+
+  /**
+   * Exclui uma despesa variável gerencial do estado local preservando registro em auditoria.
+   * NÃO altera Despesas Fixas, Contas a Pagar, Caixa, Pedidos ou qualquer outro módulo.
+   */
+  public static deleteVariableExpense(
+    id: string,
+    actor?: User,
+    expectedCompanyId?: string
+  ): { deleted: boolean; deletedExpense: ManagerialVariableExpense } {
+    this.assertGeneralAdminForManagerialModule(
+      'Exclusão de Despesas Variáveis Gerenciais',
+      actor
+    );
+    const state = this.getState();
+    const list = Array.isArray(state.variableExpenses) ? state.variableExpenses : [];
+    const idx = list.findIndex((item) => item.id === id);
+    if (idx < 0) {
+      throw new Error('Despesa variável gerencial não encontrada.');
+    }
+
+    const existing = list[idx];
+    if (expectedCompanyId !== undefined) {
+      const expected = expectedCompanyId.trim();
+      if (!expected || expected !== existing.companyId) {
+        throw new Error(
+          'Isolamento empresarial: não é permitido excluir uma despesa variável pertencente a outra empresa/unidade.'
+        );
+      }
+    }
+
+    const snapshotDeleted = this.cloneVariableExpense(existing);
+    state.variableExpenses = list.filter((item) => item.id !== id);
+
+    this.addAuditLog(
+      'DESPESA_VARIAVEL_EXCLUIDA',
+      'RELATORIOS_GERENCIAIS',
+      snapshotDeleted.id,
+      `Despesa variável gerencial "${snapshotDeleted.description}" (${snapshotDeleted.scope}, ${snapshotDeleted.category}, taxa/valor ${snapshotDeleted.rate}, ${snapshotDeleted.valueHistory.length} vigência(s)) excluída da unidade ${snapshotDeleted.companyId}.`
+    );
+    this.persist();
+
+    return {
+      deleted: true,
+      deletedExpense: snapshotDeleted,
+    };
+  }
+
+  /**
+   * Estrutura local de reconciliação para a futura integração Firebase (Etapa 3).
+   * NÃO executa nenhuma comunicação remota nesta etapa: opera exclusivamente em memória/localStorage,
+   * exigindo perfil Administrador Geral, validando `companyId` obrigatório e preservando alterações
+   * locais mais recentes (`updatedAt`).
+   */
+  public static reconcileVariableExpensesFromRemote(
+    remoteItems: ManagerialVariableExpense[],
+    actor?: User
+  ): { merged: boolean; localUnsyncedChanges: boolean } {
+    if (!this.isGeneralAdminAuthorized(actor)) {
+      return { merged: false, localUnsyncedChanges: false };
+    }
+    if (!Array.isArray(remoteItems)) {
+      return { merged: false, localUnsyncedChanges: false };
+    }
+
+    const state = this.getState();
+    const localItems = Array.isArray(state.variableExpenses) ? state.variableExpenses : [];
+
+    const byId = new Map<string, ManagerialVariableExpense>();
+    let localUnsyncedChanges = false;
+
+    for (const rItem of remoteItems) {
+      if (
+        rItem &&
+        typeof rItem.id === 'string' &&
+        rItem.id.trim().length > 0 &&
+        typeof rItem.companyId === 'string' &&
+        rItem.companyId.trim().length > 0 &&
+        rItem.companyId.trim() !== 'todas'
+      ) {
+        byId.set(rItem.id, this.cloneVariableExpense(rItem));
+      }
+    }
+
+    for (const lItem of localItems) {
+      if (!lItem || typeof lItem.id !== 'string' || !lItem.companyId) continue;
+      const rItem = byId.get(lItem.id);
+      if (!rItem) {
+        byId.set(lItem.id, this.cloneVariableExpense(lItem));
+        localUnsyncedChanges = true;
+      } else if ((lItem.updatedAt || '') > (rItem.updatedAt || '')) {
+        byId.set(lItem.id, this.cloneVariableExpense(lItem));
+        localUnsyncedChanges = true;
+      }
+    }
+
+    const mergedList = Array.from(byId.values()).sort((a, b) =>
+      (b.createdAt || '').localeCompare(a.createdAt || '')
+    );
+
+    const changed = JSON.stringify(localItems) !== JSON.stringify(mergedList);
+    if (changed) {
+      state.variableExpenses = mergedList;
+      this.writeStateToLocalStorage();
+      this.notify();
+    }
+
     return { merged: changed, localUnsyncedChanges };
   }
 }

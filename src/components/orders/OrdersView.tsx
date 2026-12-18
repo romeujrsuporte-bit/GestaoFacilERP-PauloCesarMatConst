@@ -50,7 +50,7 @@ import {
   Ticket,
   Gift,
 } from 'lucide-react';
-import { Database } from '../../services/db';
+import { Database, STORAGE_ISOLATION_CONFIG } from '../../services/db';
 import { FirebaseSyncService } from '../../services/firebaseSync';
 import { Order, OrderType, OrderCommercialKind, OrderOrigin, OrderStatus, Product, Customer, OrderItem, DiscountAuthorizationRecord } from '../../types';
 import { StockEngine } from '../../services/stockEngine';
@@ -182,13 +182,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
   // Desconto global no pedido
   const [discountType, setDiscountType] = useState<'percent' | 'value'>(() => {
-    return (localStorage.getItem('omni_discount_type') as 'percent' | 'value') || 'percent';
+    return (localStorage.getItem(STORAGE_ISOLATION_CONFIG.discountTypeKey) as 'percent' | 'value') || 'percent';
   });
   const [discountInput, setDiscountInput] = useState<string>('');
 
   const handleDiscountTypeChange = (newType: 'percent' | 'value') => {
     setDiscountType(newType);
-    localStorage.setItem('omni_discount_type', newType);
+    localStorage.setItem(STORAGE_ISOLATION_CONFIG.discountTypeKey, newType);
   };
 
   // Forma de Pagamento e Parcelas

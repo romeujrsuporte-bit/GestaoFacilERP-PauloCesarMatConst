@@ -495,7 +495,7 @@ export function calculateEstimatedNetRevenueForOrders(params: {
 // MOTOR COMPLETO DE APURAÇÃO DO RESULTADO OPERACIONAL ESTIMADO (GERENCIAL)
 // =========================================================================
 
-function resolvePaymentMethodFeeRate(
+export function resolvePaymentMethodFeeRate(
   methodKey: string,
   paymentMethods: PaymentMethodRecord[]
 ): number {

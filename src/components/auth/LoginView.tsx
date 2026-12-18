@@ -18,6 +18,7 @@ import {
   requestFirebasePasswordReset,
   MASTER_ADMIN_EMAIL,
 } from '../../services/firebase';
+import { STORAGE_ISOLATION_CONFIG } from '../../services/db';
 
 interface LoginViewProps {
   onLoginSuccess: () => void;
@@ -37,7 +38,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
   // Carrega login lembrado se houver
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      const savedLogin = localStorage.getItem('gestaofacil_remembered_login');
+      const savedLogin = localStorage.getItem(STORAGE_ISOLATION_CONFIG.rememberedLoginKey);
       if (savedLogin) {
         setLoginInput(savedLogin);
       }
@@ -88,9 +89,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
     try {
       const user = await loginWithSystemCredentials(cleanLogin, cleanPassword, rememberMe);
       if (rememberMe && typeof window !== 'undefined') {
-        localStorage.setItem('gestaofacil_remembered_login', cleanLogin);
+        localStorage.setItem(STORAGE_ISOLATION_CONFIG.rememberedLoginKey, cleanLogin);
       } else if (typeof window !== 'undefined') {
-        localStorage.removeItem('gestaofacil_remembered_login');
+        localStorage.removeItem(STORAGE_ISOLATION_CONFIG.rememberedLoginKey);
       }
       toast.success(
         `Bem-vindo(a), ${user.name}! Perfil ativo: ${user.role.toUpperCase()}.`,

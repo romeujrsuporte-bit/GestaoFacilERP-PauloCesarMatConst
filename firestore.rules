@@ -496,5 +496,57 @@ service cloud.firestore {
         isAdmin();
       allow delete: if isSignedIn() && isValidCompanyId(companyId) && isAdmin();
     }
+
+    // =========================================================================
+    // 6. Despesas Variáveis Gerenciais (/managerial_variable_expenses/{companyId})
+    //    Acesso ESTRITAMENTE EXCLUSIVO ao Administrador Geral (leitura e escrita).
+    //    Documentos independentes por empresa (Matriz e Filial), sem resumo anônimo,
+    //    com validação rigorosa de companyId, estrutura, versão monotônica e isolamento.
+    // =========================================================================
+    function isValidManagerialVariableExpenseItem(item, companyId) {
+      return item is map &&
+        'id' in item && isValidId(item.id) &&
+        'companyId' in item &&
+        isValidCompanyId(item.companyId) &&
+        item.companyId == companyId &&
+        'description' in item && item.description is string && item.description.size() > 0 && item.description.size() <= 200 &&
+        'scope' in item && item.scope in ['geral', 'produto'] &&
+        'calculationType' in item && item.calculationType in ['percentual', 'valor_fixo_unidade', 'valor_fixo_pedido'] &&
+        (item.scope != 'produto' || item.calculationType != 'valor_fixo_pedido') &&
+        'rate' in item && item.rate is number && item.rate > 0 &&
+        'startDate' in item && item.startDate is string && item.startDate.size() == 10 &&
+        'status' in item && item.status in ['ativo', 'inativo'] &&
+        'valueHistory' in item && item.valueHistory is list && item.valueHistory.size() >= 1 && item.valueHistory.size() <= 200;
+    }
+
+    function isValidManagerialVariableExpensesDoc(data, companyId) {
+      return data.keys().hasAll(['companyId', 'updatedAt', 'updatedBy', 'items']) &&
+        data.keys().hasOnly(['companyId', 'updatedAt', 'updatedBy', 'version', 'items']) &&
+        isValidCompanyId(data.companyId) &&
+        data.companyId == companyId &&
+        data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64 &&
+        data.updatedBy is string && data.updatedBy.size() > 0 && data.updatedBy.size() <= 128 &&
+        data.updatedBy == request.auth.uid &&
+        (!('version' in data) || (data.version is number && data.version >= 0)) &&
+        data.items is list && data.items.size() <= 1000 &&
+        (data.items.size() == 0 || isValidManagerialVariableExpenseItem(data.items[0], companyId));
+    }
+
+    match /managerial_variable_expenses/{companyId} {
+      allow get: if isSignedIn() && isValidCompanyId(companyId) && isAdmin();
+      allow list: if isSignedIn() && isAdmin();
+      allow create: if isSignedIn() &&
+        isValidCompanyId(companyId) &&
+        isValidManagerialVariableExpensesDoc(incoming(), companyId) &&
+        isAdmin();
+      allow update: if isSignedIn() &&
+        isValidCompanyId(companyId) &&
+        isValidManagerialVariableExpensesDoc(incoming(), companyId) &&
+        incoming().companyId == existing().companyId &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt', 'updatedBy', 'version', 'items']) &&
+        (!('version' in existing()) || !('version' in incoming()) || incoming().version >= existing().version) &&
+        isAdmin();
+      allow delete: if isSignedIn() && isValidCompanyId(companyId) && isAdmin();
+    }
   }
 }

@@ -5,22 +5,30 @@ import {
   getDocFromServer,
   getDocsFromServer,
 } from 'firebase/firestore';
-import firebaseConfigJson from '../../firebase-applet-config.json';
 import {
+  APP_ENV,
+  AppEnvironmentMode,
   auth,
   db,
+  FIREBASE_DATABASE_ID,
   FIREBASE_PROJECT_ID,
   MASTER_ADMIN_EMAIL,
+  PRODUCTION_FIREBASE_DATABASE_ID,
+  PRODUCTION_FIREBASE_PROJECT_ID,
   getCachedFirestoreUserProfile,
 } from './firebase';
 import { Database, DatabaseState } from './db';
 import {
+  filterValidVariableExpensesForCompany,
   FirebaseSyncService,
   getWritableKeysForRole,
+  isValidManagerialVariableExpenseRecord,
+  isValidVariableExpenseCompanyId,
+  MANAGERIAL_VARIABLE_EXPENSES_COLLECTION,
   SyncErrorCode,
   SyncOperationItem,
 } from './firebaseSync';
-import { User, UserRole } from '../types';
+import { ManagerialVariableExpense, User, UserRole } from '../types';
 import { MonitoringClient } from './monitoringClient';
 
 export type BackupStepId =
@@ -91,7 +99,9 @@ export interface BackupInfoMetadata {
     cnpjCpf: string;
     tipo: string;
   };
+  ambienteOrigem: AppEnvironmentMode;
   projetoFirebase: {
+    ambiente: AppEnvironmentMode;
     projectId: string;
     firestoreDatabaseId: string;
   };
@@ -123,6 +133,12 @@ export interface GeneratedBackupResult {
   info: BackupInfoMetadata;
 }
 
+export interface BackupEnvironmentContext {
+  appEnv: AppEnvironmentMode;
+  projectId: string;
+  databaseId: string;
+}
+
 export interface BackupGenerationOptions {
   /** Timeout máximo em ms para compactação do ZIP (padrão: 25000ms) */
   compressionTimeoutMs?: number;
@@ -132,6 +148,8 @@ export interface BackupGenerationOptions {
   stateOverride?: DatabaseState;
   /** Permite injetar usuário explícito em testes automatizados */
   userOverride?: User;
+  /** Permite simular metadados de ambiente em testes automatizados sem conexão Firebase */
+  environmentOverride?: BackupEnvironmentContext;
 }
 
 const SYSTEM_NAME = 'Gestão Fácil ERP';
@@ -235,6 +253,7 @@ const KNOWN_STATE_KEYS = new Set<string>([
   ...Array.from(CONFIG_STATE_KEYS),
   'fixedExpenses',
   'fixedExpenseAccrualSummary',
+  'variableExpenses',
 ]);
 
 const FINANCEIRO_BASE_COLLECTIONS = new Set<keyof DatabaseState>([
@@ -828,6 +847,8 @@ async function assembleAndCompressBackupZip(params: {
   skipDownload: boolean;
   emitProgress: (step: BackupStepId, stepLabel: string, percent: number, detail?: string) => void;
   managerialFixedExpensesOverride?: any[];
+  managerialVariableExpensesOverride?: ManagerialVariableExpense[];
+  environmentOverride?: BackupEnvironmentContext;
 }): Promise<GeneratedBackupResult> {
   const {
     sourceMode,
@@ -847,6 +868,8 @@ async function assembleAndCompressBackupZip(params: {
     skipDownload,
     emitProgress,
     managerialFixedExpensesOverride,
+    managerialVariableExpensesOverride,
+    environmentOverride,
   } = params;
 
   const zip = new JSZip();
@@ -1011,6 +1034,54 @@ async function assembleAndCompressBackupZip(params: {
     restrictedCollections.push('despesas_fixas_gerenciais');
   }
 
+  // 3c. Despesas Variáveis Gerenciais (exportação estritamente exclusiva do Administrador Geral, preservando companyId e histórico)
+  if (scope.isFullAdmin) {
+    const variableById = new Map<string, ManagerialVariableExpense>();
+    const collectValidVariableList = (rawList: unknown) => {
+      if (!Array.isArray(rawList)) return;
+      for (const item of rawList) {
+        if (!isValidManagerialVariableExpenseRecord(item)) continue;
+        const prev = variableById.get(item.id);
+        if (!prev || (item.updatedAt || '') >= (prev.updatedAt || '')) {
+          variableById.set(item.id, sanitizeBackupValue(item));
+        }
+      }
+    };
+
+    if (managerialVariableExpensesOverride !== undefined) {
+      collectValidVariableList(managerialVariableExpensesOverride);
+    } else {
+      for (const erpDoc of erpSyncDocs) {
+        const arr = erpDoc.data?.state?.variableExpenses;
+        collectValidVariableList(arr);
+      }
+    }
+
+    const variableRecords = Array.from(variableById.values()).sort(
+      (a, b) =>
+        a.companyId.localeCompare(b.companyId) ||
+        (b.createdAt || '').localeCompare(a.createdAt || '') ||
+        a.id.localeCompare(b.id)
+    );
+
+    if (variableRecords.length > 0 || managerialVariableExpensesOverride !== undefined) {
+      rootFolder.file(
+        'despesas_variaveis_gerenciais.json',
+        JSON.stringify(variableRecords, null, 2)
+      );
+      exportedCollections.push({
+        colecao: 'despesas_variaveis_gerenciais',
+        arquivo: 'despesas_variaveis_gerenciais.json',
+        quantidadeRegistros: variableRecords.length,
+        incluidaPorPermissao: true,
+      });
+      countsMap['despesas_variaveis_gerenciais'] = variableRecords.length;
+      totalGeralRegistros += variableRecords.length;
+    }
+  } else {
+    restrictedCollections.push('despesas_variaveis_gerenciais');
+  }
+
   // 4. Compatibilidade futura: coleções adicionais não mapeadas dentro de state
   const extraCollectionsByDoc: Record<string, Record<string, any>> = {};
   let extraCount = 0;
@@ -1044,6 +1115,14 @@ async function assembleAndCompressBackupZip(params: {
 
   // 5. Gerar backup_info.json completo com rastreabilidade de origem, perfil e sincronização
   const now = new Date();
+  const effectiveEnv: AppEnvironmentMode = environmentOverride?.appEnv ?? APP_ENV;
+  const effectiveProjectId = String(
+    environmentOverride?.projectId ?? FIREBASE_PROJECT_ID ?? ''
+  ).trim();
+  const effectiveDatabaseId = String(
+    environmentOverride?.databaseId ?? FIREBASE_DATABASE_ID ?? '(default)'
+  ).trim();
+
   const backupInfo: BackupInfoMetadata = {
     dataHoraBackup: formatLocalDateTime(now),
     dataHoraBackupIso: now.toISOString(),
@@ -1051,6 +1130,7 @@ async function assembleAndCompressBackupZip(params: {
     versaoSistema: SYSTEM_VERSION,
     origemBackup: sourceMode,
     escopoBackup: scope.scopeMode,
+    ambienteOrigem: effectiveEnv,
     consultasFirestoreRealizadas: {
       leituras: firestoreReadsCount,
       gravacoes: 0,
@@ -1064,8 +1144,9 @@ async function assembleAndCompressBackupZip(params: {
       tipo: currentCompany.type || 'matriz',
     },
     projetoFirebase: {
-      projectId: FIREBASE_PROJECT_ID || firebaseConfigJson.projectId || '',
-      firestoreDatabaseId: firebaseConfigJson.firestoreDatabaseId || '(default)',
+      ambiente: effectiveEnv,
+      projectId: effectiveProjectId,
+      firestoreDatabaseId: effectiveDatabaseId || '(default)',
     },
     operadorResponsavel: {
       id: currentUser.id,
@@ -1288,6 +1369,7 @@ export async function createLocalDatabaseBackupZip(
       compressionTimeoutMs: options?.compressionTimeoutMs ?? DEFAULT_ZIP_COMPRESSION_TIMEOUT_MS,
       skipDownload: Boolean(options?.skipDownload),
       emitProgress,
+      environmentOverride: options?.environmentOverride,
     });
     MonitoringClient.reportBackupEvent({
       backupType: 'local',
@@ -1496,6 +1578,60 @@ export async function createRemoteDatabaseBackupZip(
     // Documento de despesas fixas gerenciais ainda não criado na nuvem
   }
 
+  // Leitura independente por empresa em /managerial_variable_expenses/{companyId} (somente Administrador Geral)
+  const remoteVariableExpenses: ManagerialVariableExpense[] = [];
+  const variableCompanyIdsSet = new Set<string>();
+  if (isValidVariableExpenseCompanyId(rootCompanyId)) {
+    variableCompanyIdsSet.add(rootCompanyId);
+  }
+  for (const erpDoc of erpSyncDocs) {
+    const regMap = erpDoc.data?.registeredCompanyIds;
+    if (regMap && typeof regMap === 'object') {
+      for (const [k, v] of Object.entries(regMap)) {
+        if (v === true && isValidVariableExpenseCompanyId(k)) {
+          variableCompanyIdsSet.add(k);
+        }
+      }
+    }
+    const companiesArr = erpDoc.data?.state?.companies;
+    if (Array.isArray(companiesArr)) {
+      for (const comp of companiesArr) {
+        if (comp && isValidVariableExpenseCompanyId(comp.id)) {
+          variableCompanyIdsSet.add(comp.id);
+        }
+      }
+    }
+  }
+  const variableCompanyIds = Array.from(variableCompanyIdsSet).sort();
+  let queriedVariableCollection = false;
+  for (const compId of variableCompanyIds) {
+    try {
+      const varDocSnap = await withTimeout(
+        getDocFromServer(doc(db, MANAGERIAL_VARIABLE_EXPENSES_COLLECTION, compId)),
+        DEFAULT_REMOTE_READ_TIMEOUT_MS,
+        `Tempo esgotado ao consultar despesas variáveis gerenciais (${compId}) no Firestore.`
+      );
+      readsCount += 1;
+      queriedVariableCollection = true;
+      if (varDocSnap.exists()) {
+        const vData = varDocSnap.data() as Record<string, any>;
+        const validCompItems = filterValidVariableExpensesForCompany(vData?.items, compId);
+        remoteVariableExpenses.push(...validCompItems);
+        firestoreDocsReadMeta.push({
+          colecao: MANAGERIAL_VARIABLE_EXPENSES_COLLECTION,
+          documentoId: varDocSnap.id,
+          updatedAt: typeof vData?.updatedAt === 'string' ? vData.updatedAt : undefined,
+          version: typeof vData?.version === 'number' ? vData.version : undefined,
+        });
+      }
+    } catch {
+      // Documento de despesas variáveis desta empresa ainda não criado na nuvem
+    }
+  }
+  if (queriedVariableCollection) {
+    remoteCollectionsQueried.push(MANAGERIAL_VARIABLE_EXPENSES_COLLECTION);
+  }
+
   const currentCompany = Database.getCurrentCompany();
   const scope = resolveBackupScopeForUser(currentUser, true);
   const syncMeta = FirebaseSyncService.getLocalBackupSyncMetadata(localState);
@@ -1555,6 +1691,8 @@ export async function createRemoteDatabaseBackupZip(
       skipDownload: Boolean(options?.skipDownload),
       emitProgress,
       managerialFixedExpensesOverride: remoteFixedExpenses,
+      managerialVariableExpensesOverride: remoteVariableExpenses,
+      environmentOverride: options?.environmentOverride,
     });
     if (readsCount > 0) {
       MonitoringClient.recordFirebaseOps({ reads: readsCount });
@@ -1592,4 +1730,374 @@ export async function createDatabaseBackupZip(
   options?: BackupGenerationOptions
 ): Promise<GeneratedBackupResult> {
   return createLocalDatabaseBackupZip(onProgress, options);
+}
+
+export interface VariableExpenseBackupRestoreResult {
+  fileFound: boolean;
+  legacyBackupWithoutVariableExpenses: boolean;
+  restoredItems: ManagerialVariableExpense[];
+  restoredByCompany: Record<string, number>;
+  skippedInvalidCount: number;
+  skippedMissingCompanyIdCount: number;
+  appliedToLocalDb: boolean;
+  warnings: string[];
+}
+
+/**
+ * Extrai, valida e (opcionalmente) restaura no estado local as Despesas Variáveis Gerenciais
+ * a partir de um arquivo ZIP de backup do Gestão Fácil ERP.
+ *
+ * Regras de segurança e integridade:
+ * - Estritamente exclusivo do Administrador Geral ativo (bloqueia demais perfis).
+ * - Valida `companyId` obrigatório (padrão `comp-*`), integridade de `valueHistory` e regras de cálculo.
+ * - Compatível com backups antigos que ainda não contêm `despesas_variaveis_gerenciais.json` (sem erro).
+ * - Deduplica registros por `id` preservando a versão mais recente (`updatedAt`).
+ * - Opera 100% localmente sem disparar gravações automáticas no Firebase.
+ */
+export interface BackupOriginValidationResult {
+  allowed: boolean;
+  backupEnv: AppEnvironmentMode | 'desconhecido';
+  backupProjectId: string;
+  backupDatabaseId: string;
+  currentEnv: AppEnvironmentMode;
+  currentProjectId: string;
+  currentDatabaseId: string;
+  reason?: string;
+}
+
+/**
+ * Valida a compatibilidade de origem do backup antes de qualquer restauração,
+ * impedindo restauração cruzada entre produção e homologação ou entre projetos Firebase distintos.
+ */
+export function validateBackupOriginForRestore(
+  backupInfo: Partial<BackupInfoMetadata> | null | undefined,
+  targetEnvironment?: Partial<BackupEnvironmentContext>
+): BackupOriginValidationResult {
+  const currentEnv: AppEnvironmentMode = targetEnvironment?.appEnv ?? APP_ENV;
+  const currentProjectId = String(
+    targetEnvironment?.projectId ?? FIREBASE_PROJECT_ID ?? ''
+  ).trim();
+  const currentDatabaseId = String(
+    targetEnvironment?.databaseId ?? FIREBASE_DATABASE_ID ?? '(default)'
+  ).trim();
+
+  const backupProjectId = String(backupInfo?.projetoFirebase?.projectId || '').trim();
+  const backupDatabaseId = String(backupInfo?.projetoFirebase?.firestoreDatabaseId || '').trim();
+  const rawDeclaredEnv = String(
+    backupInfo?.ambienteOrigem || backupInfo?.projetoFirebase?.ambiente || ''
+  )
+    .trim()
+    .toLowerCase();
+
+  const prodProjectLower = String(PRODUCTION_FIREBASE_PROJECT_ID || '').trim().toLowerCase();
+  const prodDbLower = String(PRODUCTION_FIREBASE_DATABASE_ID || '').trim().toLowerCase();
+
+  let backupEnv: AppEnvironmentMode | 'desconhecido' = 'desconhecido';
+  if (rawDeclaredEnv === 'homologacao' || rawDeclaredEnv === 'homologação' || rawDeclaredEnv === 'staging') {
+    backupEnv = 'homologacao';
+  } else if (rawDeclaredEnv === 'producao' || rawDeclaredEnv === 'produção' || rawDeclaredEnv === 'production') {
+    backupEnv = 'producao';
+  } else if (
+    (prodProjectLower && backupProjectId.toLowerCase() === prodProjectLower) ||
+    (prodDbLower && backupDatabaseId.toLowerCase() === prodDbLower)
+  ) {
+    backupEnv = 'producao';
+  }
+
+  // Sem backup_info.json: bloqueia em homologação (fail-closed) e mantém compatibilidade legada em produção
+  if (!backupInfo) {
+    if (currentEnv === 'homologacao') {
+      return {
+        allowed: false,
+        backupEnv: 'desconhecido',
+        backupProjectId: '',
+        backupDatabaseId: '',
+        currentEnv,
+        currentProjectId,
+        currentDatabaseId,
+        reason:
+          'Restauração bloqueada em homologação: o arquivo ZIP não possui backup_info.json identificando ambiente e projeto de origem.',
+      };
+    }
+    return {
+      allowed: true,
+      backupEnv: 'desconhecido',
+      backupProjectId: '',
+      backupDatabaseId: '',
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+    };
+  }
+
+  // 1) Bloqueio estrito entre ambientes diferentes (produção <-> homologação)
+  if (backupEnv !== 'desconhecido' && backupEnv !== currentEnv) {
+    return {
+      allowed: false,
+      backupEnv,
+      backupProjectId,
+      backupDatabaseId,
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+      reason: `Restauração bloqueada por segurança: não é permitido restaurar backup do ambiente "${backupEnv}" no ambiente "${currentEnv}".`,
+    };
+  }
+
+  // 2) Em homologação, bloquear categoricamente backups com identificadores de produção ou sem ambiente declarado
+  if (currentEnv === 'homologacao') {
+    if (
+      (prodProjectLower && backupProjectId.toLowerCase() === prodProjectLower) ||
+      (prodDbLower && backupDatabaseId.toLowerCase() === prodDbLower)
+    ) {
+      return {
+        allowed: false,
+        backupEnv: 'producao',
+        backupProjectId,
+        backupDatabaseId,
+        currentEnv,
+        currentProjectId,
+        currentDatabaseId,
+        reason: `Restauração bloqueada por segurança: backup pertence ao ambiente de produção (${PRODUCTION_FIREBASE_PROJECT_ID}).`,
+      };
+    }
+    if (backupEnv === 'desconhecido') {
+      return {
+        allowed: false,
+        backupEnv,
+        backupProjectId,
+        backupDatabaseId,
+        currentEnv,
+        currentProjectId,
+        currentDatabaseId,
+        reason:
+          'Restauração bloqueada em homologação: ambiente de origem não identificado no backup_info.json.',
+      };
+    }
+  }
+
+  // 3) Bloqueio entre projetos Firebase distintos
+  if (
+    backupProjectId &&
+    currentProjectId &&
+    backupProjectId.toLowerCase() !== currentProjectId.toLowerCase()
+  ) {
+    return {
+      allowed: false,
+      backupEnv,
+      backupProjectId,
+      backupDatabaseId,
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+      reason: `Restauração bloqueada por segurança: projeto Firebase do backup (${backupProjectId}) difere do projeto atual (${currentProjectId}).`,
+    };
+  }
+
+  // 4) Bloqueio entre bancos Firestore distintos quando ambos informados
+  if (
+    backupDatabaseId &&
+    currentDatabaseId &&
+    backupDatabaseId.toLowerCase() !== currentDatabaseId.toLowerCase()
+  ) {
+    return {
+      allowed: false,
+      backupEnv,
+      backupProjectId,
+      backupDatabaseId,
+      currentEnv,
+      currentProjectId,
+      currentDatabaseId,
+      reason: `Restauração bloqueada por segurança: banco Firestore do backup (${backupDatabaseId}) difere do banco atual (${currentDatabaseId}).`,
+    };
+  }
+
+  return {
+    allowed: true,
+    backupEnv,
+    backupProjectId,
+    backupDatabaseId,
+    currentEnv,
+    currentProjectId,
+    currentDatabaseId,
+  };
+}
+
+export async function restoreVariableExpensesFromBackupZip(
+  zipInput: Blob | ArrayBuffer | Uint8Array | Buffer,
+  options?: {
+    actor?: User;
+    allowedCompanyIds?: string[];
+    applyToLocalDb?: boolean;
+    targetEnvironment?: Partial<BackupEnvironmentContext>;
+  }
+): Promise<VariableExpenseBackupRestoreResult> {
+  const actor = options?.actor || Database.getCurrentUser();
+  const isAuthorizedAdmin =
+    Boolean(actor) &&
+    actor.status !== 'inativo' &&
+    (actor.role === 'admin' || Database.isMasterAdmin(actor));
+
+  if (!isAuthorizedAdmin) {
+    throw new Error(
+      'Acesso negado: apenas o Administrador Geral ativo pode restaurar despesas variáveis gerenciais.'
+    );
+  }
+
+  const zip = await JSZip.loadAsync(zipInput);
+
+  // Validação obrigatória da origem do backup (impede restauração cruzada entre produção e homologação)
+  let backupInfoEntry = zip.file(`${BACKUP_ROOT_FOLDER}/backup_info.json`);
+  if (!backupInfoEntry) {
+    const matchedInfoName = Object.keys(zip.files).find(
+      (name) =>
+        !zip.files[name].dir &&
+        (name === 'backup_info.json' || name.endsWith('/backup_info.json'))
+    );
+    if (matchedInfoName) {
+      backupInfoEntry = zip.file(matchedInfoName);
+    }
+  }
+
+  let parsedBackupInfo: Partial<BackupInfoMetadata> | null = null;
+  if (backupInfoEntry) {
+    const rawInfoText = await backupInfoEntry.async('string');
+    try {
+      parsedBackupInfo = JSON.parse(rawInfoText) as Partial<BackupInfoMetadata>;
+    } catch {
+      throw new Error(
+        'Arquivo backup_info.json no backup está corrompido (JSON inválido). Restauração bloqueada.'
+      );
+    }
+  }
+
+  const originValidation = validateBackupOriginForRestore(
+    parsedBackupInfo,
+    options?.targetEnvironment
+  );
+  if (!originValidation.allowed) {
+    throw new Error(
+      originValidation.reason ||
+        'Restauração bloqueada: backup incompatível com o ambiente atual.'
+    );
+  }
+
+  const preferredPath = `${BACKUP_ROOT_FOLDER}/despesas_variaveis_gerenciais.json`;
+  let entry = zip.file(preferredPath);
+  if (!entry) {
+    const matchedName = Object.keys(zip.files).find(
+      (name) =>
+        !zip.files[name].dir &&
+        (name === 'despesas_variaveis_gerenciais.json' ||
+          name.endsWith('/despesas_variaveis_gerenciais.json'))
+    );
+    if (matchedName) {
+      entry = zip.file(matchedName);
+    }
+  }
+
+  if (!entry) {
+    return {
+      fileFound: false,
+      legacyBackupWithoutVariableExpenses: true,
+      restoredItems: [],
+      restoredByCompany: {},
+      skippedInvalidCount: 0,
+      skippedMissingCompanyIdCount: 0,
+      appliedToLocalDb: false,
+      warnings: [
+        'Backup legado sem arquivo despesas_variaveis_gerenciais.json. Compatibilidade preservada sem alterações.',
+      ],
+    };
+  }
+
+  const rawText = await entry.async('string');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error(
+      'Arquivo despesas_variaveis_gerenciais.json no backup está corrompido (JSON inválido).'
+    );
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      'Estrutura inválida em despesas_variaveis_gerenciais.json: esperado um array de registros.'
+    );
+  }
+
+  const allowedSet =
+    Array.isArray(options?.allowedCompanyIds) && options.allowedCompanyIds.length > 0
+      ? new Set(options.allowedCompanyIds)
+      : null;
+
+  const warnings: string[] = [];
+  let skippedInvalidCount = 0;
+  let skippedMissingCompanyIdCount = 0;
+  const dedupById = new Map<string, ManagerialVariableExpense>();
+
+  for (const rawItem of parsed) {
+    if (!rawItem || typeof rawItem !== 'object') {
+      skippedInvalidCount += 1;
+      continue;
+    }
+    const rawCompanyId = (rawItem as Record<string, any>).companyId;
+    if (!isValidVariableExpenseCompanyId(rawCompanyId)) {
+      skippedMissingCompanyIdCount += 1;
+      continue;
+    }
+    if (allowedSet && !allowedSet.has(rawCompanyId)) {
+      skippedInvalidCount += 1;
+      continue;
+    }
+    if (!isValidManagerialVariableExpenseRecord(rawItem, rawCompanyId)) {
+      skippedInvalidCount += 1;
+      continue;
+    }
+    const prev = dedupById.get(rawItem.id);
+    if (!prev || (rawItem.updatedAt || '') >= (prev.updatedAt || '')) {
+      dedupById.set(rawItem.id, sanitizeBackupValue(rawItem));
+    }
+  }
+
+  if (skippedMissingCompanyIdCount > 0) {
+    warnings.push(
+      `${skippedMissingCompanyIdCount} registro(s) ignorado(s) por ausência ou formato inválido de companyId.`
+    );
+  }
+  if (skippedInvalidCount > 0) {
+    warnings.push(
+      `${skippedInvalidCount} registro(s) ignorado(s) por estrutura inválida ou empresa fora do escopo permitido.`
+    );
+  }
+
+  const restoredItems = Array.from(dedupById.values()).sort(
+    (a, b) =>
+      a.companyId.localeCompare(b.companyId) ||
+      (b.createdAt || '').localeCompare(a.createdAt || '') ||
+      a.id.localeCompare(b.id)
+  );
+
+  const restoredByCompany: Record<string, number> = {};
+  for (const item of restoredItems) {
+    restoredByCompany[item.companyId] = (restoredByCompany[item.companyId] || 0) + 1;
+  }
+
+  let appliedToLocalDb = false;
+  if (options?.applyToLocalDb && restoredItems.length > 0) {
+    const rec = Database.reconcileVariableExpensesFromRemote(restoredItems, actor);
+    appliedToLocalDb = rec.merged || restoredItems.length > 0;
+  }
+
+  return {
+    fileFound: true,
+    legacyBackupWithoutVariableExpenses: false,
+    restoredItems,
+    restoredByCompany,
+    skippedInvalidCount,
+    skippedMissingCompanyIdCount,
+    appliedToLocalDb,
+    warnings,
+  };
 }

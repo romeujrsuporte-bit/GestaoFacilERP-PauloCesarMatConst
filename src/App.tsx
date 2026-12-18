@@ -20,6 +20,7 @@ import { FinancialView } from './components/financial/FinancialView';
 import { ExcelToolsView } from './components/excel/ExcelToolsView';
 import { ReportsView } from './components/reports/ReportsView';
 import { ManagerialResultAnalysisView } from './components/reports/ManagerialResultAnalysisView';
+import { OrderProfitabilityView } from './components/reports/OrderProfitabilityView';
 import { ExpeditionView } from './components/expedition/ExpeditionView';
 import { SettingsView } from './components/settings/SettingsView';
 import { ProductLabelsView } from './components/settings/ProductLabelsView';
@@ -29,19 +30,25 @@ import { LeavePosWarningModal, LeaveWarningMode } from './components/common/Leav
 import { LogoutBackupModal } from './components/common/LogoutBackupModal';
 import { ToastContainer } from './components/common/ToastContainer';
 import { OfflineNoticeBanner } from './components/common/OfflineNoticeBanner';
+import { StagingEnvironmentBanner } from './components/common/StagingEnvironmentBanner';
 import { InitialCompanySetupModal } from './components/common/InitialCompanySetupModal';
 import { LoginView } from './components/auth/LoginView';
 import { OrderItem } from './types';
-import { Database } from './services/db';
+import { Database, STORAGE_ISOLATION_CONFIG } from './services/db';
 import { FirebaseSyncService } from './services/firebaseSync';
 import { MonitoringClient } from './services/monitoringClient';
 import { toast } from './services/toast';
 import {
+  IS_STAGING_ENV,
+  FIREBASE_PROJECT_ID,
+  getEnvironmentDocumentTitle,
   onFirebaseAuthStateChanged,
   logoutFirebase,
   isExclusiveMasterAdminSession,
 } from './services/firebase';
 import { useExclusiveMasterAdmin } from './hooks/useExclusiveMasterAdmin';
+
+export { getEnvironmentDocumentTitle, StagingEnvironmentBanner };
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
@@ -56,10 +63,10 @@ export default function App() {
   });
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [sidebarMinimized, setSidebarMinimized] = useState<boolean>(() => {
-    return localStorage.getItem('omni_sidebar_minimized') === 'true';
+    return localStorage.getItem(STORAGE_ISOLATION_CONFIG.sidebarMinimizedKey) === 'true';
   });
   const [hideDashboardKpis, setHideDashboardKpis] = useState<boolean>(() => {
-    return localStorage.getItem('omni_hide_dashboard_kpis') === 'true';
+    return localStorage.getItem(STORAGE_ISOLATION_CONFIG.hideDashboardKpisKey) === 'true';
   });
   const [, setDbVersion] = useState(0);
   const currentCompany = Database.getCurrentCompany();
@@ -259,6 +266,15 @@ export default function App() {
     if (targetModule === 'managerial_result_analysis' && !Database.isGeneralAdminAuthorized()) {
       toast.error(
         'Acesso restrito: Análise de Resultado e Despesas Fixas é exclusiva do Administrador Geral.',
+        'Acesso Negado'
+      );
+      return;
+    }
+
+    // Regra de segurança exclusiva: Rentabilidade Estimada por Pedido é exclusiva do Administrador Geral
+    if (targetModule === 'order_profitability' && !Database.isGeneralAdminAuthorized()) {
+      toast.error(
+        'Acesso restrito: Rentabilidade Estimada por Pedido é exclusiva do Administrador Geral.',
         'Acesso Negado'
       );
       return;
@@ -470,7 +486,7 @@ export default function App() {
   const handleToggleSidebarMinimize = () => {
     setSidebarMinimized((prev) => {
       const next = !prev;
-      localStorage.setItem('omni_sidebar_minimized', String(next));
+      localStorage.setItem(STORAGE_ISOLATION_CONFIG.sidebarMinimizedKey, String(next));
       return next;
     });
   };
@@ -478,10 +494,16 @@ export default function App() {
   const handleToggleDashboardKpis = () => {
     setHideDashboardKpis((prev) => {
       const next = !prev;
-      localStorage.setItem('omni_hide_dashboard_kpis', String(next));
+      localStorage.setItem(STORAGE_ISOLATION_CONFIG.hideDashboardKpisKey, String(next));
       return next;
     });
   };
+
+  useEffect(() => {
+    if (typeof document !== 'undefined' && IS_STAGING_ENV) {
+      document.title = getEnvironmentDocumentTitle(true);
+    }
+  }, []);
 
   useEffect(() => {
     // Carregar dados locais imediatos e escutar mudanças reativas
@@ -905,6 +927,26 @@ export default function App() {
         );
       }
 
+      if (currentModule === 'order_profitability' && !Database.isGeneralAdminAuthorized()) {
+        return (
+          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-50 min-h-[60vh]">
+            <div className="w-14 h-14 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mb-3 border border-slate-200">
+              <Lock size={26} />
+            </div>
+            <h2 className="text-base font-bold text-slate-800">Acesso Exclusivo do Administrador Geral</h2>
+            <p className="text-xs text-slate-500 max-w-md mt-1 mb-4">
+              O módulo Rentabilidade Estimada por Pedido está disponível exclusivamente para o perfil Administrador Geral.
+            </p>
+            <button
+              onClick={() => setCurrentModule(Database.getDefaultModuleForCurrentUser())}
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
+            >
+              Voltar ao Início
+            </button>
+          </div>
+        );
+      }
+
       const permModule =
         currentModule === 'orders_history_profit'
           ? 'orders_history'
@@ -1123,6 +1165,12 @@ export default function App() {
         ) : (
           <DashboardView onNavigate={navigateTo} />
         );
+      case 'order_profitability':
+        return Database.isGeneralAdminAuthorized() ? (
+          <OrderProfitabilityView />
+        ) : (
+          <DashboardView onNavigate={navigateTo} />
+        );
       case 'settings':
         return <SettingsView initialTab="empresas" />;
       case 'settings_menus':
@@ -1157,6 +1205,7 @@ export default function App() {
   if (!isAuthenticated) {
     return (
       <>
+        <StagingEnvironmentBanner />
         <LoginView onLoginSuccess={handleLoginSuccess} />
         <ToastContainer />
         <OfflineNoticeBanner />
@@ -1166,6 +1215,9 @@ export default function App() {
 
   return (
     <div className={`min-h-screen bg-slate-100 flex flex-col font-sans text-slate-900 ${currentModule === 'pos' ? 'h-screen overflow-hidden' : ''}`}>
+      {/* Identificação visual exclusiva do ambiente de homologação (oculta em produção) */}
+      <StagingEnvironmentBanner />
+
       {/* Barra de Navegação Superior */}
       <Header
         onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}

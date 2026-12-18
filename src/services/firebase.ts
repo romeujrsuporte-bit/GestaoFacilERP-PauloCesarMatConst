@@ -38,21 +38,193 @@ import { AuthorizerProfileInfo, canUserAuthorizeProductDiscount } from "./discou
 
 const env = (import.meta as any).env || {};
 
-// Configuração exclusiva do projeto Firebase: gestaofacilerp-paulocesarmc
-const firebaseConfig = {
-  apiKey: env.VITE_FIREBASE_API_KEY || firebaseConfigJson.apiKey,
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || firebaseConfigJson.authDomain,
-  projectId: env.VITE_FIREBASE_PROJECT_ID || firebaseConfigJson.projectId,
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfigJson.storageBucket,
-  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfigJson.messagingSenderId,
-  appId: env.VITE_FIREBASE_APP_ID || firebaseConfigJson.appId,
-};
+export type AppEnvironmentMode = 'producao' | 'homologacao';
+
+export const PRODUCTION_FIREBASE_PROJECT_ID = firebaseConfigJson.projectId;
+export const PRODUCTION_FIREBASE_DATABASE_ID = firebaseConfigJson.firestoreDatabaseId;
+export const PRODUCTION_FIREBASE_AUTH_DOMAIN = firebaseConfigJson.authDomain;
+export const PRODUCTION_FIREBASE_MESSAGING_SENDER_ID = firebaseConfigJson.messagingSenderId;
+export const STAGING_ENVIRONMENT_BANNER_TEXT = 'AMBIENTE DE HOMOLOGAÇÃO — DADOS DE TESTE';
+
+export function getEnvironmentDocumentTitle(isStaging: boolean): string {
+  return isStaging
+    ? '[HOMOLOGAÇÃO] Gestão Fácil ERP — Dados de Teste'
+    : 'Gestão Fácil ERP';
+}
+
+export interface ResolvedFrontendFirebaseRuntime {
+  appEnv: AppEnvironmentMode;
+  isStaging: boolean;
+  firebaseConfig: {
+    apiKey: string;
+    authDomain: string;
+    projectId: string;
+    storageBucket: string;
+    messagingSenderId: string;
+    appId: string;
+  };
+  projectId: string;
+  databaseId: string;
+}
+
+const REQUIRED_FIREBASE_ENV_KEYS = [
+  'VITE_FIREBASE_API_KEY',
+  'VITE_FIREBASE_AUTH_DOMAIN',
+  'VITE_FIREBASE_PROJECT_ID',
+  'VITE_FIREBASE_STORAGE_BUCKET',
+  'VITE_FIREBASE_MESSAGING_SENDER_ID',
+  'VITE_FIREBASE_APP_ID',
+  'VITE_FIREBASE_DATABASE_ID',
+] as const;
+
+export function normalizeAppEnvironmentMode(rawValue: unknown): AppEnvironmentMode {
+  const normalized = String(rawValue || '')
+    .trim()
+    .toLowerCase();
+  if (
+    normalized === 'homologacao' ||
+    normalized === 'homologação' ||
+    normalized === 'staging'
+  ) {
+    return 'homologacao';
+  }
+  return 'producao';
+}
+
+/**
+ * Resolve a configuração do Firebase de forma segura e determinística:
+ * - Em HOMOLOGAÇÃO (VITE_APP_ENV=homologacao): modo estritamente fail-closed — exige todas
+ *   as 7 variáveis VITE_FIREBASE_* preenchidas, proíbe fallback para o JSON de produção e
+ *   bloqueia qualquer campo identificador que aponte para a produção (incluindo messagingSenderId).
+ * - Em PRODUÇÃO (padrão quando VITE_APP_ENV não é 'homologacao'):
+ *   - Se NENHUMA variável VITE_FIREBASE_* estiver definida: preserva integralmente a
+ *     configuração original de `firebase-applet-config.json`.
+ *   - Se TODAS as 7 variáveis VITE_FIREBASE_* estiverem definidas: utiliza o conjunto completo
+ *     de forma coerente (sem mesclar com o JSON).
+ *   - Se apenas PARTE das variáveis estiver definida: bloqueia a inicialização para impedir
+ *     configuração híbrida entre variáveis de ambiente e o JSON de produção.
+ */
+export function resolveFrontendFirebaseRuntimeConfig(
+  envSource: Record<string, any> = env
+): ResolvedFrontendFirebaseRuntime {
+  const safeEnv = envSource || {};
+  const appEnv = normalizeAppEnvironmentMode(safeEnv.VITE_APP_ENV);
+
+  const presentKeys = REQUIRED_FIREBASE_ENV_KEYS.filter(
+    (key) => Boolean(String(safeEnv[key] || '').trim())
+  );
+  const missingKeys = REQUIRED_FIREBASE_ENV_KEYS.filter(
+    (key) => !String(safeEnv[key] || '').trim()
+  );
+
+  if (appEnv === 'homologacao') {
+    if (missingKeys.length > 0) {
+      throw new Error(
+        `[Gestão Fácil ERP • Homologação] Inicialização bloqueada: variáveis obrigatórias ausentes (${missingKeys.join(', ')}). O ambiente de homologação não permite fallback para firebase-applet-config.json.`
+      );
+    }
+
+    const stagingConfig = {
+      apiKey: String(safeEnv.VITE_FIREBASE_API_KEY).trim(),
+      authDomain: String(safeEnv.VITE_FIREBASE_AUTH_DOMAIN).trim(),
+      projectId: String(safeEnv.VITE_FIREBASE_PROJECT_ID).trim(),
+      storageBucket: String(safeEnv.VITE_FIREBASE_STORAGE_BUCKET).trim(),
+      messagingSenderId: String(safeEnv.VITE_FIREBASE_MESSAGING_SENDER_ID).trim(),
+      appId: String(safeEnv.VITE_FIREBASE_APP_ID).trim(),
+    };
+    const stagingDatabaseId = String(safeEnv.VITE_FIREBASE_DATABASE_ID).trim();
+
+    const prodProjectLower = String(PRODUCTION_FIREBASE_PROJECT_ID || '').trim().toLowerCase();
+    const prodDbLower = String(PRODUCTION_FIREBASE_DATABASE_ID || '').trim().toLowerCase();
+    const prodAuthDomainLower = String(PRODUCTION_FIREBASE_AUTH_DOMAIN || '').trim().toLowerCase();
+    const prodStorageLower = String(firebaseConfigJson.storageBucket || '').trim().toLowerCase();
+    const prodSenderId = String(PRODUCTION_FIREBASE_MESSAGING_SENDER_ID || '').trim();
+    const prodAppId = String(firebaseConfigJson.appId || '').trim();
+    const prodApiKey = String(firebaseConfigJson.apiKey || '').trim();
+
+    const pointsToProduction =
+      (prodProjectLower && stagingConfig.projectId.toLowerCase() === prodProjectLower) ||
+      (prodProjectLower && stagingConfig.authDomain.toLowerCase().includes(prodProjectLower)) ||
+      (prodAuthDomainLower && stagingConfig.authDomain.toLowerCase() === prodAuthDomainLower) ||
+      (prodProjectLower && stagingConfig.storageBucket.toLowerCase().includes(prodProjectLower)) ||
+      (prodStorageLower && stagingConfig.storageBucket.toLowerCase() === prodStorageLower) ||
+      (prodDbLower && stagingDatabaseId.toLowerCase() === prodDbLower) ||
+      (Boolean(prodSenderId) && stagingConfig.messagingSenderId === prodSenderId) ||
+      (Boolean(prodAppId) && stagingConfig.appId === prodAppId) ||
+      (Boolean(prodApiKey) && stagingConfig.apiKey === prodApiKey);
+
+    if (pointsToProduction) {
+      throw new Error(
+        `[Gestão Fácil ERP • Homologação] Inicialização bloqueada por segurança: a configuração aponta para identificadores do projeto/banco Firebase de PRODUÇÃO (${PRODUCTION_FIREBASE_PROJECT_ID}). Configure um projeto Firebase completamente independente para homologação.`
+      );
+    }
+
+    return {
+      appEnv: 'homologacao',
+      isStaging: true,
+      firebaseConfig: stagingConfig,
+      projectId: stagingConfig.projectId,
+      databaseId: stagingDatabaseId,
+    };
+  }
+
+  // Produção: bloqueia configuração parcial/híbrida (exige todas as 7 variáveis ou nenhuma)
+  if (presentKeys.length > 0 && missingKeys.length > 0) {
+    throw new Error(
+      `[Gestão Fácil ERP • Produção] Inicialização bloqueada: configuração Firebase parcial/híbrida detectada (definidas: ${presentKeys.join(', ')}; ausentes: ${missingKeys.join(', ')}). Informe todas as 7 variáveis VITE_FIREBASE_* ou deixe todas vazias para utilizar firebase-applet-config.json.`
+    );
+  }
+
+  if (presentKeys.length === REQUIRED_FIREBASE_ENV_KEYS.length) {
+    const explicitProdConfig = {
+      apiKey: String(safeEnv.VITE_FIREBASE_API_KEY).trim(),
+      authDomain: String(safeEnv.VITE_FIREBASE_AUTH_DOMAIN).trim(),
+      projectId: String(safeEnv.VITE_FIREBASE_PROJECT_ID).trim(),
+      storageBucket: String(safeEnv.VITE_FIREBASE_STORAGE_BUCKET).trim(),
+      messagingSenderId: String(safeEnv.VITE_FIREBASE_MESSAGING_SENDER_ID).trim(),
+      appId: String(safeEnv.VITE_FIREBASE_APP_ID).trim(),
+    };
+    const explicitProdDatabaseId = String(safeEnv.VITE_FIREBASE_DATABASE_ID).trim();
+
+    return {
+      appEnv: 'producao',
+      isStaging: false,
+      firebaseConfig: explicitProdConfig,
+      projectId: explicitProdConfig.projectId,
+      databaseId: explicitProdDatabaseId,
+    };
+  }
+
+  // Produção padrão (sem variáveis VITE_FIREBASE_*): preserva integralmente firebase-applet-config.json
+  const firebaseConfigProd = {
+    apiKey: firebaseConfigJson.apiKey,
+    authDomain: firebaseConfigJson.authDomain,
+    projectId: firebaseConfigJson.projectId,
+    storageBucket: firebaseConfigJson.storageBucket,
+    messagingSenderId: firebaseConfigJson.messagingSenderId,
+    appId: firebaseConfigJson.appId,
+  };
+  const prodDatabaseId = firebaseConfigJson.firestoreDatabaseId || '(default)';
+
+  return {
+    appEnv: 'producao',
+    isStaging: false,
+    firebaseConfig: firebaseConfigProd,
+    projectId: firebaseConfigProd.projectId,
+    databaseId: prodDatabaseId,
+  };
+}
+
+const resolvedFirebaseRuntime = resolveFrontendFirebaseRuntimeConfig(env);
+const firebaseConfig = resolvedFirebaseRuntime.firebaseConfig;
+const configuredDatabaseId = resolvedFirebaseRuntime.databaseId;
+
+export const APP_ENV: AppEnvironmentMode = resolvedFirebaseRuntime.appEnv;
+export const IS_STAGING_ENV: boolean = resolvedFirebaseRuntime.isStaging;
 
 // Initialize Firebase
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-
-const configuredDatabaseId = env.VITE_FIREBASE_DATABASE_ID || firebaseConfigJson.firestoreDatabaseId;
 
 function createResilientFirestore(targetApp: FirebaseApp) {
   const settings = { experimentalAutoDetectLongPolling: true };
@@ -71,8 +243,8 @@ export const db = createResilientFirestore(app);
 
 // E-mail exclusivo do Administrador Master com acesso geral a todos os recursos
 export const MASTER_ADMIN_EMAIL = "romeujr.suporte@gmail.com";
-export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
-export const FIREBASE_DATABASE_ID = configuredDatabaseId || "(default)";
+export const FIREBASE_PROJECT_ID = resolvedFirebaseRuntime.projectId;
+export const FIREBASE_DATABASE_ID = resolvedFirebaseRuntime.databaseId || "(default)";
 export const FIRESTORE_QUOTA_UPGRADE_URL = `https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/firestore/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/data?openUpgradeDialog=true`;
 
 /**

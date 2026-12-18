@@ -1,6 +1,9 @@
 import nodemailer from 'nodemailer';
-import { PLATFORM_OWNER_EMAIL } from './monitoringAuth.ts';
+import { isServerStagingEnvironment, PLATFORM_OWNER_EMAIL } from './monitoringAuth.ts';
 import type { EmailDispatchLog, MonitoringSeverity, MonitoringStore } from './monitoringStore.ts';
+
+export const STAGING_EMAIL_DISABLED_MESSAGE =
+  'Envio de e-mails desabilitado no ambiente de homologação.';
 
 export interface AlertEmailPayload {
   installationId: string;
@@ -74,13 +77,32 @@ export function getMonitoringCooldownConfig(): {
   };
 }
 
-export function getEmailProviderConfigStatus(): EmailProviderConfigStatus {
+export function getEmailProviderConfigStatus(
+  envSource: NodeJS.ProcessEnv = process.env,
+  options?: { forceStagingDisabled?: boolean }
+): EmailProviderConfigStatus {
   const cooldowns = getMonitoringCooldownConfig();
-  const resendApiKey = (process.env.MONITORING_RESEND_API_KEY || '').trim();
-  const smtpHost = (process.env.MONITORING_SMTP_HOST || '').trim();
-  const smtpUser = (process.env.MONITORING_SMTP_USER || '').trim();
-  const smtpPass = (process.env.MONITORING_SMTP_PASS || '').trim();
-  const fromAddress = (process.env.MONITORING_EMAIL_FROM || '').trim();
+  const isStagingDisabled =
+    Boolean(options?.forceStagingDisabled) || isServerStagingEnvironment(envSource);
+
+  if (isStagingDisabled) {
+    return {
+      configured: false,
+      provider: 'none',
+      recipient: PLATFORM_OWNER_EMAIL,
+      fromAddress: null,
+      cooldownMinutesDefault: cooldowns.operationalCooldownMinutes,
+      docAlertCooldownMinutes: cooldowns.documentThresholdCooldownMinutes,
+      missingEnvVars: [],
+      setupHint: STAGING_EMAIL_DISABLED_MESSAGE,
+    };
+  }
+
+  const resendApiKey = (envSource.MONITORING_RESEND_API_KEY || '').trim();
+  const smtpHost = (envSource.MONITORING_SMTP_HOST || '').trim();
+  const smtpUser = (envSource.MONITORING_SMTP_USER || '').trim();
+  const smtpPass = (envSource.MONITORING_SMTP_PASS || '').trim();
+  const fromAddress = (envSource.MONITORING_EMAIL_FROM || '').trim();
 
   if (resendApiKey) {
     return {
@@ -228,7 +250,14 @@ async function sendViaConfiguredProvider(args: {
   subject: string;
   text: string;
   html: string;
+  allowSend?: boolean;
+  envSource?: NodeJS.ProcessEnv;
 }): Promise<{ provider: 'smtp' | 'resend'; messageId?: string }> {
+  // Bloqueio incondicional em homologação (antes de qualquer transporte real ou mock)
+  if (args.allowSend === false || isServerStagingEnvironment(args.envSource || process.env)) {
+    throw new Error(`EMAIL_DISABLED_IN_STAGING: ${STAGING_EMAIL_DISABLED_MESSAGE}`);
+  }
+
   // Segurança absoluta: o destinatário é sempre fixado no Administrador Geral
   if (args.to.trim().toLowerCase() !== PLATFORM_OWNER_EMAIL) {
     throw new Error('Destinatário não autorizado para notificações administrativas.');
@@ -309,6 +338,23 @@ export async function dispatchAdminAlertEmail(
   payload: AlertEmailPayload
 ): Promise<EmailDispatchLog> {
   const { subject, text, html } = buildAlertEmailContent(payload);
+
+  // Bloqueio total de disparo de e-mails no ambiente de homologação (inclui bypassDedup: true e testes manuais)
+  if (!store.isAutoEmailAllowed() || isServerStagingEnvironment()) {
+    return store.recordEmailLog({
+      recipient: PLATFORM_OWNER_EMAIL,
+      installationId: payload.installationId,
+      companyId: payload.companyId,
+      companyName: payload.companyName,
+      eventType: payload.eventType,
+      severity: payload.severity,
+      subject,
+      dedupKey: payload.dedupKey,
+      status: 'provider_not_configured',
+      provider: 'none',
+      errorDetail: STAGING_EMAIL_DISABLED_MESSAGE,
+    });
+  }
 
   if (!payload.bypassDedup) {
     const dedupCheck = store.shouldSendDedupedAlert({

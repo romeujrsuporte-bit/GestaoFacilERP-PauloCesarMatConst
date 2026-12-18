@@ -17,7 +17,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { Order, OrderItem, Product, Customer, DiscountAuthorizationRecord } from '../../types';
-import { Database } from '../../services/db';
+import { Database, STORAGE_ISOLATION_CONFIG } from '../../services/db';
 import { StockEngine } from '../../services/stockEngine';
 import { formatCurrency } from '../../services/pricingEngine';
 import { toast } from '../../services/toast';
@@ -116,7 +116,7 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({
 
   // Desconto com suporte a % e R$
   const [discountType, setDiscountType] = useState<'percent' | 'value'>(() => {
-    return (localStorage.getItem('omni_discount_type') as 'percent' | 'value') || 'percent';
+    return (localStorage.getItem(STORAGE_ISOLATION_CONFIG.discountTypeKey) as 'percent' | 'value') || 'percent';
   });
   const [discountInput, setDiscountInput] = useState<string>('');
 
@@ -430,7 +430,7 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({
 
   const handleDiscountTypeChange = (newType: 'percent' | 'value') => {
     setDiscountType(newType);
-    localStorage.setItem('omni_discount_type', newType);
+    localStorage.setItem(STORAGE_ISOLATION_CONFIG.discountTypeKey, newType);
   };
 
   const isBonus = isBonusOrder(order);
@@ -708,7 +708,7 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({
               : 0;
           const safeGlobal = Math.max(0, Math.min(globalDiscountToCheck, maxGlobalAllowed));
           setDiscountType('value');
-          localStorage.setItem('omni_discount_type', 'value');
+          localStorage.setItem(STORAGE_ISOLATION_CONFIG.discountTypeKey, 'value');
           setDiscountInput(safeGlobal > 0 ? safeGlobal.toFixed(2).replace('.', ',') : '');
         }
 

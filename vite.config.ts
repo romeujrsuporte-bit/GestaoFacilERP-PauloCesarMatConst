@@ -1,10 +1,60 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export function buildPwaManifestForEnvironment(rawAppEnv?: string) {
+  const normalized = String(rawAppEnv || '')
+    .trim()
+    .toLowerCase();
+  const isStaging =
+    normalized === 'homologacao' ||
+    normalized === 'homologação' ||
+    normalized === 'staging';
+
+  return {
+    id: '/',
+    name: isStaging ? 'Gestão Fácil ERP — Homologação' : 'Gestão Fácil ERP',
+    short_name: isStaging ? 'Gestão Fácil HML' : 'Gestão Fácil',
+    description: isStaging
+      ? 'Ambiente de homologação — Dados de teste do Gestão Fácil ERP.'
+      : 'Sistema de gestão empresarial.',
+    theme_color: isStaging ? '#b45309' : '#059669',
+    background_color: '#0f172a',
+    display: 'standalone' as const,
+    display_override: ['standalone', 'minimal-ui'] as ('standalone' | 'minimal-ui')[],
+    orientation: 'any' as const,
+    lang: 'pt-BR',
+    start_url: '/',
+    scope: '/',
+    icons: [
+      {
+        src: '/pwa-192x192.png',
+        sizes: '192x192',
+        type: 'image/png',
+        purpose: 'any',
+      },
+      {
+        src: '/pwa-512x512.png',
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'any',
+      },
+      {
+        src: '/pwa-maskable-512x512.png',
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'maskable',
+      },
+    ],
+  };
+}
+
+export default defineConfig(({ mode }) => {
+  const loadedViteEnv = loadEnv(mode, process.cwd(), 'VITE_');
+  const activeViteAppEnv = process.env.VITE_APP_ENV || loadedViteEnv.VITE_APP_ENV || '';
+
   return {
     plugins: [
       react(),
@@ -18,40 +68,7 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
         ],
-        manifest: {
-          id: '/',
-          name: 'Gestão Fácil ERP',
-          short_name: 'Gestão Fácil',
-          description: 'Sistema de gestão empresarial.',
-          theme_color: '#059669',
-          background_color: '#0f172a',
-          display: 'standalone',
-          display_override: ['standalone', 'minimal-ui'],
-          orientation: 'any',
-          lang: 'pt-BR',
-          start_url: '/',
-          scope: '/',
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
+        manifest: buildPwaManifestForEnvironment(activeViteAppEnv),
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/assets/aistudio/**'],

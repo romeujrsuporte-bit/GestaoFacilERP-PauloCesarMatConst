@@ -1603,15 +1603,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'empres
 
   const executeRestoreBackup = async () => {
     try {
-      const success = Database.importDatabaseJSON(jsonBackupText);
-      if (success) {
+      const result = Database.importDatabaseJSONWithResult(jsonBackupText);
+      if (result.ok) {
         await FirebaseSyncService.syncToFirebase(Database.getState(), true);
         toast.success('Backup restaurado com sucesso!', 'Restauração Concluída');
         setIsRestoreJsonModalOpen(false);
         setJsonBackupText('');
         setDbState({ ...Database.getState() });
       } else {
-        toast.error('Falha ao restaurar: O formato do JSON informado é inválido.', 'Formato Inválido');
+        toast.error(
+          result.error || 'Falha ao restaurar: O formato do JSON informado é inválido.',
+          'Restauração Bloqueada'
+        );
       }
     } catch (e) {
       toast.error('Erro ao processar restauração de backup.');

@@ -115,6 +115,7 @@ export const LeavePosWarningModal: React.FC<LeavePosWarningModalProps> = ({
       case 'reports_production':
       case 'reports_dre_gerencial':
       case 'managerial_result_analysis':
+      case 'order_profitability':
         return 'Relatórios Gerenciais';
       case 'settings':
       case 'settings_menus':

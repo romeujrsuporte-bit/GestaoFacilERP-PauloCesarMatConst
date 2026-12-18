@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { FIREBASE_RUNTIME_CONFIG, PLATFORM_OWNER_EMAIL } from './monitoringAuth.ts';
+import {
+  FIREBASE_RUNTIME_CONFIG,
+  PLATFORM_OWNER_EMAIL,
+  resolveServerAppEnvironment,
+  type ServerAppEnvironmentMode,
+} from './monitoringAuth.ts';
 
 export type MonitoringSeverity = 'informativo' | 'atencao' | 'critico';
 export type DocumentThresholdLevel = 'normal' | 'informativo' | 'atencao' | 'critico';
@@ -271,16 +276,81 @@ function createEmptyStore(): MonitoringStoreData {
   };
 }
 
+export interface MonitoringStoreOptions {
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+}
+
+/**
+ * Resolve o caminho do arquivo local de persistência da Central de Monitoramento:
+ * - Permite configuração dedicada via variáveis server-side (`MONITORING_STORE_PATH` ou `MONITORING_DATA_DIR`).
+ * - Em PRODUÇÃO: mantém `.monitoring_data/monitoring-store.json` por padrão.
+ * - Em HOMOLOGAÇÃO: utiliza `.monitoring_data/monitoring-store.homologacao.json` por padrão
+ *   e bloqueia apontamento para o arquivo padrão de produção.
+ */
+export function resolveMonitoringStorePath(options?: {
+  customFilePath?: string;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+}): string {
+  const cwd = options?.cwd || process.cwd();
+  const safeEnv = options?.env || process.env;
+  const appEnv = resolveServerAppEnvironment(safeEnv);
+  const defaultDir = path.resolve(cwd, '.monitoring_data');
+  const defaultProductionFile = path.join(defaultDir, 'monitoring-store.json');
+  const defaultStagingFile = path.join(defaultDir, 'monitoring-store.homologacao.json');
+
+  const envStorePath = String(safeEnv.MONITORING_STORE_PATH || '').trim();
+  const envDataDir = String(safeEnv.MONITORING_DATA_DIR || '').trim();
+
+  let resolvedPath: string;
+  if (options?.customFilePath && options.customFilePath.trim()) {
+    resolvedPath = path.resolve(cwd, options.customFilePath.trim());
+  } else if (envStorePath) {
+    resolvedPath = path.resolve(cwd, envStorePath);
+  } else if (envDataDir) {
+    const fileName =
+      appEnv === 'homologacao' ? 'monitoring-store.homologacao.json' : 'monitoring-store.json';
+    resolvedPath = path.join(path.resolve(cwd, envDataDir), fileName);
+  } else {
+    resolvedPath = appEnv === 'homologacao' ? defaultStagingFile : defaultProductionFile;
+  }
+
+  if (appEnv === 'homologacao' && path.resolve(resolvedPath) === path.resolve(defaultProductionFile)) {
+    throw new Error(
+      '[Monitoramento • Homologação] Bloqueado: não é permitido gravar monitoramento de homologação no arquivo de produção (.monitoring_data/monitoring-store.json).'
+    );
+  }
+
+  return resolvedPath;
+}
+
 export class MonitoringStore {
   private readonly filePath: string;
+  private readonly appEnv: ServerAppEnvironmentMode;
   private data: MonitoringStoreData;
 
-  constructor(customFilePath?: string) {
-    const defaultDir = path.resolve(process.cwd(), '.monitoring_data');
-    this.filePath = customFilePath
-      ? path.resolve(customFilePath)
-      : path.join(defaultDir, 'monitoring-store.json');
+  constructor(customFilePath?: string, options?: MonitoringStoreOptions) {
+    const safeEnv = options?.env || process.env;
+    this.appEnv = resolveServerAppEnvironment(safeEnv);
+    this.filePath = resolveMonitoringStorePath({
+      customFilePath,
+      env: safeEnv,
+      cwd: options?.cwd,
+    });
     this.data = this.loadFromDisk();
+  }
+
+  public getFilePath(): string {
+    return this.filePath;
+  }
+
+  public getAppEnv(): ServerAppEnvironmentMode {
+    return this.appEnv;
+  }
+
+  public isAutoEmailAllowed(): boolean {
+    return this.appEnv !== 'homologacao';
   }
 
   private loadFromDisk(): MonitoringStoreData {
@@ -599,6 +669,14 @@ export class MonitoringStore {
     thresholdPercent?: number;
     forceEscalate?: boolean;
   }): { allowed: boolean; reason?: string } {
+    // Em ambiente de homologação, envios automáticos de e-mail permanecem rigorosamente desabilitados
+    if (!this.isAutoEmailAllowed()) {
+      return {
+        allowed: false,
+        reason: 'Envio de e-mails automáticos desabilitado no ambiente de homologação.',
+      };
+    }
+
     const existing = this.data.dedupState[params.dedupKey];
     const nowMs = Date.now();
 
